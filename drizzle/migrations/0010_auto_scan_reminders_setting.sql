@@ -1,0 +1,2 @@
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS auto_scan_reminders boolean NOT NULL DEFAULT true;
+COMMENT ON COLUMN public.profiles.auto_scan_reminders IS 'Default ON: automatically create free in-app watches at the scan check-back time and 5 minutes before a pending order expires.';

@@ -16,9 +16,25 @@ dist-ssr
 .nitro
 *.local
 
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+*.pem
+*.key
+*.p12
+*.keystore
+*.jks
+keystore.properties
+google-services.json
+
+# Migration exports, operator scripts, and logs
+njikotrade-migration-plan/
+
 # Wrangler / Cloudflare
 .wrangler/
-.dev.vars
 
 # Editor directories and files
 .vscode/*

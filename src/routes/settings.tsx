@@ -1,0 +1,835 @@
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { ChevronRight, LogOut, Loader2, Lock } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { AppShell } from "@/components/AppShell";
+import { Switch } from "@/components/ui/switch";
+import { Button } from "@/components/ui/button";
+import { disclaimer } from "@/lib/mock";
+import { useMyProfile, useSession } from "@/lib/session";
+import { supabase } from "@/integrations/supabase/client";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { cn } from "@/lib/utils";
+import { toast } from "sonner";
+import { usePushNotifications, pushEnvironment } from "@/lib/push";
+import { sendTestPush } from "@/lib/push.functions";
+import { ShareReferralButton } from "@/components/ShareReferralButton";
+import { CommunitySection } from "@/components/CommunityLinks";
+import { referralLinkFor, REFERRED_REWARD, REFERRER_REWARD } from "@/lib/referral";
+import { RISK_PROFILES, type RiskProfile } from "@/lib/scan-shared";
+
+export const Route = createFileRoute("/settings")({
+  head: () => ({
+    meta: [
+      { title: "Settings · NjikoTrade" },
+      { name: "description", content: "Account, preferences, legal and compliance settings for NjikoTrade." },
+      { property: "og:title", content: "Settings · NjikoTrade" },
+      { property: "og:description", content: "Account, preferences, legal and compliance settings for NjikoTrade." },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary" },
+    ],
+  }),
+  component: SettingsPage,
+});
+
+function Row({ label, hint, right, soon }: { label: string; hint?: string; right?: ReactNode; soon?: boolean }) {
+  return (
+    <div className={cn("grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3", soon && "opacity-60")}>
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <div className="truncate text-sm font-semibold">{label}</div>
+          {soon && (
+            <span className="rounded-full border border-border/60 bg-background px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-widest text-muted-foreground">
+              Soon
+            </span>
+          )}
+        </div>
+        {hint && <div className="truncate text-[11px] text-muted-foreground">{hint}</div>}
+      </div>
+      {right ?? <ChevronRight className="h-4 w-4 text-muted-foreground" />}
+    </div>
+  );
+}
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="mt-5">
+      <h2 className="mb-2 px-1 text-[11px] font-bold uppercase tracking-widest text-muted-foreground">{title}</h2>
+      <div className="divide-y divide-border/60 rounded-2xl border border-border/60 bg-card">{children}</div>
+    </section>
+  );
+}
+
+/** Personal invite link — copy or share sheet. */
+function ReferralSection() {
+  const { data: profile } = useMyProfile();
+  if (!profile) return null;
+  return (
+    <Section title="Referrals">
+      <div className="px-4 py-3">
+        <div className="text-sm font-semibold">Invite traders</div>
+        <div className="mt-0.5 break-all text-[11px] text-muted-foreground">
+          {referralLinkFor(profile.handle)}
+        </div>
+        <div className="mt-1 text-[11px] text-muted-foreground">
+          You get {REFERRER_REWARD} CR and they get {REFERRED_REWARD} CR once they complete their first scan.
+        </div>
+        <ShareReferralButton handle={profile.handle} className="mt-3 w-full" />
+      </div>
+    </Section>
+  );
+}
+
+/** Free auto-reminders: watches created at the check-back time and 5 min before a pending order expires. */
+function AutoRemindersRow() {
+  const session = useSession();
+  const { data: profile } = useMyProfile();
+  const qc = useQueryClient();
+  const [saving, setSaving] = useState(false);
+  const on = (profile as any)?.auto_scan_reminders !== false;
+  const toggle = async (v: boolean) => {
+    if (!session?.user.id) return;
+    setSaving(true);
+    const { error } = await supabase
+      .from("profiles")
+      .update({ auto_scan_reminders: v } as any)
+      .eq("id", session.user.id);
+    setSaving(false);
+    if (error) {
+      toast.error("Couldn't save that setting");
+      return;
+    }
+    qc.invalidateQueries({ queryKey: ["profile", "me"] });
+  };
+  return (
+    <Row
+      label="Auto scan reminders"
+      hint="Free alerts at the check-back time and before pending orders expire"
+      right={<Switch checked={on} disabled={saving || !profile} onCheckedChange={toggle} aria-label="Toggle auto scan reminders" />}
+    />
+  );
+}
+
+/** Real device push toggle — subscribes this browser/phone to Web Push. */
+function PushRow() {
+  const session = useSession();
+  const { supported, permission, subscribed, busy, enable, disable } = usePushNotifications(Boolean(session));
+  const [env, setEnv] = useState({ supported: false, iosNeedsInstall: false });
+  useEffect(() => setEnv(pushEnvironment()), []);
+
+  const hint = env.iosNeedsInstall
+    ? "iPhone: tap Share → Add to Home Screen, then open the app icon"
+    : !session
+      ? "Sign in to enable device alerts"
+      : !supported
+    ? "Not supported on this browser"
+    : permission === "denied"
+      ? "Blocked in browser settings"
+      : subscribed
+        ? "On — alerts reach your lock screen"
+        : "Off — alerts only show inside the app";
+
+  return (
+    <>
+      <Row
+        label="Push notifications"
+        hint={hint}
+        right={
+          <Switch
+            checked={subscribed}
+            disabled={!supported || busy || permission === "denied" || !session}
+            aria-label="Toggle push notifications"
+            onCheckedChange={(v) =>
+              (v ? enable() : disable())
+                .then(() => toast.success(v ? "Push notifications enabled" : "Push notifications disabled"))
+                .catch((err) => toast.error(err instanceof Error ? err.message : "Could not update notifications"))
+            }
+          />
+        }
+      />
+      {(subscribed || (supported && permission === "granted")) && (
+        <div className="px-4 py-3">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 rounded-full text-[11px]"
+            onClick={() =>
+              sendTestPush({ data: undefined })
+                .then((r) => toast.success(`Test sent to ${r.sent} device${r.sent === 1 ? "" : "s"}`))
+                .catch(() => toast.error("Could not send test notification"))
+            }
+          >
+            Send test notification
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
+function SettingsPage() {
+  const navigate = useNavigate();
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    if (typeof window === "undefined") return "dark";
+    return (localStorage.getItem("njiko:theme") as "dark" | "light") || "dark";
+  });
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle("light", theme === "light");
+    try { localStorage.setItem("njiko:theme", theme); } catch {}
+  }, [theme]);
+  const [signingOut, setSigningOut] = useState(false);
+  const signOut = async () => {
+    setSigningOut(true);
+    await supabase.auth.signOut();
+    setSigningOut(false);
+    navigate({ to: "/auth" });
+  };
+  return (
+    <AppShell title="Settings">
+      <Section title="Account">
+        <Row label="Profile details" hint="Handle, avatar, bio" soon />
+        <Row label="Email" hint="you@domain.com" soon />
+        <Row label="Password" hint="Change password" soon />
+      </Section>
+
+      <TradingProfileSection />
+
+      <ReferralSection />
+
+      <Section title="Preferences">
+        <Row
+          label="Theme"
+          hint={theme === "dark" ? "Dark mode" : "Light mode"}
+          right={
+            <Switch
+              checked={theme === "dark"}
+              onCheckedChange={(v) => setTheme(v ? "dark" : "light")}
+              aria-label="Toggle dark mode"
+            />
+          }
+        />
+        <PushRow />
+        <AutoRemindersRow />
+        <Row label="Language" hint="English" soon />
+      </Section>
+
+      <CommunitySection />
+
+      <Section title="Help & learning">
+        <Link to="/learn">
+          <Row label="Video tutorials" hint="Learn scanning, signals, gates and account setup" />
+        </Link>
+      </Section>
+
+      <Section title="Legal & compliance">
+        <Link to="/terms">
+          <Row label="Terms of Service" hint="Read the terms that govern your use of NjikoTrade" />
+        </Link>
+        <Link to="/privacy">
+          <Row label="Privacy Policy" hint="How we collect, use, and protect your data" />
+        </Link>
+        <Row label="Trading & analytics disclaimer" hint="Educational use only — see note below" />
+      </Section>
+
+      <div className="mt-3 rounded-2xl border border-border/60 bg-card/60 p-3 text-[11px] leading-relaxed text-muted-foreground">
+        {disclaimer}
+      </div>
+
+      <Section title="Admin">
+        <Link to="/admin">
+          <Row label="Open admin panel" hint="Metrics, users, provider, AI, settings" />
+        </Link>
+        <AdminPinRow />
+      </Section>
+
+      <Section title="Danger zone">
+        <Row label="Delete account & data" hint="This cannot be undone" right={<Button variant="destructive" size="sm">Delete</Button>} />
+      </Section>
+
+      <Button variant="ghost" className="mt-4 w-full text-muted-foreground" onClick={signOut} disabled={signingOut}>
+        {signingOut ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogOut className="h-4 w-4" />} Sign out
+      </Button>
+    </AppShell>
+  );
+}
+
+function AdminPinRow() {
+  const session = useSession();
+  const uid = session?.user.id;
+  const isAdminQ = useQuery({
+    queryKey: ["is-admin", uid],
+    enabled: !!uid,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("user_roles").select("role").eq("user_id", uid!).eq("role", "admin").maybeSingle();
+      if (error) throw error;
+      return !!data;
+    },
+  });
+  const hasPinQ = useQuery({
+    queryKey: ["admin-has-pin", uid],
+    enabled: !!uid && !!isAdminQ.data,
+    queryFn: async () => {
+      const { data, error } = await supabase.rpc("has_admin_pin");
+      if (error) throw error;
+      return !!data;
+    },
+  });
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirmPin, setConfirmPin] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  if (!isAdminQ.data) return null;
+  const hasPin = !!hasPinQ.data;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr(null);
+    if (!/^\d{6}$/.test(next)) { setErr("PIN must be 6 digits."); return; }
+    if (next !== confirmPin) { setErr("PINs don't match."); return; }
+    setBusy(true);
+    if (hasPin) {
+      const { data, error } = await supabase.rpc("verify_admin_pin", { _pin: current });
+      if (error) { setBusy(false); setErr(error.message); return; }
+      if (!data) { setBusy(false); setErr("Current PIN is incorrect."); return; }
+    }
+    const { error } = await supabase.rpc("set_admin_pin", { _pin: next });
+    setBusy(false);
+    if (error) { setErr(error.message); return; }
+    setCurrent(""); setNext(""); setConfirmPin("");
+    setOpen(false);
+    qc.invalidateQueries({ queryKey: ["admin-has-pin", uid] });
+    // Reset any active verified session so the next admin visit re-prompts.
+    try { sessionStorage.removeItem(`njiko:admin-pin-verified-at:${uid}`); } catch {}
+  };
+
+  return (
+    <div>
+      <button className="w-full text-left" onClick={() => setOpen((o) => !o)}>
+        <Row
+          label={hasPin ? "Change admin PIN" : "Set admin PIN"}
+          hint={hasPin ? "6-digit PIN required to open the admin panel" : "Required — set one to protect admin access"}
+          right={<Lock className="h-4 w-4 text-muted-foreground" />}
+        />
+      </button>
+      {open && (
+        <form onSubmit={submit} className="space-y-3 border-t border-border/60 bg-background/40 p-4">
+          {hasPin && (
+            <PinField label="Current PIN" value={current} onChange={setCurrent} autoFocus />
+          )}
+          <PinField label="New PIN" value={next} onChange={setNext} autoFocus={!hasPin} />
+          <PinField label="Confirm new PIN" value={confirmPin} onChange={setConfirmPin} />
+          {err && <div className="text-xs text-destructive">{err}</div>}
+          <div className="flex justify-end gap-2">
+            <Button type="button" size="sm" variant="ghost" onClick={() => { setOpen(false); setErr(null); }}>Cancel</Button>
+            <Button type="submit" size="sm" variant="hero" disabled={busy}>
+              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : (hasPin ? "Update PIN" : "Set PIN")}
+            </Button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function PinField({
+  label, value, onChange, autoFocus,
+}: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
+  return (
+    <label className="block">
+      <span className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">{label}</span>
+      <input
+        type="password"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        maxLength={6}
+        autoFocus={autoFocus}
+        value={value}
+        onChange={(e) => onChange(e.target.value.replace(/\D/g, "").slice(0, 6))}
+        className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-center text-base font-black tracking-[0.5em] outline-none focus:border-primary"
+        placeholder="••••••"
+      />
+    </label>
+  );
+}
+
+function TradingProfileSection() {
+  const session = useSession();
+  const { data: profile } = useMyProfile();
+  const qc = useQueryClient();
+  const [accountType, setAccountType] = useState<"personal" | "prop_firm" | "binary">("personal");
+  const [instrumentType, setInstrumentType] = useState("Forex");
+  const [autoPost, setAutoPost] = useState(true);
+  const [stage, setStage] = useState("Phase 1");
+  const [firmName, setFirmName] = useState("");
+  const [targetValue, setTargetValue] = useState("");
+  const [targetUnit, setTargetUnit] = useState<"percent" | "amount">("percent");
+  const [maxDaily, setMaxDaily] = useState("");
+  const [maxOverall, setMaxOverall] = useState("");
+  const [timeLimitDays, setTimeLimitDays] = useState("");
+  const [noTimeLimit, setNoTimeLimit] = useState(false);
+  const [minDays, setMinDays] = useState("");
+  const [consistencyCap, setConsistencyCap] = useState("");
+  const [size, setSize] = useState<string>("");
+  const [currentBalance, setCurrentBalance] = useState<string>("");
+  const [lotMode, setLotMode] = useState<"manual" | "automatic">("manual");
+  const [accountCurrency, setAccountCurrency] = useState("USD");
+  const [risk, setRisk] = useState<string>("");
+  const [riskProfile, setRiskProfile] = useState<RiskProfile>("Balanced");
+  const [tz, setTz] = useState<string>("WAT");
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!profile) return;
+    setAccountType(
+      profile.account_type === "prop_firm"
+        ? "prop_firm"
+        : profile.account_type === "binary"
+          ? "binary"
+          : "personal",
+    );
+    setStage(profile.prop_firm_stage || "Phase 1");
+    const p = profile as any;
+    setInstrumentType(p.instrument_type || "Forex");
+    setAutoPost(p.auto_post_enabled !== false);
+    setFirmName(p.prop_firm_name || "");
+    setTargetValue(p.profit_target_value != null ? String(p.profit_target_value) : "");
+    setTargetUnit(p.profit_target_unit === "amount" ? "amount" : "percent");
+    setMaxDaily(p.max_daily_drawdown_pct != null ? String(p.max_daily_drawdown_pct) : "");
+    setMaxOverall(p.max_overall_drawdown_pct != null ? String(p.max_overall_drawdown_pct) : "");
+    setTimeLimitDays(p.phase_time_limit_days != null ? String(p.phase_time_limit_days) : "");
+    setNoTimeLimit(!!p.no_time_limit);
+    setMinDays(p.min_trading_days != null ? String(p.min_trading_days) : "");
+    setConsistencyCap(p.consistency_rule_cap_pct != null ? String(p.consistency_rule_cap_pct) : "");
+    setSize(profile.account_size != null ? String(profile.account_size) : "");
+    setCurrentBalance(profile.current_balance != null ? String(profile.current_balance) : "");
+    setLotMode(profile.lot_sizing_mode === "automatic" ? "automatic" : "manual");
+    setAccountCurrency((p.account_currency as string) || "USD");
+    setRisk(profile.risk_per_trade_pct != null ? String(profile.risk_per_trade_pct) : "");
+    setRiskProfile(
+      (RISK_PROFILES as readonly string[]).includes(p.risk_profile)
+        ? (p.risk_profile as RiskProfile)
+        : "Balanced",
+    );
+    setTz(profile.timezone || guessTz());
+  }, [profile]);
+
+  if (!session) return null;
+
+  const save = async () => {
+    setSaving(true);
+    setErr(null);
+    setSaved(false);
+    const isProp = accountType === "prop_firm";
+    const { error } = await supabase
+      .from("profiles")
+      .update({
+        account_type: accountType,
+        instrument_type: instrumentType,
+        auto_post_enabled: autoPost,
+        prop_firm_stage: isProp ? stage : null,
+        prop_firm_name: isProp && firmName.trim() ? firmName.trim() : null,
+        profit_target_value: isProp && targetValue ? Number(targetValue) : null,
+        profit_target_unit: targetUnit,
+        max_daily_drawdown_pct: isProp && maxDaily ? Number(maxDaily) : null,
+        max_overall_drawdown_pct: isProp && maxOverall ? Number(maxOverall) : null,
+        phase_time_limit_days: isProp && !noTimeLimit && timeLimitDays ? Number(timeLimitDays) : null,
+        no_time_limit: isProp ? noTimeLimit : false,
+        min_trading_days: isProp && minDays ? Number(minDays) : null,
+        consistency_rule_cap_pct: isProp && consistencyCap ? Number(consistencyCap) : null,
+        account_size: size ? Number(size) : null,
+        current_balance: currentBalance ? Number(currentBalance) : null,
+        lot_sizing_mode: lotMode,
+        account_currency: accountCurrency,
+        risk_per_trade_pct: risk ? Number(risk) : null,
+        risk_profile: riskProfile,
+        timezone: tz || null,
+      })
+      .eq("id", session.user.id);
+    setSaving(false);
+    if (error) {
+      setErr(error.message);
+      return;
+    }
+    setSaved(true);
+    qc.invalidateQueries({ queryKey: ["profile", "me"] });
+    setTimeout(() => setSaved(false), 2000);
+  };
+
+  return (
+    <section className="mt-5">
+      <h2 className="mb-2 px-1 text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+        Trading profile
+      </h2>
+      <div className="space-y-4 rounded-2xl border border-border/60 bg-card p-4">
+        <div>
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Account type</label>
+          <div className="mt-2 grid grid-cols-3 gap-2">
+            {(["personal", "prop_firm", "binary"] as const).map((t) => (
+              <button
+                key={t}
+                onClick={() => setAccountType(t)}
+                className={cn(
+                  "rounded-xl border px-3 py-2 text-sm font-semibold",
+                  accountType === t ? "border-primary bg-primary/10 text-primary" : "border-border/60 bg-background text-muted-foreground",
+                )}
+              >
+                {t === "personal" ? "Personal" : t === "prop_firm" ? "Prop firm" : "Binary"}
+              </button>
+            ))}
+          </div>
+          {accountType === "binary" && (
+            <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+              Binary platforms (Quotex, IQ Option, Expert Option, Pocket Option) don&apos;t use stop
+              loss or take profit. Scans run in Binary mode: direction, expiry and stake only.
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            Instrument type
+          </label>
+          <div className="mt-2 grid grid-cols-3 gap-2">
+            {["Forex", "Gold", "Crypto", "Indices", "Stocks", "Binary"].map((t) => (
+              <button
+                key={t}
+                onClick={() => setInstrumentType(t)}
+                className={cn(
+                  "rounded-xl border px-3 py-2 text-sm font-semibold",
+                  instrumentType === t
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border/60 bg-background text-muted-foreground",
+                )}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+          {instrumentType === "Binary" && (
+            <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+              Scans will default to Binary mode: direction (Higher/Lower) and suggested expiry
+              instead of entry, stop loss and take profit — with the risk disclaimer on every result.
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            Risk profile
+          </label>
+          <div className="mt-2 grid grid-cols-3 gap-2">
+            {RISK_PROFILES.map((r) => (
+              <button
+                key={r}
+                onClick={() => setRiskProfile(r)}
+                className={cn(
+                  "rounded-xl border px-3 py-2 text-sm font-semibold",
+                  riskProfile === r
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border/60 bg-background text-muted-foreground",
+                )}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+          <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+            Position sizing only — Safe 0.5x, Balanced 1x, Aggressive 1.5x of your baseline size.
+            Never changes the grade, confidence or levels, and is always capped by your risk per
+            trade and prop firm drawdown limits.
+          </p>
+        </div>
+
+        <div className="flex items-start gap-3 rounded-xl border border-border/60 bg-background/40 p-3">
+          <div className="min-w-0">
+            <div className="text-sm font-semibold">Auto-post strong setups</div>
+            <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+              Live calls that pass 3 or more gates are published to your profile and the community
+              feed automatically. Turn this off to keep every scan private.
+            </div>
+          </div>
+          <button
+            role="switch"
+            aria-checked={autoPost}
+            aria-label="Auto-post strong setups"
+            onClick={() => setAutoPost((v) => !v)}
+            className={cn(
+              "ml-auto mt-0.5 h-6 w-11 shrink-0 rounded-full border transition",
+              autoPost ? "border-primary bg-primary" : "border-border/60 bg-background",
+            )}
+          >
+            <span
+              className={cn(
+                "block h-4 w-4 rounded-full shadow transition",
+                autoPost ? "ml-6 bg-primary-foreground" : "ml-1 bg-muted-foreground",
+              )}
+            />
+          </button>
+        </div>
+
+        {accountType === "prop_firm" && (
+          <div className="space-y-4 rounded-xl border border-border/60 bg-background/40 p-3">
+            <div>
+              <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Prop firm stage</label>
+              <select
+                value={stage}
+                onChange={(e) => setStage(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+              >
+                {["Phase 1", "Phase 2", "Funded Master"].map((s) => (
+                  <option key={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Prop firm name (optional)</label>
+              <input
+                value={firmName}
+                onChange={(e) => setFirmName(e.target.value.slice(0, 60))}
+                placeholder="FundingPips"
+                className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+              />
+            </div>
+
+            <div>
+              <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Profit target for current phase</label>
+              <div className="mt-1 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+                <input
+                  type="number"
+                  step="0.1"
+                  inputMode="decimal"
+                  value={targetValue}
+                  onChange={(e) => setTargetValue(e.target.value)}
+                  placeholder={targetUnit === "percent" ? "10" : "1000"}
+                  className="w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                />
+                <div className="flex overflow-hidden rounded-xl border border-border/60">
+                  {(["percent", "amount"] as const).map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      onClick={() => setTargetUnit(u)}
+                      className={cn(
+                        "px-3 py-2 text-sm font-bold",
+                        targetUnit === u ? "bg-primary/15 text-primary" : "bg-background text-muted-foreground",
+                      )}
+                    >
+                      {u === "percent" ? "%" : "$"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Max daily DD %</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  inputMode="decimal"
+                  value={maxDaily}
+                  onChange={(e) => setMaxDaily(e.target.value)}
+                  placeholder="5"
+                  className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Max overall DD %</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  inputMode="decimal"
+                  value={maxOverall}
+                  onChange={(e) => setMaxOverall(e.target.value)}
+                  placeholder="10"
+                  className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-3">
+                <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Time limit for phase (days)</label>
+                <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                  No time limit
+                  <Switch checked={noTimeLimit} onCheckedChange={setNoTimeLimit} aria-label="No time limit" />
+                </label>
+              </div>
+              <input
+                type="number"
+                inputMode="numeric"
+                value={noTimeLimit ? "" : timeLimitDays}
+                disabled={noTimeLimit}
+                onChange={(e) => setTimeLimitDays(e.target.value)}
+                placeholder={noTimeLimit ? "Unlimited" : "30"}
+                className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary disabled:opacity-50"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Min trading days</label>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  value={minDays}
+                  onChange={(e) => setMinDays(e.target.value)}
+                  placeholder="None"
+                  className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Consistency cap %</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  inputMode="decimal"
+                  value={consistencyCap}
+                  onChange={(e) => setConsistencyCap(e.target.value)}
+                  placeholder="Optional"
+                  className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                />
+              </div>
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              Leave a field blank if your firm doesn't enforce that rule.
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Starting balance</label>
+            <input
+              type="number"
+              inputMode="decimal"
+              value={size}
+              onChange={(e) => setSize(e.target.value)}
+              placeholder="10000"
+              className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+            />
+          </div>
+          <div>
+            <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Risk / trade %</label>
+            <input
+              type="number"
+              step="0.1"
+              inputMode="decimal"
+              value={risk}
+              onChange={(e) => setRisk(e.target.value)}
+              placeholder="1.0"
+              className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Current account balance</label>
+          <input
+            type="number"
+            inputMode="decimal"
+            value={currentBalance}
+            onChange={(e) => setCurrentBalance(e.target.value)}
+            placeholder="10000"
+            className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+          />
+          <div className="mt-1 text-[11px] text-muted-foreground">
+            Update this as your balance changes — used for live risk calculations.
+          </div>
+        </div>
+
+        <div>
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Lot sizing mode</label>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            {(["manual", "automatic"] as const).map((m) => (
+              <button
+                key={m}
+                onClick={() => setLotMode(m)}
+                className={cn(
+                  "rounded-xl border px-3 py-2 text-sm font-semibold capitalize",
+                  lotMode === m ? "border-primary bg-primary/10 text-primary" : "border-border/60 bg-background text-muted-foreground",
+                )}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+          <div className="mt-1 text-[11px] text-muted-foreground">
+            {lotMode === "automatic"
+              ? "Scan results will show a suggested lot size based on your balance and risk %."
+              : "You'll enter your own lot size on each scan."}
+          </div>
+        </div>
+
+        <div>
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            Account currency
+          </label>
+          <select
+            value={accountCurrency}
+            onChange={(e) => setAccountCurrency(e.target.value)}
+            className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+          >
+            {["USD", "EUR", "GBP", "NGN", "ZAR", "CAD", "AUD", "NZD", "CHF", "JPY"].map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+          <div className="mt-1 text-[11px] text-muted-foreground">
+            The currency your broker account is denominated in — floating P&amp;L is reported in
+            this, not assumed to be dollars.
+          </div>
+        </div>
+
+        <div>
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Timezone</label>
+          <select
+            value={tz}
+            onChange={(e) => setTz(e.target.value)}
+            className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+          >
+            {["WAT", "GMT", "BST", "CET", "EET", "EST", "CST", "PST", "JST", "AEST", "IST"].map((z) => (
+              <option key={z}>{z}</option>
+            ))}
+          </select>
+        </div>
+
+        {err && <div className="text-xs text-destructive">{err}</div>}
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] text-muted-foreground">
+            {saved ? "Saved ✓" : "Used by the AI to tailor risk & prop-firm rules."}
+          </span>
+          <Button size="sm" variant="hero" onClick={save} disabled={saving}>
+            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Save"}
+          </Button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function guessTz(): string {
+  try {
+    const z = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    if (/Lagos|Africa\/Lagos|Accra/i.test(z)) return "WAT";
+    if (/London/i.test(z)) return "GMT";
+    if (/Paris|Berlin|Madrid/i.test(z)) return "CET";
+    if (/New_York|Toronto/i.test(z)) return "EST";
+    if (/Chicago/i.test(z)) return "CST";
+    if (/Los_Angeles|Vancouver/i.test(z)) return "PST";
+    if (/Tokyo/i.test(z)) return "JST";
+    if (/Sydney|Melbourne/i.test(z)) return "AEST";
+    if (/Kolkata|Calcutta/i.test(z)) return "IST";
+  } catch {}
+  return "WAT";
+}

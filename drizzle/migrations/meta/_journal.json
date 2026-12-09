@@ -1,0 +1,97 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1791603495684,
+      "tag": "0000_premium_subscriptions",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1791603528939,
+      "tag": "0001_subscription_reference_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1791798025687,
+      "tag": "0002_min_stop_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1792017186246,
+      "tag": "0003_subscription_grant_rules_and_cr_rate",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1792017198404,
+      "tag": "0004_guard_next_refill",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1792017634281,
+      "tag": "0005_subscription_credits_reset_on_renewal",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1792225942041,
+      "tag": "0006_usdt_wallet_and_payment_flags",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1792401419883,
+      "tag": "0007_daily_subscription_refills",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1792476996323,
+      "tag": "0008_scan_safety_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1793119336177,
+      "tag": "0009_ad_scan_for_everyone",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1793347387370,
+      "tag": "0010_auto_scan_reminders_setting",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1795543089632,
+      "tag": "0011_tighten_profiles_and_settings_read",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796743500000,
+      "tag": "0012_protect_trade_and_job_chart_objects",
+      "breakpoints": true
+    }
+  ]
+}

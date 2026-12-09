@@ -1,0 +1,2324 @@
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { Wallet } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
+import {
+  Upload,
+  Sparkles,
+  Zap,
+  X,
+  ArrowLeft,
+  CheckCircle2,
+  XCircle,
+  ChevronDown,
+  AlertTriangle,
+  Share2,
+  Loader2,
+  Info,
+  ShieldCheck,
+  PlayCircle,
+  Activity,
+  Lock,
+  TrendingUp,
+  Copy,
+  Clock3,
+} from "lucide-react";
+import { TutorialHint } from "@/components/TutorialHint";
+import { AdGateCard } from "@/components/AdGateCard";
+import { useAdNetworks, useScanGate, playRewardedAd } from "@/lib/ads";
+import { OnboardingAdCard } from "@/components/OnboardingAdCard";
+import { AppShell } from "@/components/AppShell";
+import { ActiveWatches } from "@/components/ActiveWatches";
+import { WhatsAppChannelCard } from "@/components/CommunityLinks";
+import { ScanProgress } from "@/components/ScanProgress";
+import { Button } from "@/components/ui/button";
+import { NotifyMeAlert } from "@/components/NotifyMeAlert";
+import { AI_NAME, disclaimer } from "@/lib/mock";
+import { cn } from "@/lib/utils";
+import { useFreeTrial, useDailyFreeScan } from "@/lib/free-trial";
+import { FreeTrialPill } from "@/components/FreeTrialBanner";
+import { useMyProfile, useSession } from "@/lib/session";
+import { supabase } from "@/integrations/supabase/client";
+import { SAMPLE_SCAN } from "@/lib/demo-scan";
+import sampleChart from "@/assets/sample-chart.jpg";
+import {
+  analyzeChart,
+  detectChartMeta,
+  shareTradeToFeed,
+  enqueueScan,
+  runScanJob,
+  getScanJob,
+  getPriorCallForPair,
+  recordPriorOutcome,
+} from "@/lib/scan.functions";
+import { openTopUpSheet } from "@/lib/topup-sheet";
+import { prepareChartImage } from "@/lib/image-prep";
+import { latestEntryLine } from "@/lib/latest-entry";
+import { binaryClock, checkBackAt, hasOtcFlag, pendingValidUntil } from "@/lib/scan-timers";
+import { BinaryClockCard, CheckBackCard, OtcFeedBanner, PendingValidUntilCard } from "@/components/ScanTimingCards";
+import { hasResultValue, resultValue, resultNumber, resultRewardRatio, showPendingResult } from "@/lib/result-display";
+import { uploadChartImage } from "@/lib/chart-storage";
+import { DynamicScanFields } from "@/components/DynamicScanFields";
+import {
+  TRADE_TYPE_COSTS,
+  isActionableBias,
+  REVIEW_FEE_NOTE,
+  MANAGEMENT_SCAN_FEE,
+  BINARY_MAX_INVEST_PCT,
+  BINARY_RISK_NOTE,
+  binaryExpiryLabel,
+  normalizeBinaryExpiryLabel,
+  RISK_PROFILES,
+  type RiskProfile,
+} from "@/lib/scan-shared";
+
+export const Route = createFileRoute("/scan")({
+  head: () => ({
+    meta: [
+      { title: "AI Trade Review · NjikoTrade" },
+      { name: "description", content: "Upload a chart and get an AI-graded trade review." },
+      { property: "og:title", content: "AI Trade Review · NjikoTrade" },
+      { property: "og:description", content: "Upload a chart and get an AI-graded trade review." },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary" },
+    ],
+  }),
+  component: Scan,
+});
+
+const marketsSel = ["Forex", "Gold", "Crypto", "Stocks", "Indices", "Auto-Detect"];
+
+const OUTCOME_CHOICES = ["Win", "Loss", "Breakeven", "Didn't take it"] as const;
+type PriorOutcome = (typeof OUTCOME_CHOICES)[number];
+const tradeTypes = [
+  { k: "Single" as const, cost: 100 },
+  { k: "Scalp" as const, cost: 60 },
+  { k: "Swing" as const, cost: 140 },
+  { k: "Position" as const, cost: 200 },
+  { k: "Binary" as const, cost: 60 },
+];
+
+type AnalyzeResult = Awaited<ReturnType<typeof analyzeChart>>["result"];
+
+type PosForm = {
+  id: string;
+  dir: "Buy" | "Sell";
+  entry: string;
+  sl: string;
+  tp: string;
+  lot: string;
+};
+
+const emptyPos = (): PosForm => ({
+  id: Math.random().toString(36).slice(2),
+  dir: "Buy",
+  entry: "",
+  sl: "",
+  tp: "",
+  lot: "",
+});
+
+function Scan() {
+  const session = useSession();
+  const { data: profile } = useMyProfile();
+  const [market, setMarket] = useState("Auto-Detect");
+  const [type, setType] = useState<"Single" | "Scalp" | "Swing" | "Position" | "Binary">("Single");
+  const [scanMode, setScanMode] = useState<"entry" | "management">("entry");
+  const [positions, setPositions] = useState<PosForm[]>([emptyPos()]);
+  const [currentPrice, setCurrentPrice] = useState("");
+  const [pair, setPair] = useState("");
+  const [timeframe, setTimeframe] = useState("H1");
+  const [sessionCtx, setSessionCtx] = useState<"London" | "New York" | "Asian" | "Other">("London");
+  const [strategy, setStrategy] = useState<"SMC" | "Price Action" | "Retail" | "Other">("SMC");
+  const [riskProfile, setRiskProfile] = useState<RiskProfile>("Balanced");
+  const savedRiskProfile = (profile as any)?.risk_profile as string | undefined;
+  // Seed from the saved Trading Profile setting; the pills stay a per-scan override.
+  useEffect(() => {
+    if (savedRiskProfile && (RISK_PROFILES as readonly string[]).includes(savedRiskProfile)) {
+      setRiskProfile(savedRiskProfile as RiskProfile);
+    }
+  }, [savedRiskProfile]);
+  const [detecting, setDetecting] = useState(false);
+  const [detected, setDetected] = useState(false);
+  const [binaryTimer, setBinaryTimer] = useState<string | null>(null);
+  const [platform, setPlatform] = useState<string | null>(null);
+  const [showManual, setShowManual] = useState(false);
+  const [lotInput, setLotInput] = useState<string>("");
+  const [fileData, setFileData] = useState<{ base64: string; mime: string; name: string; size: number } | null>(null);
+  const uploadRef = useRef<Promise<string | null> | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
+  const [reading, setReading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{ id: string; data: AnalyzeResult; scannedAt?: string } | null>(null);
+  const [demoOpen, setDemoOpen] = useState(false);
+  const [tipDismissed, setTipDismissed] = useState(true);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const analyzeFn = useServerFn(analyzeChart);
+  const detectFn = useServerFn(detectChartMeta);
+  const enqueueFn = useServerFn(enqueueScan);
+  const runJobFn = useServerFn(runScanJob);
+  const jobStatusFn = useServerFn(getScanJob);
+  const [queued, setQueued] = useState(false);
+  const priorCallFn = useServerFn(getPriorCallForPair);
+  const recordOutcomeFn = useServerFn(recordPriorOutcome);
+  const [outcomeAsk, setOutcomeAsk] = useState<{ trade_id: string; pair: string } | null>(null);
+  const outcomeCheckedFor = useRef<string | null>(null);
+  const priorOutcomeRef = useRef<PriorOutcome | null>(null);
+
+  const isManagement = scanMode === "management";
+  const cost = isManagement ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[type];
+  const subActive = !!(profile as any)?.subscription_expires_at && new Date((profile as any).subscription_expires_at) > new Date();
+  const credits = (profile?.credits ?? 0) + (subActive ? Number((profile as any)?.subscription_credits ?? 0) : 0);
+  // Welcome scans expire 24h after signup — the trial hook mirrors that rule.
+  const trial = useFreeTrial();
+  const daily = useDailyFreeScan();
+  const freeScans = trial.remaining;
+  const isFreeScan = trial.active;
+  const lotMode: "manual" | "automatic" =
+    profile?.lot_sizing_mode === "automatic" ? "automatic" : "manual";
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setTipDismissed(window.localStorage.getItem("njiko_scan_tip_dismissed") === "1");
+  }, []);
+
+  // One-time sample scan for first-time users.
+  useEffect(() => {
+    if (profile && profile.has_seen_demo_scan === false) setDemoOpen(true);
+  }, [profile?.has_seen_demo_scan]);
+
+  // Binary account / instrument users land straight on the Binary trade type.
+  useEffect(() => {
+    if (profile?.account_type === "binary" || (profile as any)?.instrument_type === "Binary") {
+      setType("Binary");
+    }
+  }, [profile?.account_type, (profile as any)?.instrument_type]);
+
+  const closeDemo = async () => {
+    setDemoOpen(false);
+    try {
+      await supabase.rpc("mark_demo_scan_seen");
+      qc.invalidateQueries({ queryKey: ["profile", "me"] });
+    } catch {
+      /* non-blocking */
+    }
+  };
+
+  const [payWithAd, setPayWithAd] = useState(false);
+  const payWithAdRef = useRef(false);
+  const { data: adGate } = useScanGate(!!session);
+  const { data: adNetworks = [] } = useAdNetworks();
+  const adLimit = adGate?.ad_limit ?? 0;
+  const adsLeft = Math.max(adLimit - (adGate?.ad_unlocks ?? 0), 0);
+  const adTypeOk = type === "Scalp" || type === "Binary";
+  const adChoiceOn = payWithAd && adTypeOk && adsLeft > 0;
+  payWithAdRef.current = adChoiceOn;
+
+  const analyze = useMutation({
+    mutationFn: async () => {
+      if (!fileData) throw new Error("Please choose a chart screenshot first");
+      if (!pair.trim()) throw new Error("Enter the pair (e.g. EURUSD)");
+      const userLot = lotMode === "manual" && lotInput ? Number(lotInput) : undefined;
+      const openPositions = isManagement
+        ? positions
+            .map((p) => ({ p, entryNum: Number(p.entry) }))
+            .filter(({ entryNum }) => Number.isFinite(entryNum) && entryNum > 0)
+            .map(({ p, entryNum }) => ({
+              direction: p.dir,
+              entry: entryNum,
+              sl: p.sl ? Number(p.sl) : null,
+              tp: p.tp ? Number(p.tp) : null,
+              lot_size: p.lot ? Number(p.lot) : null,
+            }))
+        : [];
+      const imagePath = (await uploadRef.current) ?? null;
+      const common = {
+        image_mime: fileData.mime,
+        market: market === "Auto-Detect" ? "Auto-Detect" : market,
+        pair: pair.trim().toUpperCase(),
+        timeframe,
+        trade_type: type,
+        scan_mode: scanMode,
+        binary_timer: type === "Binary" ? binaryTimer : null,
+        platform,
+        session_context: sessionCtx,
+        strategy,
+        risk_profile: riskProfile,
+        open_positions: openPositions,
+        open_position: openPositions[0] ?? null,
+        current_price:
+          isManagement && currentPrice && Number(currentPrice) > 0 ? Number(currentPrice) : null,
+        prior_trade_outcome: priorOutcomeRef.current,
+        pay_with: payWithAdRef.current ? ("ad" as const) : ("credits" as const),
+        ...(userLot && userLot > 0 ? { user_lot_size: userLot } : {}),
+      };
+
+      // No stored chart (upload failed) → run inline as a fallback.
+      if (!imagePath) {
+        return analyzeFn({
+          data: { ...common, image_base64: fileData.base64, image_path: null },
+        });
+      }
+
+      // Queued path: grading runs behind a concurrency limit, and the result
+      // survives a dropped connection because it's persisted on the job row.
+      const { job_id } = await enqueueFn({ data: { ...common, image_path: imagePath } });
+      const deadline = Date.now() + 4 * 60_000;
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      let polling = false;
+      while (Date.now() < deadline) {
+        let state: any;
+        try {
+          state = polling
+            ? await jobStatusFn({ data: { job_id } })
+            : await runJobFn({ data: { job_id } });
+        } catch {
+          // Worker request dropped — keep watching the job row instead.
+          polling = true;
+          await sleep(3000);
+          continue;
+        }
+        if (state?.status === "done") {
+          setQueued(false);
+          return { trade_id: state.trade_id as string, result: state.result as AnalyzeResult, scanned_at: state.scanned_at ?? undefined };
+        }
+        if (state?.status === "error") {
+          setQueued(false);
+          // The stored chart is gone (expired sweep) but we still hold the
+          // bytes in memory — re-run inline rather than failing the user.
+          if (state.error_code === "chart_unavailable") {
+            return analyzeFn({
+              data: { ...common, image_base64: fileData.base64, image_path: null },
+            });
+          }
+          throw new Error(state.error_code || "analysis_failed");
+        }
+        setQueued(state?.status === "queued");
+        if (state?.status === "running") polling = true;
+        await sleep(state?.status === "queued" ? 4000 : 3000);
+      }
+      setQueued(false);
+      throw new Error("analysis_failed");
+    },
+  });
+
+  const qc = useQueryClient();
+  // One scan (and therefore at most one rewarded ad) in flight at a time.
+  const scanInFlight = useRef(false);
+
+  // Free in-app watches (no credits): auto-created at the computed check-back
+  // time, and 5 minutes before a pending order expires. Default ON — the
+  // Settings switch flips profiles.auto_scan_reminders.
+  const autoScheduleReminders = async (res: { trade_id: string; result: any; scanned_at?: string }) => {
+    try {
+      if ((profile as any)?.auto_scan_reminders === false) return;
+      const uid = session?.user.id;
+      if (!uid || !res.scanned_at) return;
+      const data = res.result as any;
+      const tf = data?.detected_timeframe ?? timeframe;
+      const pairLabel = pair.trim().toUpperCase();
+      const rows: {
+        user_id: string; trade_id: string; pair: string; timeframe: string | null;
+        zone_label: string; note: string; remind_at: string;
+      }[] = [];
+      const pendingType =
+        showPendingResult(data?.trade_bias) && hasResultValue(data?.pending_order_type)
+          ? String(data.pending_order_type)
+          : null;
+      if (pendingType) {
+        const until = pendingValidUntil({ scannedAt: res.scanned_at, timeframe: tf, orderType: pendingType });
+        if (until && until.getTime() - 5 * 60_000 > Date.now()) {
+          rows.push({
+            user_id: uid,
+            trade_id: res.trade_id,
+            pair: pairLabel,
+            timeframe: tf,
+            zone_label: `${pendingType} expiry`,
+            note: "Pending order expires in 5 minutes — cancel it if unfilled and scan again.",
+            remind_at: new Date(until.getTime() - 5 * 60_000).toISOString(),
+          });
+        }
+      } else {
+        const bias = String(data?.trade_bias ?? "");
+        const isMgmt = data?.mode === "trade_management";
+        const marketLive = isActionableBias(bias) && typeof data?.entry === "number" && !isMgmt;
+        if (!marketLive) {
+          const at = checkBackAt({
+            scannedAt: res.scanned_at,
+            timeframe: tf,
+            kind: /CONDITIONAL/i.test(bias) || isMgmt ? "manage" : "wait",
+          });
+          if (at && at.getTime() > Date.now()) {
+            rows.push({
+              user_id: uid,
+              trade_id: res.trade_id,
+              pair: pairLabel,
+              timeframe: tf,
+              zone_label: "Check-back reminder",
+              note: "Time to re-check this setup — run a fresh scan.",
+              remind_at: at.toISOString(),
+            });
+          }
+        }
+      }
+      if (rows.length) await supabase.from("scan_alerts").insert(rows);
+    } catch {
+      /* reminders are best-effort and free — never block the result */
+    }
+  };
+
+  const runScan = async () => {
+    if (scanInFlight.current) return;
+    scanInFlight.current = true;
+    try {
+      if (payWithAdRef.current) {
+        // Start the analysis the moment the single ad starts, so the result is
+        // ready (or nearly) when the ad is dismissed.
+        const scanP = analyze.mutateAsync();
+        scanP.catch(() => {});
+        const rewarded = await playRewardedAd(adNetworks.find((n) => n.enabled), {
+          rewardLabel: "See my results",
+          note: "Your chart is being analysed while the ad plays.",
+        });
+        if (!rewarded) {
+          scanP.catch(() => {});
+          throw new Error("ad_not_completed");
+        }
+        const res = await scanP;
+        setResult({ id: res.trade_id, data: res.result, scannedAt: res.scanned_at });
+        void autoScheduleReminders(res);
+      } else {
+        const res = await analyze.mutateAsync();
+        setResult({ id: res.trade_id, data: res.result, scannedAt: res.scanned_at });
+        void autoScheduleReminders(res);
+      }
+      qc.invalidateQueries({ queryKey: ["profile", "me"] });
+      qc.invalidateQueries({ queryKey: ["scan-gate"] });
+    } catch (e: any) {
+      const msg = String(e?.message || "");
+      if (msg.includes("ad_not_completed")) {
+        setError("Ad wasn't finished, so the results stay locked. That ad scan counts toward today's limit.");
+        qc.invalidateQueries({ queryKey: ["scan-gate"] });
+      } else if (msg.includes("ad_limit_reached")) {
+        setError(`You've used today's ${adLimit} ad scans (${adLimit}/${adLimit}). Scan with credits or come back tomorrow.`);
+        setPayWithAd(false);
+        qc.invalidateQueries({ queryKey: ["scan-gate"] });
+      } else if (msg.includes("ad_scan_type")) {
+        setError("Ad scans work for Scalp and Binary only.");
+      } else if (msg.includes("daily_scan_limit")) {
+        setError("Daily free scans used — watch an ad for one more, or top up credits");
+        qc.invalidateQueries({ queryKey: ["scan-gate"] });
+      } else if (msg.includes("insufficient_credits")) {
+        setError("Not enough credits — top up in Wallet");
+        openTopUpSheet({ needed: cost, reason: `This scan costs ${cost} CR.` });
+      } else if (msg.includes("ai_overloaded")) {
+        setError("The AI service is temporarily overloaded — credits refunded. Please try again in a minute.");
+      } else if (msg.includes("ai_credits_exhausted")) {
+        setError("AI service credits exhausted — credits refunded. Try again later.");
+      } else if (msg.includes("ai_rate_limited")) {
+        setError("AI is rate-limited — credits refunded. Try again in a moment.");
+      } else if (msg.includes("analysis_failed")) {
+        setError("Analysis failed — credits refunded, please try again");
+      } else {
+        setError(msg || "Something went wrong");
+      }
+      qc.invalidateQueries({ queryKey: ["profile", "me"] });
+    } finally {
+      scanInFlight.current = false;
+    }
+  };
+
+  const onAnalyze = async () => {
+    setError(null);
+    if (!session) {
+      setError("Please sign in to run a scan");
+      return;
+    }
+    if (!adChoiceOn && !isFreeScan && credits < cost) {
+      setError("Not enough credits — top up in Wallet");
+      openTopUpSheet({ needed: cost, reason: `This scan costs ${cost} CR.` });
+      return;
+    }
+    // Re-scanning a pair we already gave a live/pending call on? Ask how that
+    // one went first — the answer is fed to the AI as prior_trade_outcome.
+    const key = pair.trim().toUpperCase();
+    if (key && outcomeCheckedFor.current !== key) {
+      outcomeCheckedFor.current = key;
+      try {
+        const prior = await priorCallFn({ data: { pair: key } });
+        if (prior?.trade_id) {
+          setOutcomeAsk({ trade_id: prior.trade_id as string, pair: (prior.pair as string) || key });
+          return;
+        }
+      } catch {
+        // Never block a scan because the follow-up lookup failed.
+      }
+    }
+    await runScan();
+  };
+
+  const answerOutcome = async (outcome: PriorOutcome) => {
+    const ask = outcomeAsk;
+    setOutcomeAsk(null);
+    priorOutcomeRef.current = outcome;
+    if (ask) {
+      try {
+        await recordOutcomeFn({ data: { trade_id: ask.trade_id, outcome } });
+      } catch {
+        // Recording is best-effort; the scan still runs with the answer.
+      }
+    }
+    await runScan();
+  };
+
+  const reset = () => {
+    setResult(null);
+    setFileData(null);
+    if (preview) URL.revokeObjectURL(preview);
+    setPreview(null);
+    setError(null);
+    setDetected(false);
+    setShowManual(false);
+  };
+
+  if (outcomeAsk) {
+    return (
+      <AppShell title="Quick follow-up" subtitle="Before we scan this pair again">
+        <div className="mt-4 rounded-2xl border border-border/60 bg-card p-5">
+          <div className="grid h-11 w-11 place-items-center rounded-2xl bg-primary/15 text-primary">
+            <Activity className="h-5 w-5" />
+          </div>
+          <h3 className="mt-3 text-base font-bold">
+            What happened with your last {outcomeAsk.pair} call?
+          </h3>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+            Your answer is saved to your journal and passed to {AI_NAME} so this scan accounts for
+            how the last one actually played out.
+          </p>
+          <div className="mt-4 grid grid-cols-2 gap-2">
+            {OUTCOME_CHOICES.map((o) => (
+              <button
+                key={o}
+                onClick={() => answerOutcome(o)}
+                className="rounded-xl border border-border/60 bg-background px-3 py-3 text-sm font-semibold hover:border-primary hover:text-primary"
+              >
+                {o}
+              </button>
+            ))}
+          </div>
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (result) {
+    const isMgmt = (result.data as any)?.mode === "trade_management";
+    const isBinaryResult = (result.data as any)?.mode === "binary" || type === "Binary";
+    return (
+      <AppShell
+        title={isMgmt ? "Trade management check" : isBinaryResult ? "Binary signal" : "Scan result"}
+        subtitle={`${pair.toUpperCase()} · ${timeframe} · ${isMgmt ? "Open position" : type}`}
+      >
+        <button
+          onClick={reset}
+          className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" /> Back to scan
+        </button>
+        {isMgmt ? (
+          <ManagementResultView
+            data={result.data as any}
+            pair={pair.toUpperCase()}
+            timeframe={timeframe}
+            tradeId={result.id}
+            scannedAt={result.scannedAt}
+          />
+        ) : isBinaryResult ? (
+          <BinaryResultView
+            tradeId={result.id}
+            data={result.data as any}
+            pair={pair.toUpperCase()}
+            timeframe={timeframe}
+            scannedAt={result.scannedAt}
+            balance={Number(profile?.current_balance ?? profile?.account_size ?? 0)}
+          />
+        ) : (
+        <ScanResultView
+          tradeId={result.id}
+          data={result.data}
+          scannedAt={result.scannedAt}
+          isPropFirm={profile?.account_type === "prop_firm"}
+          pair={pair.toUpperCase()}
+          timeframe={timeframe}
+        />
+        )}
+      </AppShell>
+    );
+  }
+
+
+  if (demoOpen) {
+    return (
+      <AppShell
+        title="Sample scan"
+        subtitle={`${SAMPLE_SCAN.pair} · ${SAMPLE_SCAN.timeframe} · ${SAMPLE_SCAN.trade_type}`}
+      >
+        <div className="mt-3 rounded-2xl border border-primary/40 bg-primary/5 p-4">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-primary">
+            Sample Scan — Historical Example
+          </div>
+          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+            This is a pre-loaded, verified historical chart — not a live trade call. It costs 0
+            credits and shows exactly what {AI_NAME} returns when a setup does qualify.
+          </p>
+          <img
+            src={sampleChart}
+            alt="Sample XAUUSD H1 chart used for the demo scan"
+            width={1280}
+            height={768}
+            loading="lazy"
+            className="mt-3 w-full rounded-xl"
+          />
+        </div>
+        <ScanResultView
+          tradeId="sample"
+          data={SAMPLE_SCAN.result as unknown as AnalyzeResult}
+          isPropFirm={false}
+          pair={SAMPLE_SCAN.pair}
+          timeframe={SAMPLE_SCAN.timeframe}
+          sample
+        />
+        <Button variant="hero" size="lg" className="mt-4 w-full" onClick={closeDemo}>
+          <Sparkles className="h-4 w-4" /> Now try it on your own chart
+        </Button>
+      </AppShell>
+    );
+  }
+
+  return (
+    <AppShell title="AI Trade Review Studio" subtitle={`Get any setup graded by ${AI_NAME}.`}>
+      {trial.active && (
+        <div className="mt-4 flex flex-col items-center gap-2">
+          <FreeTrialPill />
+          <p className="text-[12px] font-semibold text-foreground">{trial.counterLabel}</p>
+        </div>
+      )}
+      {trial.ended && credits < cost && (
+        <div className="mt-4 rounded-2xl border border-primary/40 bg-primary/10 p-3 text-center">
+          <p className="text-[13px] font-bold text-foreground">Free scans used</p>
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            You've used your free scans. A new free scan unlocks daily at 00:00 UTC — or fund your wallet to keep scanning now.
+          </p>
+        </div>
+      )}
+      <div className="mt-4 space-y-3 empty:mt-0">
+        <OnboardingAdCard tradeType={type} onUseScalp={() => setType("Scalp")} />
+        <AdGateCard />
+      </div>
+      {!tipDismissed && freeScans > 0 && (
+
+        <div className="mt-4 flex items-start gap-2 rounded-2xl border border-border/60 bg-card p-3">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            For the clearest setups, scan during high-volume windows: 12:45–1:30 PM WAT or
+            10:15–11:00 AM WAT. Also, look for pullbacks rather than charts where price has already
+            moved a long way — entries chasing an extended move are far less likely to grade well.
+          </p>
+          <button
+            onClick={() => {
+              setTipDismissed(true);
+              try {
+                window.localStorage.setItem("njiko_scan_tip_dismissed", "1");
+              } catch {
+                /* ignore */
+              }
+            }}
+            className="shrink-0 text-muted-foreground hover:text-foreground"
+            aria-label="Dismiss tip"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      <ActiveWatches className="mt-4" limit={3} showEmpty={false} />
+
+      <div className="mt-4">
+        <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+          What are we checking?
+        </div>
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          {[
+            { k: "entry" as const, label: "New setup", sub: "Full 5-gate grade" },
+            { k: "management" as const, label: "I'm already in a trade", sub: `Flat ${MANAGEMENT_SCAN_FEE} CR` },
+          ].map((m) => (
+            <button
+              key={m.k}
+              onClick={() => setScanMode(m.k)}
+              className={cn(
+                "rounded-xl border p-3 text-left",
+                scanMode === m.k ? "border-primary bg-primary/10" : "border-border/60 bg-card",
+              )}
+            >
+              <div className="text-sm font-bold">{m.label}</div>
+              <div className="mt-0.5 text-[10px] uppercase tracking-wider text-muted-foreground">
+                {m.sub}
+              </div>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {isManagement && (
+        <div className="mt-4 rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            Your open positions
+          </div>
+          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+            Optional — if your screenshot shows several position lines and SL/TP markers (MT4/MT5
+            multi-position view), {AI_NAME} will read them all off the chart. Add them manually below
+            for a precise call on each one.
+          </p>
+          <div className="mt-3 rounded-xl border border-primary/40 bg-primary/5 p-3">
+            <label className="text-[10px] font-bold uppercase tracking-widest text-primary">
+              Current price on the chart
+            </label>
+            <input
+              type="number"
+              step="any"
+              inputMode="decimal"
+              value={currentPrice}
+              onChange={(e) => setCurrentPrice(e.target.value)}
+              placeholder="1.95903"
+              className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+            />
+            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+              Used to verify whether each position is actually in profit or loss before any
+              breakeven / trail advice is given. Leave blank and {AI_NAME} will read it off the
+              chart instead.
+            </p>
+          </div>
+          <div className="mt-3 space-y-3">
+            {positions.map((p, idx) => {
+              const set = (patch: Partial<PosForm>) =>
+                setPositions((prev) => prev.map((q) => (q.id === p.id ? { ...q, ...patch } : q)));
+              return (
+                <div key={p.id} className="rounded-xl border border-border/60 bg-background/60 p-3">
+                  <div className="flex items-center gap-2">
+                    <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+                      Position {idx + 1}
+                    </div>
+                    {positions.length > 1 && (
+                      <button
+                        onClick={() => setPositions((prev) => prev.filter((q) => q.id !== p.id))}
+                        className="ml-auto rounded-full border border-border/60 px-2 py-0.5 text-[10px] font-semibold text-muted-foreground"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <div className="col-span-2 flex gap-2">
+                      {(["Buy", "Sell"] as const).map((d) => (
+                        <button
+                          key={d}
+                          onClick={() => set({ dir: d })}
+                          className={cn(
+                            "flex-1 rounded-xl border py-2 text-sm font-semibold",
+                            p.dir === d
+                              ? "border-primary bg-primary/10 text-primary"
+                              : "border-border/60 bg-background text-muted-foreground",
+                          )}
+                        >
+                          {d}
+                        </button>
+                      ))}
+                    </div>
+                    {([
+                      { label: "Entry price", k: "entry" as const, ph: "1.0850" },
+                      { label: "Current SL", k: "sl" as const, ph: "1.0820" },
+                      { label: "Current TP", k: "tp" as const, ph: "1.0920" },
+                      { label: "Lot size", k: "lot" as const, ph: "0.10" },
+                    ]).map((f) => (
+                      <div key={f.k}>
+                        <label className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+                          {f.label}
+                        </label>
+                        <input
+                          type="number"
+                          step="any"
+                          inputMode="decimal"
+                          value={p[f.k]}
+                          onChange={(e) => set({ [f.k]: e.target.value } as Partial<PosForm>)}
+                          placeholder={f.ph}
+                          className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {positions.length < 10 && (
+            <button
+              onClick={() => setPositions((prev) => [...prev, emptyPos()])}
+              className="mt-3 w-full rounded-xl border border-dashed border-primary/50 py-2 text-xs font-bold uppercase tracking-widest text-primary"
+            >
+              + Add another position
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="mt-4">
+        <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Market</div>
+        <div className="mt-2 flex flex-wrap gap-2">
+          {marketsSel.map((m) => (
+            <button
+              key={m}
+              onClick={() => setMarket(m)}
+              className={cn(
+                "rounded-full border px-3 py-1.5 text-xs font-semibold",
+                market === m
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border/60 bg-card text-muted-foreground",
+              )}
+            >
+              {m}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="mt-4 rounded-2xl border border-border/60 bg-card p-4">
+        <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+          Quick context
+        </div>
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          Two taps — it sharpens how {AI_NAME} grades your chart.
+        </p>
+        <div className="mt-3">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Session</div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {(["London", "New York", "Asian", "Other"] as const).map((s) => (
+              <button
+                key={s}
+                onClick={() => setSessionCtx(s)}
+                className={cn(
+                  "rounded-full border px-3 py-1.5 text-xs font-semibold",
+                  sessionCtx === s
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border/60 bg-background text-muted-foreground",
+                )}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="mt-3">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Strategy</div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {(["SMC", "Price Action", "Retail", "Other"] as const).map((s) => (
+              <button
+                key={s}
+                onClick={() => setStrategy(s)}
+                className={cn(
+                  "rounded-full border px-3 py-1.5 text-xs font-semibold",
+                  strategy === s
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border/60 bg-background text-muted-foreground",
+                )}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="mt-3">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+            Risk profile
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {RISK_PROFILES.map((r) => (
+              <button
+                key={r}
+                onClick={() => setRiskProfile(r)}
+                className={cn(
+                  "rounded-full border px-3 py-1.5 text-xs font-semibold",
+                  riskProfile === r
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border/60 bg-background text-muted-foreground",
+                )}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            Affects position size only (Safe 0.5x · Balanced 1x · Aggressive 1.5x) — never the grade,
+            confidence or levels. Always capped by your account risk limits.
+          </p>
+        </div>
+      </div>
+
+      <div
+
+        onClick={() => fileRef.current?.click()}
+        className="mt-5 cursor-pointer rounded-2xl border border-dashed border-primary/40 bg-primary/5 p-6 text-center"
+      >
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          className="hidden"
+          onChange={async (e) => {
+            const f = e.target.files?.[0];
+            if (!f) return;
+            if (f.size > 8 * 1024 * 1024) {
+              setError("Image too large (max 8MB)");
+              return;
+            }
+            setError(null);
+            setReading(true);
+            try {
+              // Read file bytes immediately — mobile browsers (esp. iOS Safari)
+              // may invalidate the File reference if we defer reading until Analyze.
+              // Downscale before upload — big phone/MT4 screenshots are the single
+              // biggest contributor to slow detection + grading round-trips.
+              const { base64, mime } = await prepareChartImage(f);
+              setFileData({ base64, mime, name: f.name, size: f.size });
+              // Persist the screenshot to storage in the background so the
+              // graded trade keeps a durable, CDN-cacheable chart reference.
+              uploadRef.current = session?.user.id
+                ? uploadChartImage(session.user.id, base64, mime)
+                : Promise.resolve(null);
+              if (preview) URL.revokeObjectURL(preview);
+              // Build preview from the base64 we already have, not from the
+              // (possibly stale) File blob URL.
+              setPreview(`data:${mime};base64,${base64}`);
+              setReading(false);
+              // Try to read pair + timeframe straight off the chart's labels.
+              setDetected(false);
+              setShowManual(false);
+              setDetecting(true);
+              // Detection runs in the background so the rest of the form is
+              // usable (and Analyze can fire) without waiting on the vision pass.
+              void (async () => {
+                try {
+                  const meta = await detectFn({ data: { image_base64: base64, image_mime: mime } });
+                setBinaryTimer(meta?.binary_timer ?? null);
+                setPlatform(meta?.platform ?? null);
+                // Binary platform screenshots always grade as a Binary contract.
+                if (meta?.is_binary_platform) setType("Binary");
+                if (meta?.pair && meta?.timeframe && (meta.confidence ?? 0) >= 0.7) {
+                  setPair(meta.pair);
+                  setTimeframe(meta.timeframe);
+                  setDetected(true);
+                  if (meta.market && market === "Auto-Detect") setMarket(meta.market);
+                } else {
+                  if (meta?.pair) setPair(meta.pair);
+                  if (meta?.timeframe) setTimeframe(meta.timeframe);
+                  setShowManual(true);
+                }
+                } catch {
+                  setShowManual(true);
+                } finally {
+                  setDetecting(false);
+                }
+              })();
+            } catch (err: any) {
+              setError("Couldn't read that image — please choose it again");
+              setFileData(null);
+              setShowManual(true);
+            } finally {
+              setReading(false);
+              // Reset the input so re-selecting the same file still fires change
+              if (fileRef.current) fileRef.current.value = "";
+            }
+          }}
+        />
+        {reading ? (
+          <div className="flex flex-col items-center gap-2 py-6 text-xs text-muted-foreground">
+            <Loader2 className="h-5 w-5 animate-spin" />
+            Reading image…
+          </div>
+        ) : preview ? (
+          <div className="relative">
+            <img src={preview} alt="chart preview" className="mx-auto max-h-56 rounded-xl" />
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setFileData(null);
+                setPreview(null);
+              }}
+              className="absolute right-1 top-1 grid h-7 w-7 place-items-center rounded-full bg-background/80 text-muted-foreground"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <div className="mt-2 text-[11px] text-muted-foreground">{fileData?.name}</div>
+          </div>
+        ) : (
+          <>
+            <div className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-primary/15 text-primary">
+              <Upload className="h-5 w-5" />
+            </div>
+            <div className="mt-3 text-sm font-semibold">Drop chart screenshot or trade journal entry</div>
+            <div className="mt-1 text-[11px] text-muted-foreground">PNG, JPG, WEBP · max 8MB</div>
+            <Button variant="neon" size="sm" className="mt-4 rounded-full" type="button">
+              Choose file
+            </Button>
+          </>
+        )}
+      </div>
+
+      {detecting && (
+        <div className="mt-3 flex items-center gap-2 rounded-xl border border-border/60 bg-card px-3 py-2 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Reading pair &amp; timeframe from the chart…
+        </div>
+      )}
+
+      {!detecting && fileData && detected && !showManual && (
+        <div className="mt-3 flex items-center justify-between rounded-xl border border-primary/40 bg-primary/5 px-3 py-2">
+          <div>
+            <div className="text-sm font-bold">
+              {pair} · {timeframe}
+            </div>
+            <div className="mt-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary">
+              Detected from chart
+            </div>
+          </div>
+          <button
+            onClick={() => setShowManual(true)}
+            className="rounded-full border border-border/60 px-3 py-1 text-[11px] font-semibold text-muted-foreground"
+          >
+            Change
+          </button>
+        </div>
+      )}
+
+      {!detecting && (showManual || (fileData && !detected)) && (
+        <div className="mt-3">
+          {!detected && fileData && (
+            <div className="mb-2 text-[11px] text-red-400">
+              Couldn&apos;t read the pair/timeframe off this chart — please enter them.
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Pair</label>
+              <input
+                value={pair}
+                onChange={(e) => {
+                  setPair(e.target.value);
+                  setDetected(false);
+                }}
+                placeholder="EURUSD"
+                className={cn(
+                  "mt-1 w-full rounded-xl border bg-card px-3 py-2 text-sm outline-none focus:border-primary",
+                  pair.trim() ? "border-border/60" : "border-red-500/60",
+                )}
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+                Timeframe
+              </label>
+              <select
+                value={timeframe}
+                onChange={(e) => setTimeframe(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-border/60 bg-card px-3 py-2 text-sm outline-none focus:border-primary"
+              >
+                {["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1"].map((t) => (
+                  <option key={t}>{t}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!isManagement && (
+      <div className="mt-5">
+        <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Trade type</div>
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          {tradeTypes.map((t) => (
+            <button
+              key={t.k}
+              onClick={() => setType(t.k)}
+              className={cn(
+                "flex items-center justify-between rounded-xl border p-3 text-left",
+                type === t.k ? "border-primary bg-primary/10" : "border-border/60 bg-card",
+              )}
+            >
+              <div>
+                <div className="text-sm font-bold">{t.k}</div>
+                <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                  {t.k === "Binary" ? "UP / DOWN call" : "Review"}
+                </div>
+              </div>
+              <div className="flex items-center gap-1 text-xs font-bold text-primary">
+                <Zap className="h-3.5 w-3.5" /> {t.cost}
+              </div>
+            </button>
+          ))}
+        </div>
+        {type === "Binary" && (
+          <p className="mt-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-[11px] leading-relaxed text-warning">
+            Binary mode — for Quotex, IQ Option, Expert Option and Pocket Option. You&apos;ll get a
+            UP / DOWN call with an expiry time and stake guidance instead of entry, stop loss and
+            take profit. {BINARY_RISK_NOTE}.
+          </p>
+        )}
+      </div>
+      )}
+
+      {lotMode === "manual" && !isManagement && type !== "Binary" && (
+        <div className="mt-4">
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Your lot size</label>
+          <input
+            type="number"
+            step="0.01"
+            inputMode="decimal"
+            value={lotInput}
+            onChange={(e) => setLotInput(e.target.value)}
+            placeholder="0.10"
+            className="mt-1 w-full rounded-xl border border-border/60 bg-card px-3 py-2 text-sm outline-none focus:border-primary"
+          />
+          <div className="mt-1 text-[11px] text-muted-foreground">
+            Manual mode — this is shown alongside the graded result, no calculation applied.
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="mt-4 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {error}
+        </div>
+      )}
+
+      {analyze.isPending && <ScanProgress queued={queued} />}
+
+      {session && adLimit > 0 && (
+        <div className="mt-6">
+          <div className="grid grid-cols-2 gap-2 rounded-2xl border border-border/60 bg-card p-1">
+            <button
+              type="button"
+              onClick={() => setPayWithAd(false)}
+              className={cn(
+                "rounded-xl py-2 text-[11px] font-bold transition-colors",
+                !adChoiceOn ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Wallet className="mr-1 inline h-3.5 w-3.5" />
+              {isFreeScan ? "Use free scan" : `Use credits · ${cost} CR`}
+            </button>
+            <button
+              type="button"
+              disabled={!adTypeOk || adsLeft <= 0}
+              onClick={() => setPayWithAd(true)}
+              className={cn(
+                "rounded-xl py-2 text-[11px] font-bold transition-colors disabled:opacity-50",
+                adChoiceOn ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <PlayCircle className="mr-1 inline h-3.5 w-3.5" />
+              Watch Ad to Scan · {adsLeft}/{adLimit}
+            </button>
+          </div>
+          <p className="mt-1.5 text-center text-[10px] text-muted-foreground">
+            {adsLeft <= 0
+              ? `Daily ad scans used (${adLimit}/${adLimit}). Resets at 00:00 UTC.`
+              : !adTypeOk
+                ? "Ad scans work for Scalp and Binary. Single, Swing and Position use credits."
+                : `${adsLeft} ad scan${adsLeft === 1 ? "" : "s"} left today — no credits needed.`}
+          </p>
+        </div>
+      )}
+      {daily.eligible && (
+        <div className="mt-6 flex justify-center">
+          <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-[11px] font-bold text-primary">
+            <Zap className="h-3 w-3" />
+            {daily.ready ? "1 Free Daily Scan Ready" : `Next free scan available in: ${daily.nextLabel}`}
+          </span>
+        </div>
+      )}
+      {trial.ended && credits < cost && !adChoiceOn ? (
+        <Button variant="hero" size="lg" className="mt-6 w-full" asChild>
+          <Link to="/wallet">
+            <Wallet className="h-4 w-4" /> Out of scans — fund your wallet to continue
+          </Link>
+        </Button>
+      ) : (
+      <Button
+        variant="hero"
+        size="lg"
+        className="mt-6 w-full"
+        onClick={onAnalyze}
+        disabled={analyze.isPending}
+      >
+        {analyze.isPending ? (
+          <>
+            <Loader2 className="h-4 w-4 animate-spin" />{" "}
+            {queued ? "Queued — waiting for a slot…" : "Analyzing…"}
+          </>
+        ) : (
+          <>
+            <Sparkles className="h-4 w-4" />{" "}
+            {isManagement ? `Check my open trade with ${AI_NAME}` : `Analyze trade with ${AI_NAME}`} ·{" "}
+            {adChoiceOn ? "Ad" : isFreeScan ? `FREE (${freeScans} left)` : `${cost} CR`}
+          </>
+        )}
+      </Button>
+      )}
+
+
+      <button
+        onClick={() => setDemoOpen(true)}
+        className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-border/60 bg-card py-2.5 text-xs font-semibold text-muted-foreground hover:text-foreground"
+      >
+        <PlayCircle className="h-4 w-4" /> See how this works first — sample scan, 0 CR
+      </button>
+
+      <p className="mt-4 rounded-xl border border-border/60 bg-card/60 p-3 text-[11px] leading-relaxed text-muted-foreground">
+        {disclaimer}
+      </p>
+    </AppShell>
+  );
+}
+
+function ScanResultView({
+  tradeId,
+  data,
+  isPropFirm,
+  pair,
+  timeframe,
+  sample = false,
+  scannedAt,
+}: {
+  tradeId: string;
+  data: AnalyzeResult;
+  isPropFirm: boolean;
+  pair: string;
+  timeframe?: string | null;
+  sample?: boolean;
+  scannedAt?: string;
+}) {
+  const [gatesOpen, setGatesOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [unlockCost, setUnlockCost] = useState(50);
+  const [shared, setShared] = useState(false);
+  const [shareErr, setShareErr] = useState<string | null>(null);
+  const shareFn = useServerFn(shareTradeToFeed);
+  const share = useMutation({
+    mutationFn: () => shareFn({ data: { trade_id: tradeId, unlock_cost: unlockCost } }),
+    onSuccess: () => {
+      setShared(true);
+      setShareOpen(false);
+    },
+    onError: (e: any) => setShareErr(e?.message || "Failed to share"),
+  });
+
+  const score = Math.max(0, Math.min(100, Math.round(Number(data?.score ?? 0))));
+  const gates = data?.gates || {};
+  // Only real gate rows count — v24 nests a numeric `gates_passed` inside the
+  // gates object, which used to be counted as an extra (always-failing) gate.
+  const gateEntries = Object.entries(gates).filter(
+    ([, v]) => v && typeof v === "object" && !Array.isArray(v),
+  ) as [string, any][];
+  const gatesTotal =
+    gateEntries.length ||
+    (typeof (data as any)?.gates_total === "number" ? (data as any).gates_total : 5);
+  const gatesPassedComputed = gateEntries.filter(
+    ([, v]) => (v as any)?.pass === true || (v as any)?.passed === true,
+  ).length;
+  const gatesPassed = gateEntries.length
+    ? gatesPassedComputed
+    : typeof data?.gates_passed === "number"
+      ? data.gates_passed
+      : null;
+  const zoneLow = resultNumber(data?.entry_zone_low) ?? NaN;
+  const zoneHigh = resultNumber(data?.entry_zone_high) ?? NaN;
+  const hasZone = Number.isFinite(zoneLow) || Number.isFinite(zoneHigh);
+  const tps = [
+    { k: "TP1", label: "conservative", v: Number((data as any)?.tp1) },
+    { k: "TP2", label: "primary", v: Number((data as any)?.tp2) },
+    { k: "TP3", label: "extended", v: Number((data as any)?.tp3) },
+  ].filter((t) => Number.isFinite(t.v) && t.v > 0);
+  const counter = (data as any)?.counter_trade as
+    | { explanation?: string | null; entry?: number | null; stop_loss?: number | null; take_profit?: number | null }
+    | null
+    | undefined;
+  const hasCounter =
+    !!counter &&
+    ((counter.entry != null && Number.isFinite(Number(counter.entry))) ||
+      (typeof counter.explanation === "string" && counter.explanation.trim().length > 0));
+  const aiSummary =
+    typeof (data as any)?.ai_summary === "string" && (data as any).ai_summary.trim()
+      ? ((data as any).ai_summary as string).trim()
+      : null;
+  const reasoningBlocks = [
+    { icon: "📊", label: "Signal reasoning", v: (data as any)?.signal_reasoning },
+    { icon: "🌍", label: "Market context", v: (data as any)?.market_context },
+    { icon: "🕯️", label: "Candlestick patterns", v: (data as any)?.candlestick_patterns },
+  ].filter((b) => typeof b.v === "string" && b.v.trim());
+  const actionable =
+    isActionableBias(data?.trade_bias) &&
+    typeof data?.entry === "number" &&
+    typeof data?.stop_loss === "number" &&
+    typeof data?.take_profit === "number";
+  const refunded = Number(data?.refunded_credits ?? 0);
+  const isWait = !isActionableBias(data?.trade_bias);
+  const noEntryReason =
+    typeof (data as any)?.no_entry_reason === "string" && (data as any).no_entry_reason.trim()
+      ? ((data as any).no_entry_reason as string).trim()
+      : null;
+  const pendingType = showPendingResult(data?.trade_bias) &&
+    typeof data?.pending_order_type === "string" && hasResultValue(data.pending_order_type)
+      ? data.pending_order_type.trim() : null;
+  const hasLevels = [data?.entry, data?.stop_loss, data?.take_profit,
+    data?.entry_zone_low, data?.entry_zone_high, data?.tp1, data?.tp2, data?.tp3].some(hasResultValue);
+  const hasPendingLevels = !!pendingType && [data?.pending_entry, data?.pending_stop_loss,
+    data?.pending_take_profit, data?.pending_lot_size].some(hasResultValue);
+  const latestEntry = sample ? null : latestEntryLine({ bias: data.trade_bias, pending: !!pendingType,
+    scannedAt, entry: data.entry, stop: data.stop_loss, tp2: data.tp2 ?? data.take_profit });
+  const safetyReason = data.invalidation_reason?.startsWith("Safety check:") ? data.invalidation_reason : null;
+  // Code-computed clocks (never AI text): detected timeframe wins over the selected one.
+  const detectedTf = (data as any)?.detected_timeframe ?? timeframe;
+  const [pendingExpired, setPendingExpired] = useState(false);
+  const pendingUntil = !sample && pendingType && scannedAt
+    ? pendingValidUntil({ scannedAt, timeframe: detectedTf, orderType: pendingType })
+    : null;
+  const isConditional = /CONDITIONAL/i.test(String(data?.trade_bias ?? ""));
+  const marketLive = actionable && !pendingType;
+  const checkBack = !sample && !pendingType && !marketLive && scannedAt
+    ? checkBackAt({ scannedAt, timeframe: detectedTf, kind: isConditional ? "manage" : "wait" })
+    : null;
+  const watchZones: string[] = (() => {
+    const raw = (data as any)?.key_levels_watch;
+    const list = Array.isArray(raw)
+      ? raw
+      : typeof raw === "string"
+        ? raw.split(/[,;]/)
+        : [];
+    return list
+      .map((z: any) => String(z).trim())
+      .filter(Boolean)
+      .slice(0, 3);
+  })();
+
+  return (
+    <div className="mt-4 space-y-4">
+      {safetyReason && <p className="text-xs leading-relaxed text-destructive">{safetyReason}</p>}
+      {checkBack && <CheckBackCard at={checkBack} />}
+      <div className="rounded-2xl border border-border/60 bg-card p-5 text-center">
+        <BigScoreRing value={score} />
+        <div className="mt-3 flex items-center justify-center gap-2">
+          {data?.trade_bias && (
+            <span className="rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
+              {data.trade_bias}
+            </span>
+          )}
+          {typeof data?.confidence_pct === "number" && (
+            <span className="rounded-full border border-border/60 bg-background px-2.5 py-0.5 text-[11px] font-semibold text-muted-foreground">
+              {Math.round(data.confidence_pct)}% confidence
+            </span>
+          )}
+          {gatesPassed !== null && (
+            <span className="rounded-full border border-border/60 bg-background px-2.5 py-0.5 text-[11px] font-semibold text-muted-foreground">
+              {gatesPassed}/{gatesTotal} gates
+            </span>
+          )}
+        </div>
+      </div>
+
+      {data?.invalidation_triggered && (
+        <div className="flex items-start gap-2 rounded-2xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <div className="font-bold">Invalidation triggered</div>
+            <div className="mt-0.5 opacity-90">{data.invalidation_reason || "Setup invalidated."}</div>
+          </div>
+        </div>
+      )}
+
+      {refunded > 0 && (
+        (data as any)?.low_clarity_refund ? (
+        <div className="rounded-2xl border border-warning/40 bg-warning/10 p-3 text-xs font-semibold text-warning">
+          Your chart was unclear — {REVIEW_FEE_NOTE} Try uploading a cleaner screenshot.
+        </div>
+        ) : (
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-3 text-xs font-semibold text-primary">
+          {REVIEW_FEE_NOTE}
+        </div>
+        )
+      )}
+
+      {(data as any)?.free_scan && (
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-3 text-xs font-semibold text-primary">
+          Free scan used — 0 CR charged.{" "}
+          {Number((data as any).free_scans_remaining) > 0
+            ? `${(data as any).free_scans_remaining} free scan${
+                Number((data as any).free_scans_remaining) === 1 ? "" : "s"
+              } left.`
+            : "That was your last free scan — normal pricing applies from here."}
+        </div>
+      )}
+
+      {isWait && (
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
+          <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
+            <ShieldCheck className="h-3 w-3" /> Disciplined Verdict
+          </span>
+          <p className="mt-2 text-sm leading-relaxed">
+            {AI_NAME} doesn&apos;t force a trade that isn&apos;t there. This is the same discipline a
+            funded prop trader uses to protect their account — a forced entry now often costs more
+            than the setup would ever pay back.
+          </p>
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 gap-2">
+        <StatCard label="Risk : Reward" preserveEmpty value={resultRewardRatio(
+          Object.prototype.hasOwnProperty.call(data, "risk_to_reward")
+            ? (data as any).risk_to_reward : data?.risk_reward_ratio)} />
+        <StatCard label="Risk assessment" value={data?.risk_assessment || "—"} />
+      </div>
+
+      {hasLevels ? (
+        hasZone || tps.length > 1 ? (
+          <div className="space-y-2">
+            {(hasZone || hasResultValue(data?.entry)) && <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
+              <div className="flex items-center justify-between">
+                <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
+                  Entry zone
+                </div>
+                {typeof (data as any)?.entry_order_type === "string" &&
+                  (data as any).entry_order_type.trim() && (
+                    <span className="rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-primary">
+                      {(data as any).entry_order_type}
+                    </span>
+                  )}
+              </div>
+              <div className="mt-1 text-2xl font-black">
+                {Number.isFinite(zoneLow) && Number.isFinite(zoneHigh)
+                  ? `${zoneLow} – ${zoneHigh}`
+                  : hasZone ? [resultValue(data?.entry_zone_low), resultValue(data?.entry_zone_high)].join(" – ") : resultValue(data?.entry)}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                Fill anywhere in this zone. Shared card and journal use the midpoint{" "}
+                {resultValue(data?.entry)}.
+              </div>
+              {latestEntry && <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{latestEntry}</p>}
+            </div>}
+            <div className="grid grid-cols-2 gap-2">
+              <CopyStat label="Entry (mid)" value={String(data?.entry)} />
+              <CopyStat label="Stop loss" value={String(data?.stop_loss)} />
+            </div>
+            <div
+              className={cn(
+                "grid gap-2",
+                tps.length === 3 ? "grid-cols-3" : tps.length === 2 ? "grid-cols-2" : "grid-cols-1",
+              )}
+            >
+              {(tps.length
+                ? tps
+                : [{ k: "TP", label: "target", v: Number(data?.take_profit) }]
+              ).map((t) => (
+                <CopyStat key={t.k} label={`${t.k} · ${t.label}`} value={String(t.v)} />
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-3 gap-2">
+            <CopyStat label="Entry" value={String(data?.entry)} />
+            <CopyStat label="Stop loss" value={String(data?.stop_loss)} />
+            <CopyStat label="Take profit" value={String(data?.take_profit)} />
+          </div>
+        )
+      ) : pendingType ? null : noEntryReason ? (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            No valid entry location
+          </div>
+          <p className="mt-2 text-sm leading-relaxed">{noEntryReason}</p>
+        </div>
+      ) : null}
+
+      {hasLevels && !hasZone && tps.length <= 1 && latestEntry && <p className="text-[11px] leading-relaxed text-muted-foreground">{latestEntry}</p>}
+
+      {hasPendingLevels && pendingType && pendingUntil && (
+        <PendingValidUntilCard until={pendingUntil} onExpiredChange={setPendingExpired} />
+      )}
+      {hasPendingLevels && pendingType && (
+        <div className={cn("rounded-2xl border border-warning/50 bg-warning/5 p-4", pendingExpired && "opacity-50 grayscale")}>
+          <div className="flex items-center gap-2">
+            <Clock3 className="h-4 w-4 text-warning" />
+            <span className="text-[11px] font-bold uppercase tracking-widest text-warning">
+              Pending setup — not live yet
+            </span>
+          </div>
+          <div className="mt-2 text-lg font-black">{pendingType}</div>
+          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+            Price has not reached this level. Place it as a {pendingType.toLowerCase()} order on your
+            platform — do not enter at market.
+          </p>
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            <CopyStat label="Entry" value={String((data as any).pending_entry ?? "—")} />
+            <CopyStat label="Stop loss" value={String((data as any).pending_stop_loss ?? "—")} />
+            <CopyStat label="Take profit" value={String((data as any).pending_take_profit ?? "—")} />
+          </div>
+          {typeof (data as any).pending_lot_size === "number" && (
+            <div className="mt-2">
+              <CopyStat label="Lot size" value={String((data as any).pending_lot_size)} />
+            </div>
+          )}
+          {typeof (data as any).pending_note === "string" && (data as any).pending_note.trim() && (
+            <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
+              {(data as any).pending_note}
+            </p>
+          )}
+        </div>
+      )}
+
+      {aiSummary && (
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-primary">
+            <Sparkles className="h-3.5 w-3.5" /> What {AI_NAME} would do
+          </div>
+          <p className="mt-2 text-sm leading-relaxed">{aiSummary}</p>
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            A preference based on gate strength — not a guarantee.
+          </p>
+        </div>
+      )}
+
+      {hasCounter && (
+        <div className="rounded-2xl border border-warning/50 bg-warning/5 p-4">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-warning" />
+            <span className="text-[11px] font-bold uppercase tracking-widest text-warning">
+              Counter-trade · high risk scenario
+            </span>
+          </div>
+          {typeof counter?.explanation === "string" && counter.explanation.trim() && (
+            <p className="mt-2 text-sm leading-relaxed">{counter.explanation}</p>
+          )}
+          {counter?.entry != null && Number.isFinite(Number(counter.entry)) && (
+            <div className="mt-3 grid grid-cols-3 gap-2">
+              <CopyStat label="Entry" value={String(counter?.entry)} />
+              <CopyStat label="Stop loss" value={String(counter?.stop_loss ?? "—")} />
+              <CopyStat label="Take profit" value={String(counter?.take_profit ?? "—")} />
+            </div>
+          )}
+          <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
+            This is what triggers if the primary thesis fails — it is not a second recommendation.
+          </p>
+        </div>
+      )}
+
+      {reasoningBlocks.length > 0 && (
+        <div className="rounded-2xl border border-border/60 bg-card divide-y divide-border/60">
+          {reasoningBlocks.map((b) => (
+            <div key={b.label} className="p-4">
+              <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+                <span className="mr-1">{b.icon}</span>
+                {b.label}
+              </div>
+              <p className="mt-2 text-sm leading-relaxed">{String(b.v)}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {typeof (data as any)?.conditional_entry === "string" &&
+        (data as any).conditional_entry.trim() && (
+          <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
+            <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
+              Armed plan — not live
+            </div>
+            <p className="mt-2 text-sm leading-relaxed">{(data as any).conditional_entry}</p>
+            <p className="mt-2 text-[11px] text-muted-foreground">
+              Price has not reached this level. Re-scan once it does — don&apos;t place it as a live trade now.
+            </p>
+          </div>
+        )}
+
+      {typeof (data as any)?.active_model === "string" && (data as any).active_model.trim() && (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            {actionable ? "Execution model" : "Analysis model"}
+            <TutorialHint topic="Reading Signals" />
+          </div>
+
+          <p className="mt-2 text-sm font-semibold">{(data as any).active_model}</p>
+          {!actionable && (
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              No live entry on a WAIT verdict — this is the lens the AI used to read the chart, not a
+              playbook you execute now.
+            </p>
+          )}
+        </div>
+      )}
+
+
+      {data?.lot_sizing_mode === "automatic" && ((hasLevels || hasPendingLevels) && hasResultValue(data?.suggested_lot_size) || (data as any)?.suggested_lot_below_min) ? (
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-primary">Suggested Lot Size (Automatic)</div>
+          <div className="mt-1 text-2xl font-black">
+            {typeof data?.suggested_lot_size === "number" && (hasLevels || hasPendingLevels) && hasResultValue(data.suggested_lot_size)
+              ? data.suggested_lot_size.toFixed(2)
+              : (data as any)?.suggested_lot_below_min
+                ? "N/A (stop too wide for this account)"
+                : "—"}
+          </div>
+          <div className="mt-1 text-[11px] text-muted-foreground">
+            {!hasLevels
+              ? "Not applicable — no valid entry location."
+              : typeof data?.suggested_lot_size === "number"
+              ? "Based on your current balance and risk %. Confirm before entering any trade."
+              : (data as any)?.suggested_lot_below_min
+                ? "Your risk amount is too small for this stop distance at the 0.01 minimum lot."
+                : "Not enough data (stop-loss distance missing) to compute a lot size."}
+          </div>
+          {(data as any)?.risk_profile_applied && (
+            <div className="mt-2 text-[11px] font-semibold text-muted-foreground">
+              Risk profile applied: {(data as any).risk_profile_applied}
+            </div>
+          )}
+          {(data as any)?.risk_profile_note && (
+            <div className="mt-1 text-[11px] text-warning">{(data as any).risk_profile_note}</div>
+          )}
+        </div>
+      ) : typeof data?.user_lot_size === "number" && data.user_lot_size > 0 ? (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Your Lot Size (Manual)</div>
+          <div className="mt-1 text-2xl font-black">{data.user_lot_size}</div>
+        </div>
+      ) : null}
+
+      {gateEntries.length > 0 && (
+        <div className="rounded-2xl border border-border/60 bg-card">
+          <div className="flex items-center px-4">
+            <button
+              onClick={() => setGatesOpen((v) => !v)}
+              className="flex flex-1 items-center justify-between py-3 text-sm font-semibold"
+            >
+              View full gate breakdown
+              <ChevronDown className={cn("h-4 w-4 transition", gatesOpen && "rotate-180")} />
+            </button>
+            <TutorialHint topic="Understanding Gates" className="ml-2" />
+          </div>
+
+          {gatesOpen && (
+            <div className="divide-y divide-border/60 border-t border-border/60">
+              {gateEntries.map(([k, v]) => (
+                <div key={k} className="flex items-start gap-3 px-4 py-3">
+                  {v?.pass || (v as any)?.passed ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" />
+                  ) : (
+                    <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold capitalize">{k.replace(/_/g, " ")}</div>
+                    {v?.detail && (
+                      <div className="mt-0.5 text-xs text-muted-foreground">{v.detail}</div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {data?.overall_rationale && data.overall_rationale !== (data as any)?.signal_reasoning && (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Overall rationale</div>
+          <p className="mt-2 text-sm leading-relaxed">{data.overall_rationale}</p>
+        </div>
+      )}
+
+      {typeof (data as any)?.what_would_flip_it === "string" &&
+        (data as any).what_would_flip_it.trim() && (
+          <div className="rounded-2xl border border-border/60 bg-card p-4">
+            <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+              What would flip it
+            </div>
+            <p className="mt-2 text-sm leading-relaxed">{(data as any).what_would_flip_it}</p>
+          </div>
+        )}
+
+      {isPropFirm && data?.prop_firm_notes && (
+        <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-primary">Prop firm notes</div>
+          <p className="mt-2 text-sm leading-relaxed">{data.prop_firm_notes}</p>
+        </div>
+      )}
+
+      {data?.next_scan_suggestion && !checkBack && (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            When to check again
+          </div>
+          <p className="mt-2 text-sm leading-relaxed">{data.next_scan_suggestion}</p>
+        </div>
+      )}
+
+      {watchZones.length > 0 && (
+        <NotifyMeAlert
+          pair={pair}
+          timeframe={timeframe}
+          tradeId={tradeId}
+          zones={watchZones}
+          note={data?.next_scan_suggestion ?? null}
+          disabled={sample}
+        />
+      )}
+
+      {sample ? null : (data as any)?.auto_posted ? (
+        <div className="rounded-2xl border border-success/40 bg-success/10 p-3 text-center text-xs font-semibold text-success">
+          ✓ Auto-posted to your profile and the community feed ({(data as any).auto_post_unlock_cost ?? 50} CR
+          to unlock). You can turn auto-posting off in Settings.
+        </div>
+      ) : !actionable ? (
+        <div className="rounded-2xl border border-border/60 bg-card p-3 text-center text-xs text-muted-foreground">
+          {isActionableBias(data?.trade_bias) && !hasLevels
+            ? "Sharing is available for setups with an entry, stop and target — this scan has no valid entry location to unlock."
+            : "Sharing is available for actionable setups only — a WAIT verdict has no entry, stop or target to unlock."}
+        </div>
+      ) : shared ? (
+        <div className="rounded-2xl border border-success/40 bg-success/10 p-3 text-center text-xs font-semibold text-success">
+          ✓ Shared to community feed
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="flex items-start gap-3">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold">Share this setup to the community feed</div>
+              <div className="mt-0.5 text-[11px] text-muted-foreground">
+                Off by default — turn it on to publish this graded setup.
+              </div>
+            </div>
+            <button
+              role="switch"
+              aria-checked={shareOpen}
+              aria-label="Share this setup to the community feed"
+              onClick={() => {
+                setShareErr(null);
+                setShareOpen((v) => !v);
+              }}
+              className={cn(
+                "ml-auto mt-0.5 h-6 w-11 shrink-0 rounded-full border transition",
+                shareOpen ? "border-primary bg-primary" : "border-border/60 bg-background",
+              )}
+            >
+              <span
+                className={cn(
+                  "block h-4 w-4 rounded-full bg-background shadow transition",
+                  shareOpen ? "ml-6 bg-primary-foreground" : "ml-1 bg-muted-foreground",
+                )}
+              />
+            </button>
+          </div>
+          {shareOpen && (
+          <div className="mt-4 border-t border-border/60 pt-3">
+          <div className="text-sm font-semibold">Set unlock cost</div>
+          <div className="mt-1 text-[11px] text-muted-foreground">Followers pay this many credits to unlock your full setup. You keep the creator revenue share set by the platform.</div>
+          <div className="mt-3 flex items-center gap-2">
+            <input
+              type="number"
+              min={0}
+              max={10000}
+              value={unlockCost}
+              onChange={(e) => setUnlockCost(Math.max(0, Math.min(10000, Number(e.target.value) || 0)))}
+              className="w-24 rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+            />
+            <span className="text-xs text-muted-foreground">CR</span>
+            <Button
+              size="sm"
+              variant="hero"
+              className="ml-auto"
+              disabled={share.isPending}
+              onClick={() => share.mutate()}
+            >
+              {share.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <>
+                  <Share2 className="h-3.5 w-3.5" /> Confirm &amp; share
+                </>
+              )}
+            </Button>
+          </div>
+          {shareErr && <div className="mt-2 text-xs text-destructive">{shareErr}</div>}
+          </div>
+          )}
+        </div>
+      )}
+
+      {/* Anything a custom master prompt returns that the polished blocks above
+          don't already show. Renders nothing for standard v23 output. */}
+      <DynamicScanFields data={data} />
+
+      <WhatsAppChannelCard className="mt-4" />
+    </div>
+
+  );
+}
+
+function StatCard({ label, value, preserveEmpty = false }: { label: string; value: string; preserveEmpty?: boolean }) {
+  if (!preserveEmpty && !hasResultValue(value)) return null;
+  return (
+    <div className="rounded-2xl border border-border/60 bg-card p-3">
+      <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">{label}</div>
+      <div className="mt-1 text-sm font-semibold">{resultValue(value)}</div>
+    </div>
+  );
+}
+
+/** Tap-to-copy price level — used for both live and pending setups. */
+function CopyStat({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false);
+  const display = resultValue(value);
+  if (!hasResultValue(value)) return null;
+  return (
+    <button
+      type="button"
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(display);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1200);
+        } catch {
+          /* clipboard unavailable */
+        }
+      }}
+      className="rounded-2xl border border-border/60 bg-card p-3 text-left transition hover:border-primary"
+    >
+      <div className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+        {label}
+        <Copy className="h-2.5 w-2.5" />
+      </div>
+      <div className="mt-1 text-sm font-semibold">{copied ? "Copied!" : display}</div>
+    </button>
+  );
+}
+
+/**
+ * Binary-options result. No entry/SL/TP — binary platforms don't have them.
+ * Direction, expiry window, confidence and a capped stake suggestion instead.
+ */
+function BinaryResultView({
+  tradeId,
+  data,
+  pair,
+  timeframe,
+  scannedAt,
+  balance,
+}: {
+  tradeId: string;
+  data: any;
+  pair: string;
+  timeframe?: string | null;
+  scannedAt?: string;
+  balance?: number;
+}) {
+  const [shareOpen, setShareOpen] = useState(false);
+  const [unlockCost, setUnlockCost] = useState(50);
+  const [shared, setShared] = useState(false);
+  const [shareErr, setShareErr] = useState<string | null>(null);
+  const shareFn = useServerFn(shareTradeToFeed);
+  const share = useMutation({
+    mutationFn: () => shareFn({ data: { trade_id: tradeId, unlock_cost: unlockCost } }),
+    onSuccess: () => {
+      setShared(true);
+      setShareOpen(false);
+    },
+    onError: (e: any) => setShareErr(e?.message || "Failed to share"),
+  });
+
+  const dir: "UP" | "DOWN" | null =
+    data?.binary_direction === "UP" ? "UP" : data?.binary_direction === "DOWN" ? "DOWN" : null;
+  const confidence = Math.max(0, Math.min(100, Math.round(Number(data?.confidence_pct ?? data?.score ?? 0))));
+  const expiry: string = normalizeBinaryExpiryLabel(data?.binary_expiry, timeframe);
+  const investPct = Math.min(
+    BINARY_MAX_INVEST_PCT,
+    Math.max(0.5, Number(data?.binary_invest_pct) || 1),
+  );
+  const stake = balance && balance > 0 ? (balance * investPct) / 100 : null;
+  const refunded = Number(data?.refunded_credits ?? 0);
+  // Code-computed binary clock: next candle open after the scan, per-timeframe expiry.
+  const clock = scannedAt
+    ? binaryClock({ scannedAt, timeframe: data?.detected_timeframe ?? timeframe })
+    : null;
+  const otc = hasOtcFlag(data?.flags);
+
+  return (
+    <div className="mt-4 space-y-4">
+      {otc && <OtcFeedBanner />}
+      {clock && dir && <BinaryClockCard placeAt={clock.placeAt} expiresAt={clock.expiresAt} />}
+      <div className="rounded-2xl border border-border/60 bg-card p-6 text-center">
+        <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+          {pair} · {timeframe} · Binary
+        </div>
+        <div
+          className={cn(
+            "mt-2 text-6xl font-black tracking-tight",
+            dir === "UP" ? "text-success" : dir === "DOWN" ? "text-destructive" : "text-muted-foreground",
+          )}
+        >
+          {dir ?? "NO TRADE"}
+        </div>
+        <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-background px-3 py-1 text-[11px] font-semibold text-muted-foreground">
+          <TrendingUp className="h-3.5 w-3.5" /> {confidence}% confidence
+        </div>
+      </div>
+
+      {refunded > 0 && (
+        <div className="rounded-2xl border border-warning/40 bg-warning/10 p-3 text-xs font-semibold text-warning">
+          {data?.low_clarity_refund
+            ? `Your chart was unclear — ${REVIEW_FEE_NOTE} Try uploading a cleaner screenshot.`
+            : `No directional edge on this chart. ${REVIEW_FEE_NOTE}`}
+        </div>
+      )}
+
+      {data?.free_scan && (
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-3 text-xs font-semibold text-primary">
+          Free scan used — 0 CR charged.
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 gap-2">
+        <StatCard label="Recommended expiry" value={expiry} />
+        <StatCard label="Confidence" value={`${confidence}/100`} />
+      </div>
+
+      <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
+        <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
+          Suggested investment
+        </div>
+        <div className="mt-1 text-2xl font-black">
+          {investPct.toFixed(1)}% of balance
+          {stake != null && (
+            <span className="ml-2 text-sm font-semibold text-muted-foreground">
+              ≈ {stake.toFixed(2)}
+            </span>
+          )}
+        </div>
+        <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+          Capped at {BINARY_MAX_INVEST_PCT}% of your balance per trade.
+        </p>
+        {(data as any)?.risk_profile_applied && (
+          <p className="mt-1 text-[11px] font-semibold text-muted-foreground">
+            Risk profile applied: {(data as any).risk_profile_applied}
+          </p>
+        )}
+        {(data as any)?.risk_profile_note && (
+          <p className="mt-1 text-[11px] text-warning">{(data as any).risk_profile_note}</p>
+        )}
+      </div>
+
+      <div className="flex items-start gap-2 rounded-2xl border border-destructive/40 bg-destructive/10 p-3 text-xs font-semibold text-destructive">
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+        <span>{data?.binary_note || BINARY_RISK_NOTE}</span>
+      </div>
+
+      {data?.overall_rationale && (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            Why this direction
+          </div>
+          <p className="mt-2 text-sm leading-relaxed">{data.overall_rationale}</p>
+        </div>
+      )}
+
+      {typeof data?.what_would_flip_it === "string" && data.what_would_flip_it.trim() && (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            What would flip it
+          </div>
+          <p className="mt-2 text-sm leading-relaxed">{data.what_would_flip_it}</p>
+        </div>
+      )}
+
+      {!dir ? (
+        <div className="rounded-2xl border border-border/60 bg-card p-3 text-center text-xs text-muted-foreground">
+          {data?.no_entry_reason || "No readable directional edge on this chart — sharing is off."}
+        </div>
+      ) : shared ? (
+        <div className="rounded-2xl border border-success/40 bg-success/10 p-3 text-center text-xs font-semibold text-success">
+          ✓ Shared to community feed
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="flex items-start gap-3">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold">Share this signal to the community feed</div>
+              <div className="mt-0.5 text-[11px] text-muted-foreground">
+                Off by default — turn it on to publish this binary call.
+              </div>
+            </div>
+            <button
+              role="switch"
+              aria-checked={shareOpen}
+              aria-label="Share this signal to the community feed"
+              onClick={() => {
+                setShareErr(null);
+                setShareOpen((v) => !v);
+              }}
+              className={cn(
+                "ml-auto mt-0.5 h-6 w-11 shrink-0 rounded-full border transition",
+                shareOpen ? "border-primary bg-primary" : "border-border/60 bg-background",
+              )}
+            >
+              <span
+                className={cn(
+                  "block h-4 w-4 rounded-full shadow transition",
+                  shareOpen ? "ml-6 bg-primary-foreground" : "ml-1 bg-muted-foreground",
+                )}
+              />
+            </button>
+          </div>
+          {shareOpen && (
+            <div className="mt-4 border-t border-border/60 pt-3">
+              <div className="text-sm font-semibold">Set unlock cost</div>
+              <div className="mt-3 flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={unlockCost}
+                  onChange={(e) =>
+                    setUnlockCost(Math.max(0, Math.min(10000, Number(e.target.value) || 0)))
+                  }
+                  className="w-24 rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                />
+                <span className="text-xs text-muted-foreground">CR</span>
+                <Button
+                  size="sm"
+                  variant="hero"
+                  className="ml-auto"
+                  disabled={share.isPending}
+                  onClick={() => share.mutate()}
+                >
+                  {share.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <>
+                      <Share2 className="h-3.5 w-3.5" /> Confirm &amp; share
+                    </>
+                  )}
+                </Button>
+              </div>
+              {shareErr && <div className="mt-2 text-xs text-destructive">{shareErr}</div>}
+            </div>
+          )}
+        </div>
+      )}
+
+      <DynamicScanFields data={data} />
+    </div>
+
+  );
+}
+
+const ACTION_STYLES: Record<string, string> = {
+  HOLD: "border-primary/50 bg-primary/10 text-primary",
+  "MOVE SL TO BREAKEVEN": "border-success/50 bg-success/10 text-success",
+  "TRAIL SL": "border-success/50 bg-success/10 text-success",
+  "PARTIAL CLOSE": "border-amber-500/50 bg-amber-500/10 text-amber-400",
+  "CLOSE NOW": "border-destructive/50 bg-destructive/10 text-destructive",
+};
+
+function PositionResultCard({
+  p,
+  index,
+  pair,
+  timeframe,
+}: {
+  p: any;
+  index: number;
+  pair: string;
+  timeframe?: string | null;
+}) {
+  const action = String(p?.recommended_action || "HOLD").toUpperCase();
+  const style = ACTION_STYLES[action] ?? ACTION_STYLES.HOLD;
+  const noPosition = !hasResultValue(p?.entry);
+  return (
+    <div className="rounded-2xl border border-border/60 bg-card p-4">
+      <div className="flex items-center gap-2">
+        <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+          {p?.label || `Position ${index + 1}`}
+        </div>
+        <span className="ml-auto rounded-full border border-border/60 px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">
+          {p?.source === "chart_detected"
+            ? "Detected from chart"
+            : p?.source === "user_input"
+              ? "You entered this"
+              : "Not found"}
+        </span>
+      </div>
+
+      <div className={cn("mt-3 rounded-xl border p-4 text-center", style)}>
+        <div className="text-[10px] font-bold uppercase tracking-widest opacity-80">
+          Recommended action
+        </div>
+        <div className="mt-1 text-xl font-black leading-tight">{action}</div>
+        {typeof p?.confidence_pct === "number" && (
+          <div className="mt-1 text-[11px] font-semibold opacity-80">
+            {Math.round(p.confidence_pct)}% confidence
+          </div>
+        )}
+        {action === "HOLD" && p?.hold_strength && (
+          <div className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-current/40 px-2.5 py-1 text-[10px] font-bold uppercase tracking-widest">
+            Hold strength · {p.hold_strength}
+          </div>
+        )}
+      </div>
+
+      {p?.guardrail_note && (
+        <div className="mt-3 rounded-xl border border-destructive/40 bg-destructive/10 p-3">
+          <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-destructive">
+            <AlertTriangle className="h-3.5 w-3.5" /> Safety override
+          </div>
+          <p className="mt-1 text-sm leading-relaxed">{p.guardrail_note}</p>
+        </div>
+      )}
+
+      {noPosition ? (
+        <p className="mt-3 text-sm text-muted-foreground">
+          No open position could be read from the chart — add your entry, SL and TP on the scan
+          screen for a precise management call.
+        </p>
+      ) : (
+        <div className="mt-3 grid grid-cols-3 gap-2">
+          <StatCard label="Pair" value={`${pair}${timeframe ? ` · ${timeframe}` : ""}`} />
+          <StatCard label="Direction" value={String(p.direction ?? "—")} />
+          <StatCard label="Entry" value={p.entry != null ? String(p.entry) : "—"} />
+          <StatCard label="Current price" value={p.current_price != null ? String(p.current_price) : "—"} />
+          <StatCard
+            label="Floating"
+            value={
+              p.floating_status && p.floating_status !== "unknown"
+                ? [
+                    `${Number(p.floating_pips ?? 0) >= 0 ? "+" : "−"}${Math.abs(Number(p.floating_pips ?? 0))} pips`,
+                    p.floating_cash_est != null
+                      ? `${p.floating_cash_converted ? "≈ " : ""}${p.floating_cash_est < 0 ? "−" : "+"}${Math.abs(Number(p.floating_cash_est)).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${p.floating_cash_currency ?? ""} est.`.trim()
+                      : null,
+                    p.floating_status === "flat" ? "≈ breakeven" : p.floating_status,
+                  ]
+                    .filter(Boolean)
+                    .join(" / ")
+                : "Unknown"
+            }
+          />
+          <StatCard label="Current SL" value={p.sl != null ? String(p.sl) : "—"} />
+          <StatCard label="Current TP" value={p.tp != null ? String(p.tp) : "—"} />
+          <StatCard label="Lot size" value={p.lot_size != null ? String(p.lot_size) : "—"} />
+        </div>
+      )}
+
+      {p?.cost_note && (
+        <div
+          className={cn(
+            "mt-3 rounded-xl border p-3 text-[11px] leading-relaxed",
+            p.within_cost_band
+              ? "border-warning/40 bg-warning/10"
+              : "border-border bg-muted/40 text-muted-foreground",
+          )}
+        >
+          {p.cost_note}
+        </div>
+      )}
+
+      {hasResultValue(p?.new_sl) && (
+        <div className="mt-3 rounded-xl border border-success/40 bg-success/10 p-3">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-success">
+            Suggested new stop loss
+          </div>
+          <div className="mt-1 text-xl font-black">{resultValue(p.new_sl)}</div>
+          <div className="mt-1 text-[11px] text-muted-foreground">
+            Move your stop only if you agree with the reasoning — you stay in control of the trade.
+          </div>
+        </div>
+      )}
+
+      {p?.position_pnl_note && (
+        <div className="mt-3 flex gap-2 text-sm leading-relaxed">
+          <TrendingUp className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span>{p.position_pnl_note}</span>
+        </div>
+      )}
+
+      {p?.management_reasoning && (
+        <div className="mt-3">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+            Reasoning
+          </div>
+          <p className="mt-1 text-sm leading-relaxed">{p.management_reasoning}</p>
+        </div>
+      )}
+
+      {p?.invalidation_level && (
+        <div className="mt-3 rounded-xl border border-destructive/40 bg-destructive/10 p-3">
+          <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-destructive">
+            <AlertTriangle className="h-3.5 w-3.5" /> Invalidation level
+          </div>
+          <p className="mt-1 text-sm leading-relaxed">{p.invalidation_level}</p>
+        </div>
+      )}
+
+      {p?.next_check_trigger && (
+        <div className="mt-3">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+            Next check trigger
+          </div>
+          <p className="mt-1 text-sm leading-relaxed">{p.next_check_trigger}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ManagementResultView({
+  data,
+  pair,
+  timeframe,
+  tradeId,
+  scannedAt,
+}: {
+  data: any;
+  pair: string;
+  timeframe?: string | null;
+  tradeId: string;
+  scannedAt?: string;
+}) {
+  const pos = data?.open_position ?? {};
+  const list: any[] =
+    Array.isArray(data?.positions) && data.positions.length
+      ? data.positions
+      : [
+          {
+            ...pos,
+            label: "Position 1",
+            recommended_action: data?.recommended_action,
+            new_sl: data?.new_sl,
+            management_reasoning: data?.management_reasoning,
+            invalidation_level: data?.invalidation_level,
+            next_check_trigger: data?.next_check_trigger,
+            position_pnl_note: data?.position_pnl_note,
+            confidence_pct: data?.confidence_pct,
+          },
+        ];
+  const exposure: string | null = data?.exposure_warning ?? null;
+  const prev: { action: string; at: string }[] = Array.isArray(data?.previous_actions)
+    ? data.previous_actions
+    : [];
+  const watchZones: string[] = (() => {
+    const raw = data?.key_levels_watch;
+    const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[,;]/) : [];
+    return list.map((z: any) => String(z).trim()).filter(Boolean).slice(0, 3);
+  })();
+  // Management checks re-check on the CONDITIONAL/manage interval table.
+  const checkBack = scannedAt
+    ? checkBackAt({ scannedAt, timeframe: data?.detected_timeframe ?? timeframe, kind: "manage" })
+    : null;
+  return (
+    <div className="mt-4 space-y-4">
+      {checkBack && <CheckBackCard at={checkBack} />}
+      {exposure && (
+        <div className="rounded-2xl border border-amber-500/50 bg-amber-500/10 p-4">
+          <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-amber-400">
+            <AlertTriangle className="h-3.5 w-3.5" /> Combined exposure warning
+          </div>
+          <p className="mt-2 text-sm leading-relaxed">{exposure}</p>
+        </div>
+      )}
+
+      <div className="flex items-center gap-2">
+        <Activity className="h-4 w-4 text-primary" />
+        <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+          {list.length} open {list.length === 1 ? "position" : "positions"} · {pair}
+          {timeframe ? ` · ${timeframe}` : ""}
+        </div>
+      </div>
+
+      {list.map((p, i) => (
+        <PositionResultCard key={i} p={p} index={i} pair={pair} timeframe={timeframe} />
+      ))}
+
+      {prev.length > 0 && (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            Previous checks on this position
+          </div>
+          <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
+            {prev.map((p, i) => (
+              <li key={i} className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-foreground">{p.action}</span>
+                <span>{new Date(p.at).toLocaleString()}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {Number(data?.charged_credits ?? 0) > 0 && (
+        <div className="rounded-2xl border border-border/60 bg-card/60 p-3 text-[11px] text-muted-foreground">
+          Management check charged {data.charged_credits} CR — lighter than a full entry scan.
+        </div>
+      )}
+
+      {watchZones.length > 0 && (
+        <NotifyMeAlert
+          pair={pair}
+          timeframe={timeframe}
+          tradeId={tradeId}
+          zones={watchZones}
+          note={data?.next_check_trigger ?? data?.alert_text ?? null}
+        />
+      )}
+
+      <div className="rounded-2xl border border-border/60 bg-card p-3 text-center text-xs text-muted-foreground">
+        <Lock className="mr-1 inline h-3 w-3" /> Management checks stay private — only new setups can
+        be shared to the feed.
+
+      <DynamicScanFields data={data} />
+    </div>
+
+    </div>
+  );
+}
+
+function BigScoreRing({ value }: { value: number }) {
+  const size = 120;
+  const stroke = 10;
+  const r = (size - stroke) / 2;
+  const c = 2 * Math.PI * r;
+  const offset = c - (value / 100) * c;
+  return (
+    <div className="relative mx-auto grid place-items-center" style={{ width: size, height: size }}>
+      <svg width={size} height={size} className="-rotate-90">
+        <circle cx={size / 2} cy={size / 2} r={r} stroke="var(--border)" strokeWidth={stroke} fill="none" />
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={r}
+          stroke="var(--primary)"
+          strokeWidth={stroke}
+          fill="none"
+          strokeDasharray={c}
+          strokeDashoffset={offset}
+          strokeLinecap="round"
+        />
+      </svg>
+      <div className="absolute flex flex-col items-center">
+        <span className="text-3xl font-black">{value}</span>
+        <span className="text-[10px] uppercase tracking-widest text-muted-foreground">Score</span>
+      </div>
+    </div>
+  );
+}

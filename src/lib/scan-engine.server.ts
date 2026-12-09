@@ -1,0 +1,1413 @@
+/**
+ * Server-only AI grading engine. Shared by the synchronous scan server function
+ * and the queued job worker so both paths behave identically.
+ */
+import {
+  TRADE_TYPE_COSTS,
+  WAIT_REVIEW_FEE,
+  MANAGEMENT_SCAN_FEE,
+  buildPositionKey,
+  isActionableBias,
+  evaluateFloating,
+  PROFIT_ONLY_ACTIONS,
+} from "@/lib/scan-shared";
+import {
+  binaryExpiryLabel,
+  normalizeBinaryExpiryLabel,
+  BINARY_MAX_INVEST_PCT,
+  BINARY_RISK_NOTE,
+  formatBinaryTimer,
+  parseBinaryTimerMinutes,
+  timeframeForBinaryTimer,
+} from "@/lib/scan-shared";
+import { estimateFloatingCash, defaultSpreadPips, normalizePair, pairCurrencies } from "@/lib/scan-shared";
+import {
+  AGGRESSIVE_CAP_FLAG,
+  RISK_PROFILE_MULTIPLIER,
+  resolveRiskProfile,
+  type RiskProfile,
+} from "@/lib/scan-shared";
+import type { AnalyzeInputT } from "@/lib/scan-schemas";
+import { tryParseJson } from "@/lib/json-utils";
+import { geminiChat, GRADING_MODELS } from "@/lib/gemini-fetch.server";
+import { dailyLoggedLoss, scanTimeLocal } from "@/lib/scan-prompt-input";
+import { repairScanSafety, safetyKeepsFullCharge } from "@/lib/scan-safety";
+
+
+export type AnalyzeResult = {
+  score?: number;
+  gates?: Record<string, { pass?: boolean; passed?: boolean; detail?: string }>;
+  gates_passed?: number;
+  gates_total?: number;
+  invalidation_triggered?: boolean;
+  invalidation_reason?: string;
+  confidence_pct?: number;
+  trade_bias?: string;
+  risk_reward_ratio?: number | string;
+  risk_assessment?: string;
+  prop_firm_notes?: string;
+  overall_rationale?: string;
+  flags?: any;
+  next_scan_suggestion?: string;
+  key_levels_watch?: string[] | string;
+  no_entry_reason?: string | null;
+  detected_pair?: string | null;
+  detected_timeframe?: string | null;
+  hard_block_triggered?: boolean;
+  hard_block_reason?: string | null;
+  active_model?: string | null;
+  conditional_entry?: string | null;
+  what_would_flip_it?: string | null;
+  lot_size_recommendation?: string | null;
+  youtube_hook?: string | null;
+  alert_text?: string | null;
+  entry?: number;
+  stop_loss?: number;
+  take_profit?: number;
+  /** v24 multi-target + entry zone. `entry`/`take_profit` above are the bridge. */
+  entry_zone_low?: number | null;
+  entry_zone_high?: number | null;
+  entry_order_type?: string | null;
+  tp1?: number | null;
+  tp2?: number | null;
+  tp3?: number | null;
+  counter_trade?: {
+    explanation?: string | null;
+    entry?: number | null;
+    stop_loss?: number | null;
+    take_profit?: number | null;
+  } | null;
+  ai_summary?: string | null;
+  signal_reasoning?: string | null;
+  market_context?: string | null;
+  candlestick_patterns?: string | null;
+  break_even_trigger?: any;
+  pending_order_type?: string | null;
+  pending_entry?: number | null;
+  pending_stop_loss?: number | null;
+  pending_take_profit?: number | null;
+  pending_lot_size?: number | null;
+  pending_note?: string | null;
+  auto_posted?: boolean;
+  auto_post_unlock_cost?: number;
+  stop_loss_pips?: number;
+  pip_value_per_lot?: number;
+  suggested_lot_size?: number;
+  user_lot_size?: number;
+  lot_sizing_mode?: string;
+  charged_credits?: number;
+  refunded_credits?: number;
+  low_clarity_refund?: boolean;
+  free_scan?: boolean;
+  free_scans_remaining?: number;
+  mode?: "entry" | "trade_management" | "binary";
+  binary_direction?: "UP" | "DOWN" | null;
+  binary_expiry?: string | null;
+  binary_invest_pct?: number | null;
+  binary_note?: string | null;
+  /** Sizing mode actually used for this scan (may differ if auto-downgraded). */
+  risk_profile_applied?: RiskProfile;
+  risk_profile_requested?: RiskProfile;
+  risk_profile_auto_downgraded?: boolean;
+  risk_profile_note?: string | null;
+  detected_position?: {
+    direction?: string | null;
+    entry?: number | null;
+    sl?: number | null;
+    tp?: number | null;
+    lot_size?: number | null;
+    source?: string | null;
+  } | null;
+  open_position?: any;
+  open_positions?: any[];
+  positions?: {
+    label?: string | null;
+    direction?: string | null;
+    entry?: number | null;
+    sl?: number | null;
+    tp?: number | null;
+    lot_size?: number | null;
+    source?: string | null;
+    recommended_action?: string | null;
+    new_sl?: number | null;
+    management_reasoning?: string | null;
+    invalidation_level?: string | null;
+    next_check_trigger?: string | null;
+    position_pnl_note?: string | null;
+    confidence_pct?: number | null;
+    current_price?: number | null;
+    floating_status?: "profit" | "loss" | "flat" | "unknown";
+    floating_pips?: number | null;
+    floating_cash_est?: number | null;
+    floating_cash_currency?: string | null;
+    floating_cash_in_account_ccy?: boolean;
+    floating_cash_converted?: boolean;
+    within_cost_band?: boolean;
+    cost_note?: string | null;
+    hold_strength?: string | null;
+    guardrail_note?: string | null;
+  }[];
+  exposure_warning?: string | null;
+  position_key?: string | null;
+  recommended_action?: string | null;
+  new_sl?: number | null;
+  management_reasoning?: string | null;
+  invalidation_level?: string | null;
+  next_check_trigger?: string | null;
+  position_pnl_note?: string | null;
+  previous_actions?: { action: string; at: string }[];
+};
+
+export type EngineCtx = { supabase: any; userId: string };
+
+/**
+ * Binary-options grading instruction. These platforms (Quotex, IQ Option,
+ * Expert Option, Pocket Option) have no stop loss or take profit, so the model
+ * is asked for a pure directional call plus an expiry and a stake cap.
+ */
+function binaryInstruction(timeframe: string, timerLabel?: string | null, readTf?: string | null) {
+  const timerRule = timerLabel
+    ? `THE USER'S PLATFORM EXPIRY TIMER IS SET TO ${timerLabel.toUpperCase()}. This is non-negotiable: analyse the ${readTf ?? timeframe} candle structure that decides a ${timerLabel} contract and give the call for EXACTLY that expiry. binary_expiry MUST be "${timerLabel}" verbatim — never a generic or different window. If the ${timerLabel} horizon has no readable edge, return "NO TRADE" rather than answering for a different expiry. `
+    : `No platform timer was detected, so recommend an expiry suited to the ${timeframe} chart (M1 = "3 mins", M5 = "5 mins", M15 = "15 mins"), never below 3 minutes. `;
+  return (
+    "BINARY OPTIONS MODE. The user trades on a binary platform (Quotex, IQ Option, Expert Option, Pocket Option). " +
+    "These platforms have NO stop loss and NO take profit and NO lot sizes — the trade is a single directional call that expires after a fixed time. " +
+    "Do NOT calculate entry, stop_loss, take_profit, risk_reward_ratio or lot sizes, and do not withhold a call because levels are missing. " +
+    "Focus purely on DIRECTIONAL BIAS over the contract's expiry horizon on the attached chart: trend, momentum, candle displacement, exhaustion/rejection wicks, support/resistance proximity and any liquidity sweep. " +
+    "The screenshot may come from a binary platform rather than MetaTrader: on Quotex the asset name sits at the BOTTOM-LEFT (e.g. \"USD/PHP\") and the expiry timer in the bottom-left timer field; on IQ Option / Expert Option / Pocket Option the asset is a top-left selector and the purchase time sits on the right trade panel. Read those labels for detected_pair and the timer. " +
+    "Respond with STRICT JSON only, no markdown fences, using exactly these keys: " +
+    '{"mode":"binary","detected_pair":string|null,"detected_timeframe":string|null,"detected_timer":string|null,"binary_direction":"UP"|"DOWN"|"NO TRADE","confidence_pct":number,' +
+    '"score":number,"binary_expiry":string,"binary_invest_pct":number,"trade_bias":string,"overall_rationale":string,' +
+    '"key_levels_watch":[string],"what_would_flip_it":string,"risk_assessment":string,"alert_text":string,"no_entry_reason":string|null}. ' +
+    "detected_timer = the expiry duration printed on the platform, or null if none is visible. " +
+    "When you suggest an expiry (no platform timer detected), binary_expiry must ALWAYS be a whole number of minutes, minimum 3, never seconds — e.g. \"3 mins\", \"5 mins\", \"15 mins\", never \"30 secs\" or \"0:30\". " +
+    timerRule +
+    `binary_invest_pct is the suggested stake as a percent of the user's balance and must NEVER exceed ${BINARY_MAX_INVEST_PCT} — scale it down below that when confidence is low. ` +
+    'Use "NO TRADE" for binary_direction only when the chart genuinely gives no readable directional edge, and then explain it in no_entry_reason. ' +
+    "\n\nContext:\n"
+  );
+}
+
+export async function runAnalysis(
+  data: AnalyzeInputT,
+  ctx: EngineCtx,
+): Promise<{ trade_id: string; result: AnalyzeResult; scanned_at: string }> {
+    const scanStarted = Date.now();
+    const scannedAt = new Date(scanStarted).toISOString();
+    let safetyDowngraded = false;
+    let safetyRetryUsed = false;
+    let safetyReason: string | null = null;
+    let originalSafetyReason: string | null = null;
+    const isManagement = data.scan_mode === "management";
+    // Binary options mode: directional call only — no SL/TP on those platforms.
+    const isBinary = !isManagement && data.trade_type === "Binary";
+    // Expiry timer read off the binary platform (Quotex et al). When present it
+    // drives both which candles the model reads and the expiry it answers for.
+    const binaryTimerMinutes = isBinary ? parseBinaryTimerMinutes(data.binary_timer) : null;
+    const binaryTimerLabel = binaryTimerMinutes != null ? formatBinaryTimer(binaryTimerMinutes) : null;
+    const binaryReadTimeframe =
+      binaryTimerMinutes != null ? timeframeForBinaryTimer(binaryTimerMinutes) : null;
+    const cost = isManagement ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[data.trade_type];
+    // Direct Google Gemini API (OpenAI-compatible endpoint) — no Lovable AI Gateway.
+    // Admin-managed key wins; falls back to the GEMINI_API_KEY environment variable.
+    const { resolveGeminiKey } = await import("@/lib/gemini-key.server");
+    const { key: geminiKey, keys: geminiKeys } = await resolveGeminiKey();
+    if (!geminiKey) throw new Error("No Gemini API key configured");
+
+    // Profile settings and the active master prompt are independent reads —
+    // fetch them concurrently instead of paying two serial round-trips.
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const [
+      { data: profRows, error: profErr },
+      { data: promptRow, error: promptErr },
+    ] = await Promise.all([
+      ctx.supabase.rpc("get_my_profile"),
+      supabaseAdmin
+        .from("ai_prompts")
+        .select("content, version_label")
+        .eq("active", true)
+        .order("updated_at", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+    if (profErr) throw profErr;
+    if (promptErr) throw promptErr;
+    if (!promptRow?.content) throw new Error("No active AI prompt configured");
+    // Prompt version stored on every scan record: the version label, else the
+    // prompt's first line (which carries the version in the master prompt).
+    const promptVersion: string | null =
+      (promptRow.version_label as string | null) ??
+      String(promptRow.content).split("\n")[0]?.trim().slice(0, 120) ??
+      null;
+    const profile = (profRows as any[])?.[0] ?? {};
+    const account_type = profile.account_type || "personal";
+    const prop_firm_stage = account_type === "prop_firm" ? profile.prop_firm_stage || "Phase 1" : "";
+    const account_size = profile.account_size ?? 10000;
+    const current_balance = profile.current_balance ?? account_size;
+    const lot_sizing_mode = (profile.lot_sizing_mode as string) || "manual";
+    const account_currency = ((profile as any).account_currency as string) || "USD";
+    const risk_per_trade_pct = profile.risk_per_trade_pct ?? 1.0;
+    const user_timezone = profile.timezone || "WAT";
+    const prop_firm_rules =
+      account_type === "prop_firm"
+        ? {
+            firm_name: profile.prop_firm_name ?? null,
+            stage: prop_firm_stage || null,
+            account_size,
+            profit_target: profile.profit_target_value != null
+              ? {
+                  value: Number(profile.profit_target_value),
+                  unit: profile.profit_target_unit === "amount" ? "amount" : "percent",
+                }
+              : null,
+            max_daily_drawdown_pct: profile.max_daily_drawdown_pct ?? null,
+            max_overall_drawdown_pct: profile.max_overall_drawdown_pct ?? null,
+            phase_time_limit_days: profile.no_time_limit ? null : (profile.phase_time_limit_days ?? null),
+            no_time_limit: !!profile.no_time_limit,
+            min_trading_days: profile.min_trading_days ?? null,
+            consistency_rule_cap_pct: profile.consistency_rule_cap_pct ?? null,
+          }
+        : null;
+
+    // New-user perk: the first few scans are free regardless of verdict.
+    let usedFreeScan = false;
+    let usedAdScan = false;
+    let freeScansLeft: number | null = null;
+    if (data.pay_with === "ad") {
+      // Rewarded-ad scan: open to every user up to the admin daily cap; Scalp/Binary only.
+      if (data.trade_type !== "Scalp" && data.trade_type !== "Binary") throw new Error("ad_scan_type");
+      const { error: adErr } = await ctx.supabase.rpc("consume_ad_scan" as any);
+      if (adErr) throw new Error(/ad_limit_reached/i.test(adErr.message) ? "ad_limit_reached" : "ad_scan_failed");
+      usedAdScan = true;
+    } else {
+      const { data: freeRes, error: freeErr } = await ctx.supabase.rpc("consume_free_scan");
+      if (!freeErr && typeof freeRes === "number" && freeRes >= 0) {
+        usedFreeScan = true;
+        freeScansLeft = freeRes;
+      }
+    }
+
+    if (!usedFreeScan && !usedAdScan) {
+      // Deduct credits atomically (throws insufficient_credits)
+      const { error: deductErr } = await ctx.supabase.rpc("deduct_scan_credits", {
+        _amount: cost,
+        _description: `AI ${data.trade_type} scan · ${data.pair} ${data.timeframe}`,
+      });
+      if (deductErr) {
+        if (/insufficient_credits/i.test(deductErr.message)) {
+          // Ad-gate: users with no credits get a small daily allowance,
+          // extendable by watching rewarded ads. Falls through to the
+          // original error when the gate is off or the allowance is spent.
+          // Ad-funded scans are limited to Scalp and Binary; heavier types need credits.
+          if (data.trade_type !== "Scalp" && data.trade_type !== "Binary") throw new Error("insufficient_credits");
+          const { data: gateRes, error: gateErr } = await ctx.supabase.rpc("consume_gated_scan");
+          if (gateErr) {
+            if (/daily_scan_limit/i.test(gateErr.message)) throw new Error("daily_scan_limit");
+            throw new Error("insufficient_credits");
+          }
+          if (!(gateRes as any)?.gated) throw new Error("insufficient_credits");
+        } else {
+          throw deductErr;
+        }
+      }
+    }
+
+
+    // Multiple simultaneous open positions are supported; a single legacy
+    // open_position is normalised into a one-item list.
+    const inputPositions: any[] =
+      (Array.isArray(data.open_positions) && data.open_positions.length
+        ? data.open_positions
+        : data.open_position
+          ? [data.open_position]
+          : []) as any[];
+    const primaryInput = inputPositions[0] ?? null;
+
+    // Live price at scan time — the guardrail input. Prefer the value the user
+    // supplied; the model is asked to read it off the chart when absent.
+    const suppliedCurrentPrice =
+      typeof (data as any).current_price === "number" && Number.isFinite((data as any).current_price)
+        ? ((data as any).current_price as number)
+        : null;
+
+    // Direction-aware profit/loss verdict computed here, not by the model.
+    const inputFloating = inputPositions.map((p) =>
+      evaluateFloating({
+        pair: data.pair,
+        direction: p?.direction,
+        entry: p?.entry,
+        currentPrice: suppliedCurrentPrice,
+      }),
+    );
+
+    // Throttle + memory context: derived from CLOSED trades only (trades the
+    // user settled via the Close trade form). Scans, scan volume and scan
+    // frequency are never counted anywhere in the throttle.
+    const dayStart = new Date();
+    dayStart.setUTCHours(0, 0, 0, 0);
+    const normalizedPair = normalizePair(data.pair) || data.pair.trim().toUpperCase();
+    const [{ data: lastClosedRows }, { data: lastOutcomeRows }] = await Promise.all([
+      ctx.supabase
+        .from("trades")
+        .select("status, result_r, closed_at")
+        .eq("user_id", ctx.userId)
+        .not("closed_at", "is", null)
+        .order("closed_at", { ascending: false })
+        .limit(5),
+      ctx.supabase
+        .from("scan_outcomes")
+        .select("outcome, verdict_kind, trade_bias, scanned_at, detail")
+        .eq("user_id", ctx.userId)
+        .eq("pair", normalizedPair)
+        .neq("outcome", "pending")
+        .order("scanned_at", { ascending: false })
+        .limit(1),
+    ]);
+    const recordedOutcome = (lastOutcomeRows as any[])?.[0] ?? null;
+    const priorTradeOutcome =
+      (data as any).prior_trade_outcome ?? (recordedOutcome?.outcome as string | undefined) ?? null;
+    const lastClosed = (lastClosedRows as any[]) ?? [];
+    const closedLosses = lastClosed.filter(
+      (t) =>
+        String(t?.status ?? "").toLowerCase() === "loss" ||
+        (typeof t?.result_r === "number" && t.result_r < 0),
+    ).length;
+
+    // Section 5B: risk profile affects SIZING ONLY. The auto-downgrade circuit
+    // breaker is mandatory and cannot be disabled by the user's setting.
+    let consecutiveLossesToday = (data as any).consecutive_losses_today ?? null;
+    if (consecutiveLossesToday == null) {
+      const { data: todayOutcomes } = await ctx.supabase
+        .from("scan_outcomes")
+        .select("outcome, scanned_at")
+        .eq("user_id", ctx.userId)
+        .neq("outcome", "pending")
+        .gte("scanned_at", dayStart.toISOString())
+        .order("scanned_at", { ascending: false })
+        .limit(20);
+      let streak = 0;
+      for (const row of ((todayOutcomes as any[]) ?? [])) {
+        if (String(row?.outcome).toLowerCase() === "loss") streak += 1;
+        else break;
+      }
+      consecutiveLossesToday = streak;
+    }
+    const currentDrawdownPct =
+      Number(account_size) > 0
+        ? Math.max(0, ((Number(account_size) - Number(current_balance)) / Number(account_size)) * 100)
+        : 0;
+    // Throttle: active only when 3+ of the last 5 closed trades are losses, or
+    // the account drawdown has reached its max overall drawdown limit.
+    const maxOverallDd = prop_firm_rules?.max_overall_drawdown_pct ?? null;
+    const drawdownBreached =
+      maxOverallDd != null && Number(maxOverallDd) > 0 && currentDrawdownPct >= Number(maxOverallDd);
+    const throttleActive = closedLosses >= 3 || drawdownBreached;
+    const throttleReason = !throttleActive
+      ? null
+      : closedLosses >= 3 && drawdownBreached
+        ? `${closedLosses} of the last 5 closed trades are losses and drawdown (${currentDrawdownPct.toFixed(1)}%) has reached the max overall drawdown limit (${maxOverallDd}%)`
+        : closedLosses >= 3
+          ? `${closedLosses} of the last 5 closed trades are losses`
+          : `Drawdown (${currentDrawdownPct.toFixed(1)}%) has reached the max overall drawdown limit (${maxOverallDd}%)`;
+    const riskProfile = resolveRiskProfile({
+      requested: (data as any).risk_profile,
+      consecutiveLossesToday,
+      currentDrawdownPct,
+      maxDailyDrawdownPct: prop_firm_rules?.max_daily_drawdown_pct ?? null,
+    });
+
+    // Additional prompt inputs only; existing throttle, scoring and billing stay untouched.
+    const promptNow = new Date();
+    const [{ data: dailyClosedRows }, { data: previousScanRows }] = await Promise.all([
+      ctx.supabase.from("trades")
+        .select("closed_at, status, result_currency")
+        .eq("user_id", ctx.userId)
+        .gte("closed_at", new Date(promptNow.getTime() - 48 * 60 * 60_000).toISOString())
+        .lte("closed_at", promptNow.toISOString()),
+      ctx.supabase.from("trades")
+        .select("trade_bias, created_at")
+        .eq("user_id", ctx.userId)
+        .eq("pair", normalizedPair)
+        .eq("timeframe", data.timeframe)
+        .not("score", "is", null)
+        .order("created_at", { ascending: false })
+        .limit(1),
+    ]);
+
+    const structuredInput = {
+      scan_time_local: scanTimeLocal(new Date(scanStarted), user_timezone),
+      daily_realized_loss_usd: account_currency === "USD"
+        ? dailyLoggedLoss(dailyClosedRows ?? [], user_timezone, promptNow)
+        : null,
+      starting_balance: Number(account_size),
+      balance: Number(current_balance),
+      previous_scan_verdict: previousScanRows?.[0]?.trade_bias ?? null,
+      market: data.market,
+      pair: normalizePair(data.pair) || data.pair,
+      broker_symbol: data.pair,
+      symbol_note:
+        "broker_symbol is the raw MT4/MT5 symbol including any broker suffix (e.g. EURNZDm, XAUUSDm); pair is the normalized instrument. Treat them as the same instrument and never let a suffix change your read.",
+      timeframe: data.timeframe,
+      trade_type: data.trade_type,
+      session_context: data.session_context ?? null,
+      strategy: data.strategy ?? null,
+      account_type,
+      platform_type: isBinary ? "binary_options" : "spot_cfd",
+      binary_platform: isBinary ? (data.platform ?? null) : undefined,
+      binary_platform_timer: isBinary ? binaryTimerLabel : undefined,
+      binary_read_timeframe: isBinary ? (binaryReadTimeframe ?? data.timeframe) : undefined,
+      binary_expiry_guide: isBinary ? (binaryTimerLabel ?? binaryExpiryLabel(data.timeframe)) : undefined,
+      prop_firm_stage,
+      account_size: String(account_size),
+      current_balance: String(current_balance),
+      lot_sizing_mode,
+      account_currency,
+      risk_per_trade_pct: String(risk_per_trade_pct),
+      risk_profile: riskProfile.applied,
+      risk_profile_requested: riskProfile.requested,
+      consecutive_losses_today: consecutiveLossesToday,
+      risk_profile_note:
+        "risk_profile modifies POSITION SIZING ONLY (Safe 0.5x, Balanced 1.0x, Aggressive 1.5x of baseline). It must NEVER influence gate scoring, confidence, hard-blocks, entry/SL/TP levels, or whether a trade is shown. Sizing must never exceed the account's configured risk_per_trade_pct or the prop firm's drawdown limits.",
+      prop_firm_rules,
+      user_timezone,
+      current_time: new Date().toISOString(),
+      /**
+       * No economic-calendar provider is wired up yet, so this is intentionally
+       * null — the master prompt handles a null calendar gracefully.
+       */
+      upcoming_news_events: null,
+      prior_trade_outcome: priorTradeOutcome,
+      prior_trade_context: recordedOutcome
+        ? {
+            verdict_kind: recordedOutcome.verdict_kind ?? null,
+            trade_bias: recordedOutcome.trade_bias ?? null,
+            scanned_at: recordedOutcome.scanned_at ?? null,
+          }
+        : null,
+      throttle_active: throttleActive,
+      throttle_reason: throttleReason,
+      scan_mode: isManagement ? "trade_management" : "entry",
+      open_positions: inputPositions,
+      open_position: primaryInput,
+      current_price: suppliedCurrentPrice,
+      floating_check: isManagement
+        ? inputPositions.map((p, i) => ({
+            direction: p?.direction ?? null,
+            entry: p?.entry ?? null,
+            current_price: suppliedCurrentPrice,
+            verified_status: inputFloating[i]?.status ?? "unknown",
+            verified_pips: inputFloating[i]?.pips ?? null,
+            cost_band_pips: defaultSpreadPips(data.pair),
+            within_cost_band: inputFloating[i]?.withinCostBand ?? false,
+          }))
+        : undefined,
+    };
+
+    // Consistency context: prior management verdicts on the same rough position.
+    const providedKey = primaryInput
+      ? buildPositionKey(
+          data.pair,
+          primaryInput.direction,
+          primaryInput.entry,
+          primaryInput.lot_size ?? null,
+        )
+      : null;
+    let priorScans: { action: string; at: string; new_sl: number | null }[] = [];
+    if (isManagement) {
+      let q = ctx.supabase
+        .from("trades")
+        .select("management_action, management_new_sl, created_at, position_key")
+        .eq("user_id", ctx.userId)
+        .eq("scan_mode", "management")
+        .order("created_at", { ascending: false })
+        .limit(5);
+      q = providedKey
+        ? q.eq("position_key", providedKey)
+        : q.eq("pair", normalizePair(data.pair));
+      const { data: rows } = await q;
+      priorScans = ((rows ?? []) as any[])
+        .filter((r) => r.management_action)
+        .map((r) => ({
+          action: r.management_action as string,
+          at: r.created_at as string,
+          new_sl: (r.management_new_sl as number | null) ?? null,
+        }));
+    }
+
+    const managementInstruction =
+      'TRADE MANAGEMENT MODE. The user is ALREADY IN one or more trades — do NOT grade them as new entries and do NOT run the 5-gate entry engine. The user may hold MULTIPLE SIMULTANEOUS OPEN POSITIONS: they are listed in open_positions in the context below. If open_positions is empty or a position is incomplete, read the positions off the chart image itself (MT4/MT5 position lines, multiple order labels, SL/TP markers) — a single screenshot can show SEVERAL open positions, so detect and report EVERY distinct position marker you can see, not just one. Respond with STRICT JSON only, no markdown fences, using exactly these keys: {"mode":"trade_management","exposure_warning":string|null,"positions":[{"label":string,"direction":"Buy"|"Sell"|null,"entry":number|null,"sl":number|null,"tp":number|null,"lot_size":number|null,"source":"user_input"|"chart_detected"|"none","recommended_action":"HOLD"|"MOVE SL TO BREAKEVEN"|"TRAIL SL"|"CLOSE NOW"|"PARTIAL CLOSE","new_sl":number|null,"management_reasoning":string,"invalidation_level":string,"next_check_trigger":string,"position_pnl_note":string,"confidence_pct":number,"current_price":number|null,"floating_status":"profit"|"loss"|"flat"|"unknown","hold_strength":"Strong"|"Moderate"|"Weak"|null}],"risk_assessment":string,"key_levels_watch":[string],"alert_text":string}. Return ONE object in positions[] per open position, in the same order as open_positions when provided. exposure_warning: set a short warning string when the stacked positions create risky combined exposure (same-direction stacking on one pair, correlated pairs, total lots far above the user risk_per_trade_pct, or prop-firm daily/overall drawdown risk given prop_firm_rules) — otherwise null. CONSISTENCY RULE: previous verdicts on these positions are listed below — do not flip-flop; only change a recommended action when price structure has genuinely changed, and say why in that position\'s management_reasoning. If no position can be established from either the form or the chart, return a single positions[] entry with recommended_action "HOLD", source "none" and explain in management_reasoning that no open position was found. HARD GUARDRAIL (v17, non-negotiable): before recommending MOVE SL TO BREAKEVEN or TRAIL SL you MUST independently verify direction vs price. Read the live/current price off the chart (last candle close or the price scale marker) and report it as current_price for every position. A Sell is in PROFIT only when current_price is BELOW entry; a Buy is in PROFIT only when current_price is ABOVE entry. Set floating_status from that math alone and NEVER trust any supplied or remembered floating P&L that conflicts with it — if they conflict, the direct math wins and you must say so in management_reasoning. If floating_status is "loss" or "flat" you are FORBIDDEN from recommending MOVE SL TO BREAKEVEN or TRAIL SL; choose HOLD, PARTIAL CLOSE or CLOSE NOW instead. The context may include floating_check with a verified_status computed by the app — treat it as authoritative when present. hold_strength: when recommended_action is HOLD, rate remaining conviction in the original thesis as "Strong", "Moderate" or "Weak"; otherwise null. position_pnl_note must state the direction of the move in words (e.g. "price is 9 pips above a Sell entry — currently in loss") and must never claim profit on a losing position.\n\nPrevious verdicts on this position (most recent first): ' +
+      JSON.stringify(priorScans) +
+      "\n\nContext:\n";
+
+    const refund = async (reason: string) => {
+      try {
+        // These two RPCs are service_role-only: they are no longer callable by
+        // the user's own client, so they must go through the admin client here.
+        const { supabaseAdmin: admin } = await import("@/integrations/supabase/client.server");
+        if (usedAdScan) {
+          await admin.rpc("restore_ad_scan" as any, { _user_id: ctx.userId });
+        } else if (usedFreeScan) {
+          await admin.rpc("restore_free_scan", { _user_id: ctx.userId });
+        } else {
+          await admin.rpc("refund_scan_credits", {
+            _user_id: ctx.userId,
+            _amount: cost,
+            _description: `Refund · ${reason}`,
+          });
+        }
+      } catch (e) {
+        console.error("refund failed", e);
+      }
+    };
+
+    let parsed: AnalyzeResult | null = null;
+    try {
+      const dataUrl = `data:${data.image_mime};base64,${data.image_base64}`;
+      const call = await geminiChat(
+        {
+          messages: [
+            { role: "system", content: promptRow.content },
+            {
+              role: "user",
+              content: [
+                {
+                  type: "text",
+                  text: isManagement
+                    ? managementInstruction + JSON.stringify(structuredInput, null, 2)
+                    : isBinary
+                    ? binaryInstruction(data.timeframe, binaryTimerLabel, binaryReadTimeframe) +
+                      JSON.stringify(structuredInput, null, 2)
+                    :
+                    "Analyze the attached chart against the master prompt above. Respond with STRICT JSON only, no markdown fences and no prose, using exactly the OUTPUT FORMAT defined in the master prompt (detected_pair, detected_timeframe, score, gates{trend_ema_sync,liquidity_sweep,candle_displacement,premium_discount,correlation_sync each {passed,detail}}, gates_passed, hard_block_triggered, hard_block_reason, confidence_pct, trade_bias, active_model, entry, stop_loss, take_profit, conditional_entry, no_entry_reason, risk_reward_ratio, risk_assessment, lot_size_recommendation, prop_firm_notes, key_levels_watch, what_would_flip_it, overall_rationale, youtube_hook, alert_text, flags). Additionally include these two numeric fields so the app can size positions: stop_loss_pips = distance from entry to stop in pips (null when entry/stop are null), and pip_value_per_lot = USD value per pip per 1.0 standard lot for this pair (e.g. 10 for most USD-quoted FX pairs; omit if unknown). Also include next_scan_suggestion = one short, specific recommendation for when to re-check this setup. key_levels_watch must always be populated and should be an array of 1-3 short price-zone strings (e.g. [\"4052-4055\",\"4071\"]). entry/stop_loss/take_profit must be numeric price levels or null — never a not-yet-reached level (use conditional_entry for that).\n" +
+                    'PENDING ORDERS: when the setup is valid but price has not reached the entry zone yet, do NOT return a plain WAIT. Instead return these extra keys so the user can place a resting order: pending_order_type (one of "BUY LIMIT","SELL LIMIT","BUY STOP","SELL STOP"), pending_entry (number), pending_stop_loss (number), pending_take_profit (number), pending_lot_size (number|null) and pending_note (string). Leave entry/stop_loss/take_profit null in that case. Use them only for a genuinely tradable resting order; otherwise set all pending_* keys to null.\n' +
+                    'MINIMUM R:R FOR PENDING ORDERS: pending_take_profit must be chosen so the reward:risk ratio is at least 1:1.3 — reward (pending_entry to pending_take_profit) >= 1.3x the risk distance (pending_entry to pending_stop_loss) — and it must sit on the next genuine structural target beyond entry: the next real swing high/low, range boundary, or untested liquidity level. Never pick an arbitrary round number just to hit the ratio. State the calculated R:R explicitly in pending_note, e.g. "R:R 1:1.6 — target is the prior swing high at 4328.40". If no structural target beyond entry offers at least 1:1.3, pending_order_type MUST be null and the result reverts to a plain WAIT — do not force a pending order with weak reward:risk math just to give the user something actionable. A pending setup with bad R:R is worse than no setup at all.\n' +
+                    "CONTEXT AWARENESS: the context includes prior_trade_outcome (how the user's last call on this pair actually resolved, or null), throttle_active with throttle_reason (true only when 3+ of the user's last 5 closed trades are losses or their drawdown has reached the account's max overall drawdown; otherwise false with reason null) and upcoming_news_events (null when no calendar data is available — handle that gracefully). Use prior_trade_outcome to adjust tone and risk, and when throttle_active is true add one short pacing note inside risk_assessment about stepping back after repeated losses or breached drawdown.\n\nContext:\n" +
+                    JSON.stringify(structuredInput, null, 2),
+                },
+                { type: "image_url", image_url: { url: dataUrl } },
+              ],
+            },
+          ],
+          response_format: { type: "json_object" },
+        },
+        // Retries + model fallback: Google returns bursts of 503 "high demand"
+        // on the flash-lite tier and a single unretried call surfaced those to
+        // the user as "Analysis failed".
+        { apiKey: geminiKeys, models: GRADING_MODELS, timeoutMs: 60_000, attemptsPerModel: 3 },
+      );
+
+      if (!call.ok && call.status === 402) {
+        await refund("AI quota exhausted");
+        throw new Error("ai_credits_exhausted");
+      }
+      if (!call.ok && call.status === 429) {
+        await refund("AI rate-limited");
+        throw new Error("ai_rate_limited");
+      }
+      if (!call.ok) {
+        console.error("Gemini API error after retries", call.status, call.detail);
+        await refund(`Gemini API ${call.status}`);
+        // 5xx/timeouts are upstream capacity, not a bad chart — tell the user
+        // that so they retry instead of re-cropping their screenshot.
+        throw new Error(
+          call.status === 0 || call.status >= 500 ? "ai_overloaded" : "analysis_failed",
+        );
+      }
+      const body = call.body as any;
+      const content = body?.choices?.[0]?.message?.content ?? "";
+      parsed = tryParseJson(typeof content === "string" ? content : JSON.stringify(content));
+      if (!parsed || typeof parsed !== "object") {
+        await refund("Malformed AI response");
+        throw new Error("analysis_failed");
+      }
+      // Admin-configured aliasing: lets a custom master prompt emit its own
+      // field names while the app's logic keeps reading canonical keys.
+      // Empty mapping (the default) is a no-op, so v23 output is untouched.
+      try {
+        const { resolveFieldMap } = await import("@/lib/scan-field-map.server");
+        const { applyFieldMap } = await import("@/lib/scan-field-map");
+        parsed = applyFieldMap(parsed, await resolveFieldMap());
+      } catch (e) {
+        console.error("[scan] field map skipped:", e);
+      }
+      // v24 emits a nested shape (execution/confidence/rationale/reasoning) plus
+      // entry zone + TP1/TP2/TP3. Flatten onto the canonical keys the trades
+      // table, feed signal card and settlement verification already read.
+      try {
+        const { normalizeV24 } = await import("@/lib/scan-v24");
+        parsed = normalizeV24(parsed);
+      } catch (e) {
+        console.error("[scan] v24 normalise skipped:", e);
+      }
+
+
+    } catch (err: any) {
+      if (err?.message === "insufficient_credits") throw err;
+      if (err?.message === "ai_credits_exhausted") throw err;
+      if (err?.message === "ai_rate_limited") throw err;
+      if (err?.message === "ai_overloaded") throw err;
+      if (err?.message === "analysis_failed") throw err;
+      console.error("analyze exception", err);
+      await refund("Unexpected error");
+      throw new Error("analysis_failed");
+    }
+
+    // Normalise v14.2 output shape into the fields the app renders/persists.
+    const numOrUndef = (v: any) => {
+      const n = typeof v === "string" ? Number(v.replace(/[^0-9.\-]/g, "")) : v;
+      return typeof n === "number" && Number.isFinite(n) ? n : undefined;
+    };
+    if (parsed.gates && typeof parsed.gates === "object") {
+      for (const g of Object.values(parsed.gates) as any[]) {
+        if (g && typeof g === "object" && typeof g.pass !== "boolean") g.pass = g.passed === true;
+      }
+      const total = Object.values(parsed.gates).filter((g: any) => g && typeof g === "object").length;
+      if (total > 0) {
+        parsed.gates_passed = Object.values(parsed.gates).filter((g: any) => g?.pass === true).length;
+        parsed.gates_total = total;
+      }
+    }
+    parsed.entry = numOrUndef(parsed.entry);
+    parsed.stop_loss = numOrUndef(parsed.stop_loss);
+    parsed.take_profit = numOrUndef(parsed.take_profit);
+    parsed.stop_loss_pips = numOrUndef(parsed.stop_loss_pips);
+    parsed.pip_value_per_lot = numOrUndef(parsed.pip_value_per_lot);
+    // Pending (resting) order: a valid setup whose entry price is not live yet.
+    const pendingTypeRaw = String((parsed as any).pending_order_type ?? "").trim().toUpperCase();
+    const pendingType = /^(BUY|SELL) (LIMIT|STOP)$/.test(pendingTypeRaw) ? pendingTypeRaw : null;
+    parsed.pending_order_type = pendingType;
+    parsed.pending_entry = pendingType ? (numOrUndef((parsed as any).pending_entry) ?? null) : null;
+    parsed.pending_stop_loss = pendingType ? (numOrUndef((parsed as any).pending_stop_loss) ?? null) : null;
+    parsed.pending_take_profit = pendingType ? (numOrUndef((parsed as any).pending_take_profit) ?? null) : null;
+    parsed.pending_lot_size = pendingType ? (numOrUndef((parsed as any).pending_lot_size) ?? null) : null;
+    parsed.pending_note = pendingType
+      ? (typeof (parsed as any).pending_note === "string" && (parsed as any).pending_note.trim()
+          ? (parsed as any).pending_note.trim()
+          : null)
+      : null;
+    if (typeof parsed.risk_reward_ratio === "string") {
+      const m = parsed.risk_reward_ratio.match(/1\s*:\s*([0-9.]+)/);
+      const rr = m ? Number(m[1]) : Number(parsed.risk_reward_ratio);
+      parsed.risk_reward_ratio = Number.isFinite(rr) && rr > 0 ? rr : undefined;
+    }
+    if (parsed.hard_block_triggered && !parsed.invalidation_triggered) {
+      parsed.invalidation_triggered = true;
+      parsed.invalidation_reason = parsed.hard_block_reason ?? "Hard-block condition — no trade.";
+    }
+    if (!parsed.next_scan_suggestion && parsed.alert_text) {
+      parsed.next_scan_suggestion = parsed.alert_text;
+    }
+
+    // One semantic repair attempt, separate from transport retries and billing.
+    if (!isBinary && !isManagement) {
+      const { DEFAULT_MIN_STOP } = await import("@/lib/stop-rr");
+      const { data: ms, error: msError } = await supabaseAdmin.from("monetization_settings")
+        .select("min_stop_xauusd,min_stop_btcusd").maybeSingle();
+      if (msError) console.error("[scan] minimum stop settings unavailable; using defaults");
+      const cfg = {
+        xauusd: Number(ms?.min_stop_xauusd ?? DEFAULT_MIN_STOP.xauusd),
+        btcusd: Number(ms?.min_stop_btcusd ?? DEFAULT_MIN_STOP.btcusd),
+      };
+      const safety = await repairScanSafety(parsed, normalizedPair || data.pair, cfg, async (issue) => {
+        const repairModel = GRADING_MODELS[0];
+        if (!repairModel) return null;
+        const repairCall = await geminiChat({
+          messages: [
+            { role: "system", content: promptRow.content },
+            { role: "user", content: [
+              { type: "text", text: `Safety check failed: ${issue.reason}. Fix the stop/targets or return CONDITIONAL. Return the same JSON output format without adding fields. Original analysis: ${JSON.stringify(parsed)}\nContext: ${JSON.stringify(structuredInput)}` },
+              { type: "image_url", image_url: { url: `data:${data.image_mime};base64,${data.image_base64}` } },
+            ] },
+          ], response_format: { type: "json_object" },
+        }, { apiKey: geminiKey, models: [repairModel], attemptsPerModel: 1, timeoutMs: 60_000 });
+        if (!repairCall.ok) return null;
+        const content = repairCall.body?.choices?.[0]?.message?.content;
+        const raw = tryParseJson(typeof content === "string" ? content : JSON.stringify(content));
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+        const { applyFieldMap } = await import("@/lib/scan-field-map");
+        const { resolveFieldMap } = await import("@/lib/scan-field-map.server");
+        const { normalizeV24 } = await import("@/lib/scan-v24");
+        return normalizeV24(applyFieldMap(raw, await resolveFieldMap())) as AnalyzeResult;
+      });
+      parsed = safety.result;
+      safetyDowngraded = safety.downgraded;
+      safetyRetryUsed = safety.retryUsed;
+      safetyReason = safety.reason;
+      originalSafetyReason = safety.originalReason;
+      // Repairs can return numeric strings; retain canonical normalization.
+      for (const key of ["entry", "stop_loss", "take_profit", "pending_entry", "pending_stop_loss", "pending_take_profit"] as const) {
+        (parsed as any)[key] = numOrUndef(parsed[key]) ?? null;
+      }
+      if (parsed.gates) {
+        const gates = Object.values(parsed.gates).filter(g => g && typeof g === "object");
+        for (const gate of gates) gate.pass = gate.pass === true || gate.passed === true;
+        parsed.gates_total = gates.length;
+        parsed.gates_passed = gates.filter(g => g.pass).length;
+      }
+      if (!safetyDowngraded && !parsed.pending_order_type && typeof parsed.entry === "number" &&
+          typeof parsed.stop_loss === "number" && typeof (parsed.tp2 ?? parsed.take_profit) === "number") {
+        const { applyStopAndRr } = await import("@/lib/stop-rr");
+        const r = applyStopAndRr({ pair: normalizedPair || data.pair,
+          isSell: /SELL|SHORT|BEAR/i.test(parsed.trade_bias ?? ""), entry: parsed.entry,
+          stop: parsed.stop_loss, tp2: (parsed.tp2 ?? parsed.take_profit) as number,
+          zoneLow: numOrUndef(parsed.entry_zone_low), zoneHigh: numOrUndef(parsed.entry_zone_high), score: parsed.score }, cfg);
+        parsed.risk_reward_ratio = r.rr ?? undefined;
+        if (r.tier === "capped" && typeof r.score === "number") parsed.score = r.score;
+        if (r.notes.length) parsed.flags = Array.isArray(parsed.flags) ? [...parsed.flags, ...r.notes] : [parsed.flags, ...r.notes].filter(Boolean);
+      }
+    }
+
+    if (isBinary) {
+      parsed.mode = "binary";
+      const rawDir = String((parsed as any).binary_direction ?? parsed.trade_bias ?? "")
+        .trim()
+        .toUpperCase();
+      const dir =
+        /^UP|BUY|LONG|CALL|BULL/.test(rawDir)
+          ? "UP"
+          : /^DOWN|SELL|SHORT|PUT|BEAR/.test(rawDir)
+            ? "DOWN"
+            : null;
+      parsed.binary_direction = dir;
+      // The user's own platform timer always wins over a generic suggestion.
+      const modelTimer =
+        typeof (parsed as any).detected_timer === "string" ? (parsed as any).detected_timer : null;
+      const modelTimerMinutes = parseBinaryTimerMinutes(modelTimer);
+      const effectiveTimer =
+        binaryTimerLabel ?? (modelTimerMinutes != null ? formatBinaryTimer(modelTimerMinutes) : null);
+      const rawExpiry =
+        effectiveTimer ??
+        (typeof parsed.binary_expiry === "string" && parsed.binary_expiry.trim()
+          ? parsed.binary_expiry.trim()
+          : binaryExpiryLabel(data.timeframe));
+      // Hard floor: whole minutes, minimum 3 — applies to platform-detected
+      // timers as well, which is where the "1 min" regression leaked through.
+      parsed.binary_expiry = normalizeBinaryExpiryLabel(rawExpiry, data.timeframe);
+      // The stake cap is enforced here, never left to the model.
+      const pct = numOrUndef(parsed.binary_invest_pct);
+      const baselinePct = Math.min(
+        BINARY_MAX_INVEST_PCT,
+        Math.max(0.5, pct != null && pct > 0 ? pct : 1),
+      );
+      // Section 5B: sizing-only multiplier, hard-capped by the stake ceiling.
+      const scaledPct = baselinePct * RISK_PROFILE_MULTIPLIER[riskProfile.applied];
+      parsed.binary_invest_pct =
+        Math.round(Math.min(BINARY_MAX_INVEST_PCT, Math.max(0.5, scaledPct)) * 100) / 100;
+      if (riskProfile.applied === "Aggressive" && scaledPct > BINARY_MAX_INVEST_PCT) {
+        (parsed as any).__risk_cap_flag = true;
+      }
+      parsed.binary_note = BINARY_RISK_NOTE;
+      if (!parsed.trade_bias) parsed.trade_bias = dir === "UP" ? "Buy" : dir === "DOWN" ? "Sell" : "WAIT";
+      // Binary contracts have no price levels — drop anything the model invented.
+      parsed.entry = undefined;
+      parsed.stop_loss = undefined;
+      parsed.take_profit = undefined;
+      parsed.risk_reward_ratio = undefined;
+    }
+
+    if (isManagement) {
+      parsed.mode = "trade_management";
+      const dir = (v: any) =>
+        typeof v === "string" ? (v.trim().toLowerCase().startsWith("s") ? "Sell" : "Buy") : null;
+      // The model returns positions[]; fall back to the older single-position
+      // shape so an older/looser response still renders.
+      const rawPositions: any[] = Array.isArray((parsed as any).positions)
+        ? (parsed as any).positions
+        : [
+            {
+              ...((parsed.detected_position ?? {}) as any),
+              recommended_action: parsed.recommended_action,
+              new_sl: parsed.new_sl,
+              management_reasoning: parsed.management_reasoning,
+              invalidation_level: parsed.invalidation_level,
+              next_check_trigger: parsed.next_check_trigger,
+              position_pnl_note: parsed.position_pnl_note,
+              confidence_pct: parsed.confidence_pct,
+            },
+          ];
+      const count = Math.max(rawPositions.length, inputPositions.length, 1);
+      // Live quote -> account currency rate (cached, 3s timeout). Null on any
+      // failure, in which case the cash figure stays gross in the quote currency.
+      const { quote: quoteCcy } = pairCurrencies(data.pair);
+      const quoteToAccountRate =
+        quoteCcy && account_currency && quoteCcy !== account_currency
+          ? await (await import("@/lib/fx-rate.server")).getFxRate(quoteCcy, account_currency)
+          : null;
+      const positions = Array.from({ length: count }, (_, i) => {
+        const det = (rawPositions[i] ?? {}) as any;
+        const user = (inputPositions[i] ?? null) as any;
+        const direction = user?.direction ?? dir(det.direction);
+        const entry = user?.entry ?? numOrUndef(det.entry) ?? null;
+        // Trust the user's typed price first, then the price the model read
+        // off the chart. Never a remembered/stale value.
+        const currentPrice = suppliedCurrentPrice ?? numOrUndef(det.current_price) ?? null;
+        const floating = evaluateFloating({
+          pair: data.pair,
+          direction,
+          entry,
+          currentPrice,
+        });
+        const lotSize = user?.lot_size ?? numOrUndef(det.lot_size) ?? null;
+        const cash = estimateFloatingCash({
+          pair: data.pair,
+          market: data.market,
+          signedMove: floating.signedMove,
+          lotSize,
+          accountCurrency: account_currency,
+          currentPrice,
+          quoteToAccountRate,
+        });
+        let action =
+          typeof det.recommended_action === "string" && det.recommended_action.trim()
+            ? det.recommended_action.trim().toUpperCase()
+            : "HOLD";
+        let newSl = numOrUndef(det.new_sl) ?? null;
+        let guardrailNote: string | null = null;
+        let pnlNote: string | null = det.position_pnl_note ?? null;
+        let confidence = numOrUndef(det.confidence_pct) ?? null;
+        // Direction-aware safety net: a position that is under water can never
+        // be moved to breakeven or trailed — that locks in or worsens a loss.
+        if (floating.status === "loss" || floating.status === "flat") {
+          if (PROFIT_ONLY_ACTIONS.includes(action)) {
+            guardrailNote =
+              `Safety override: the AI suggested "${action}", but at ${currentPrice} this ` +
+              `${direction ?? "position"} entered at ${entry} is ` +
+              `${floating.status === "loss" ? "in floating loss" : "flat"}, so a breakeven/trail move is not valid. ` +
+              `Downgraded to HOLD — re-check once the trade is genuinely in profit.`;
+            action = "HOLD";
+            newSl = null;
+            confidence = null;
+          }
+          // Discard any model P&L text that claims profit while the math says otherwise.
+          if (pnlNote && /profit|winning|in the green/i.test(pnlNote)) pnlNote = null;
+        }
+        if (!pnlNote && floating.status !== "unknown" && typeof floating.pips === "number") {
+          const abs = Math.abs(floating.pips);
+          pnlNote =
+            floating.status === "flat"
+              ? `Around breakeven — price ${currentPrice} is essentially at the ${entry} entry.`
+              : `Price ${currentPrice} is ${abs} pips ${floating.status === "profit" ? "in favour of" : "against"} this ${direction ?? ""} entry at ${entry} — currently in floating ${floating.status}.`;
+        }
+        const costNote =
+          floating.status === "unknown"
+            ? null
+            : floating.withinCostBand
+              ? `Raw price move is inside the typical ${defaultSpreadPips(data.pair)}-pip spread/commission band, so your broker P&L is likely still negative even if the pip figure reads positive. Treat as breakeven.`
+              : cash?.inAccountCurrency
+                ? cash.converted
+                  ? `Pips are mid-price math. The cash figure is ≈ converted from ${quoteCcy ?? "the quote currency"} to your account currency (${cash.currency}) at the live rate — spread/commission/swap not included, so your broker's P&L will differ slightly.`
+                  : `Pips are mid-price math; the cash figure is a gross estimate in your account currency (${cash.currency}) and excludes spread, commission and swap, so your broker's P&L will differ slightly.`
+                : `Pips are mid-price math; the cash figure is a gross estimate in ${cash?.currency ?? "the quote currency"} (no live ${account_currency} rate is derivable from this chart) and excludes spread, commission and swap.`;
+        const strengthRaw =
+          typeof det.hold_strength === "string" ? det.hold_strength.trim().toLowerCase() : "";
+        const holdStrength =
+          action === "HOLD"
+            ? strengthRaw.startsWith("str")
+              ? "Strong"
+              : strengthRaw.startsWith("weak")
+                ? "Weak"
+                : strengthRaw.startsWith("mod")
+                  ? "Moderate"
+                  : guardrailNote
+                    ? "Weak"
+                    : typeof confidence === "number"
+                      ? confidence >= 75
+                        ? "Strong"
+                        : confidence >= 55
+                          ? "Moderate"
+                          : "Weak"
+                      : "Moderate"
+            : null;
+        return {
+          label: typeof det.label === "string" && det.label.trim() ? det.label.trim() : `Position ${i + 1}`,
+          direction,
+          entry,
+          sl: user?.sl ?? numOrUndef(det.sl) ?? null,
+          tp: user?.tp ?? numOrUndef(det.tp) ?? null,
+          lot_size: lotSize,
+          source: user ? "user_input" : (det.source ?? "chart_detected"),
+          recommended_action: action,
+          new_sl: newSl,
+          management_reasoning: det.management_reasoning ?? null,
+          invalidation_level: det.invalidation_level ?? null,
+          next_check_trigger: det.next_check_trigger ?? null,
+          position_pnl_note: pnlNote,
+          confidence_pct: confidence,
+          current_price: currentPrice,
+          floating_status: floating.status,
+          floating_pips: floating.pips,
+          floating_cash_est: cash?.amount ?? null,
+          floating_cash_currency: cash?.currency ?? null,
+          floating_cash_in_account_ccy: cash?.inAccountCurrency ?? false,
+          floating_cash_converted: cash?.converted ?? false,
+          within_cost_band: floating.withinCostBand,
+          cost_note: costNote,
+          hold_strength: holdStrength,
+          guardrail_note: guardrailNote,
+        };
+      });
+      const position = positions[0];
+      parsed.positions = positions;
+      parsed.exposure_warning =
+        typeof (parsed as any).exposure_warning === "string" && (parsed as any).exposure_warning.trim()
+          ? (parsed as any).exposure_warning.trim()
+          : null;
+      // Keep the legacy single-position fields populated from the primary position.
+      parsed.open_position = { ...position, positions } as any;
+      parsed.detected_position = position as any;
+      parsed.new_sl = position.new_sl;
+      parsed.recommended_action = position.recommended_action;
+      parsed.management_reasoning = position.management_reasoning ?? parsed.management_reasoning ?? null;
+      parsed.invalidation_level = position.invalidation_level ?? parsed.invalidation_level ?? null;
+      parsed.next_check_trigger = position.next_check_trigger ?? parsed.next_check_trigger ?? null;
+      parsed.position_pnl_note = position.position_pnl_note ?? parsed.position_pnl_note ?? null;
+      if (typeof parsed.confidence_pct !== "number" && typeof position.confidence_pct === "number") {
+        parsed.confidence_pct = position.confidence_pct;
+      }
+      parsed.charged_credits = cost;
+      parsed.refunded_credits = 0;
+      if (usedFreeScan) {
+        parsed.charged_credits = 0;
+        parsed.free_scan = true;
+        parsed.free_scans_remaining = freeScansLeft ?? 0;
+      }
+      if (usedAdScan) parsed.charged_credits = 0;
+      const positionKey =
+        providedKey ??
+        buildPositionKey(data.pair, position.direction, position.entry, position.lot_size);
+      parsed.position_key = positionKey;
+      parsed.previous_actions = priorScans.map((p) => ({ action: p.action, at: p.at }));
+
+      const { data: mgmtRow, error: mgmtErr } = await ctx.supabase
+        .from("trades")
+        .insert({
+          user_id: ctx.userId,
+          market: data.market,
+          pair: data.pair,
+          timeframe: data.timeframe,
+          trade_type: data.trade_type,
+          status: "OPEN",
+          shared: false,
+          scan_mode: "management",
+          scanned_at: scannedAt,
+          scan_duration_ms: Date.now() - scanStarted,
+          scan_audit: { account_type, active_model: parsed.active_model ?? null, prompt_version: promptVersion },
+          position_key: positionKey,
+          open_position: { ...position, positions } as any,
+          detected_position: (positions as any),
+          direction: position.direction === "Sell" ? "short" : "long",
+          entry: typeof position.entry === "number" ? position.entry : null,
+          sl: typeof position.sl === "number" ? position.sl : null,
+          tp: typeof position.tp === "number" ? position.tp : null,
+          confidence_pct: typeof parsed.confidence_pct === "number" ? parsed.confidence_pct : null,
+          risk_assessment: parsed.risk_assessment ?? null,
+          management_action: parsed.recommended_action,
+          management_new_sl: parsed.new_sl,
+          management_reasoning: parsed.management_reasoning ?? null,
+          management_invalidation: parsed.invalidation_level ?? null,
+          management_next_check: parsed.next_check_trigger ?? null,
+          // Nudge the trader to re-check this live position in 4 hours.
+          recheck_at: new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString(),
+          image_url: data.image_path ?? null,
+        })
+        .select("id")
+        .single();
+      if (mgmtErr) throw mgmtErr;
+      {
+        const { settleReferralAfterScan } = await import("@/lib/referral.server");
+        await settleReferralAfterScan(ctx.userId);
+      }
+      return { trade_id: mgmtRow.id as string, result: parsed, scanned_at: scannedAt };
+    }
+
+    // Deterministic lot-size math — computed in code, not taken from the AI's own recommendation.
+    // Verdict-based pricing: a setup that hands the user a complete order
+    // (Entry + SL + TP) is FULLY DELIVERABLE and charges 100% of the selected
+    // scan fee with zero refund — regardless of action type (market execution,
+    // pending order, or a WAIT-with-pending-conditions that still quotes
+    // Entry + SL + TP). Only a pure WAIT / NO TRADE without actionable
+    // Entry + SL + TP falls back to the flat 15 CR analysis fee.
+    const actionable = isBinary
+      ? parsed.binary_direction === "UP" || parsed.binary_direction === "DOWN"
+      : isActionableBias(parsed.trade_bias) &&
+        typeof parsed.entry === "number" &&
+        typeof parsed.stop_loss === "number" &&
+        typeof parsed.take_profit === "number";
+    // A pending order with Entry + SL + TP is a real, tradable deliverable —
+    // it is not a WAIT and gets the full-price charge with no refund.
+    const hasPending =
+      !isBinary &&
+      !!parsed.pending_order_type &&
+      typeof parsed.pending_entry === "number" &&
+      typeof parsed.pending_stop_loss === "number" &&
+      typeof parsed.pending_take_profit === "number";
+    // Complete order levels — live (entry/stop_loss/take_profit) OR pending
+    // (pending_entry/pending_stop_loss/pending_take_profit). This is the single
+    // gate for "deliverable": present regardless of trade_bias or
+    // pending_order_type, so a WAIT that still quotes a tradable Entry + SL + TP
+    // is charged in full, not refunded.
+    const liveLevels =
+      typeof parsed.entry === "number" &&
+      typeof parsed.stop_loss === "number" &&
+      typeof parsed.take_profit === "number";
+    const pendingLevels =
+      typeof parsed.pending_entry === "number" &&
+      typeof parsed.pending_stop_loss === "number" &&
+      typeof parsed.pending_take_profit === "number";
+    const hasFullOrderLevels = !isBinary && (liveLevels || pendingLevels);
+    // Binary has no SL/TP — a directional UP/DOWN call is its deliverable.
+    const deliverable = actionable || hasFullOrderLevels;
+    parsed.charged_credits = cost;
+    parsed.refunded_credits = 0;
+    if (usedFreeScan) {
+      parsed.charged_credits = 0;
+      parsed.free_scan = true;
+      parsed.free_scans_remaining = freeScansLeft ?? 0;
+    } else if (usedAdScan) {
+      // Ad-funded: no credits were charged, so nothing to refund.
+      parsed.charged_credits = 0;
+      (parsed as any).ad_scan = true;
+    } else if (safetyKeepsFullCharge(safetyDowngraded, deliverable)) {
+      // Full deliverable (live/pending Entry + SL + TP, or a binary UP/DOWN
+      // call): 100% of the selected scan fee, zero refund. Shielded from every
+      // refund path — including the low-clarity / confidence < 30 one — because
+      // complete order parameters were generated.
+    } else {
+      // Pure WAIT / NO TRADE with no actionable Entry + SL + TP. The analysis
+      // still ran, so the flat 15 CR review fee stands and the rest is refunded.
+      const isLowClarity =
+        typeof parsed.confidence_pct === "number" && parsed.confidence_pct < 30;
+      const diff = Math.max(0, cost - WAIT_REVIEW_FEE);
+      if (diff > 0) {
+        const { supabaseAdmin: admin } = await import("@/integrations/supabase/client.server");
+        const { error: refundErr } = await admin.rpc("refund_scan_credits", {
+          _user_id: ctx.userId,
+          _amount: diff,
+          _description: isLowClarity
+            ? `Unclear chart refund · flat ${WAIT_REVIEW_FEE} CR analysis fee`
+            : `WAIT verdict refund · flat ${WAIT_REVIEW_FEE} CR analysis fee`,
+        });
+        if (refundErr) console.error("wait refund failed", refundErr);
+        else {
+          parsed.charged_credits = WAIT_REVIEW_FEE;
+          parsed.refunded_credits = diff;
+          if (isLowClarity) parsed.low_clarity_refund = true;
+        }
+      } else {
+        parsed.charged_credits = Math.min(cost, WAIT_REVIEW_FEE);
+        if (isLowClarity) parsed.low_clarity_refund = true;
+      }
+    }
+
+    let suggested_lot_size: number | undefined;
+    const aggressiveCapped = !!(parsed as any).__risk_cap_flag;
+    if (lot_sizing_mode === "automatic") {
+      // Single shared sizing function (also used by feed cards): the AI's own
+      // lot_size is ignored. Live entries use the entry zone's worst fill;
+      // pending orders use the trigger price.
+      const { computeLotSize } = await import("@/lib/lot-size");
+      const isPending = typeof parsed.entry !== "number" && typeof parsed.pending_entry === "number";
+      const lotEntry = isPending ? (parsed.pending_entry as number) : (parsed.entry as number | null);
+      const lotSl =
+        typeof parsed.stop_loss === "number"
+          ? parsed.stop_loss
+          : (parsed.pending_stop_loss as number | null);
+      const dirStr = String(parsed.trade_bias ?? (parsed as any).direction ?? "").toUpperCase();
+      const isSell =
+        dirStr.startsWith("S") ||
+        (typeof lotEntry === "number" && typeof lotSl === "number" && lotSl > lotEntry);
+      const r = computeLotSize({
+        pair: normalizedPair || data.pair,
+        market: data.market,
+        balance: Number(current_balance),
+        riskPct: Number(risk_per_trade_pct),
+        riskProfile: riskProfile.applied,
+        isPropFirm: account_type === "prop_firm",
+        throttleActive,
+        accountCurrency: account_currency,
+        entry: lotEntry,
+        stopLoss: lotSl,
+        isSell,
+        entryZoneLow: isPending ? null : (numOrUndef((parsed as any).entry_zone_low) ?? null),
+        entryZoneHigh: isPending ? null : (numOrUndef((parsed as any).entry_zone_high) ?? null),
+      });
+      suggested_lot_size = r.lot ?? undefined;
+      if (r.belowMinimum) (parsed as any).suggested_lot_below_min = true;
+    }
+
+    parsed.suggested_lot_size = suggested_lot_size;
+    parsed.user_lot_size = data.user_lot_size;
+    parsed.lot_sizing_mode = lot_sizing_mode;
+    delete (parsed as any).__risk_cap_flag;
+
+    // Section 5B reporting: what was ACTUALLY used for sizing this scan.
+    parsed.risk_profile_applied = riskProfile.applied;
+    parsed.risk_profile_requested = riskProfile.requested;
+    parsed.risk_profile_auto_downgraded = riskProfile.autoDowngraded;
+    parsed.risk_profile_note = riskProfile.note;
+    const riskFlags = [
+      ...(riskProfile.note ? [riskProfile.note] : []),
+      ...(aggressiveCapped ? [AGGRESSIVE_CAP_FLAG] : []),
+    ];
+    if (riskFlags.length) {
+      const existing = parsed.flags;
+      parsed.flags = Array.isArray(existing)
+        ? [...existing, ...riskFlags]
+        : existing == null
+          ? riskFlags
+          : typeof existing === "string"
+            ? [existing, ...riskFlags]
+            : { ...existing, risk_profile: riskFlags };
+    }
+
+    // Persist trade row
+    const { data: inserted, error: insertErr } = await ctx.supabase
+      .from("trades")
+      .insert({
+        user_id: ctx.userId,
+        market: data.market,
+        pair: normalizePair(data.pair) || data.pair.trim().toUpperCase(),
+        timeframe: data.timeframe,
+        trade_type: data.trade_type,
+        status: "graded",
+        scanned_at: scannedAt,
+        scan_duration_ms: Date.now() - scanStarted,
+        scan_audit: {
+          account_type, active_model: parsed.active_model ?? null, prompt_version: promptVersion,
+          kill_zone: (parsed as any).kill_zone ?? (parsed as any).killzone ?? data.session_context ?? null,
+          entry_order_type: parsed.entry_order_type ?? parsed.pending_order_type ?? null,
+          entry_zone_low: parsed.entry_zone_low ?? parsed.entry ?? parsed.pending_entry ?? null,
+          entry_zone_high: parsed.entry_zone_high ?? parsed.entry ?? parsed.pending_entry ?? null,
+          tp1: parsed.tp1 ?? null, tp2: parsed.tp2 ?? parsed.take_profit ?? parsed.pending_take_profit ?? null,
+          safety_check_reason: safetyReason, safety_original_reason: originalSafetyReason,
+          retry_used: safetyRetryUsed, safety_downgraded: safetyDowngraded,
+        },
+        shared: false,
+        entry: typeof parsed.entry === "number" ? parsed.entry : null,
+        sl: typeof parsed.stop_loss === "number" ? parsed.stop_loss : null,
+        tp: typeof parsed.take_profit === "number" ? parsed.take_profit : null,
+        pending_order_type: parsed.pending_order_type ?? null,
+        pending_entry: parsed.pending_entry ?? null,
+        pending_sl: parsed.pending_stop_loss ?? null,
+        pending_tp: parsed.pending_take_profit ?? null,
+        pending_lot_size: parsed.pending_lot_size ?? null,
+        // Direction was never persisted for entry scans, so every shared card
+        // fell back to the column default. Read it from the AI bias, and from
+        // the TP/SL geometry when the bias wording is unusual.
+        direction: (() => {
+          if (isBinary) return parsed.binary_direction === "DOWN" ? "short" : "long";
+          const bias = String(parsed.trade_bias ?? "").toLowerCase();
+          if (/sell|short|bear/.test(bias)) return "short";
+          if (/buy|long|bull/.test(bias)) return "long";
+          const e = parsed.entry, t = parsed.take_profit, s = parsed.stop_loss;
+          if (typeof e === "number" && typeof t === "number") return t < e ? "short" : "long";
+          if (typeof e === "number" && typeof s === "number") return s > e ? "short" : "long";
+          return "long";
+        })(),
+        score: typeof parsed.score === "number" ? Math.round(parsed.score) : null,
+        gates: parsed.gates ?? null,
+        gates_passed: typeof parsed.gates_passed === "number" ? parsed.gates_passed : null,
+        invalidation_triggered: !!parsed.invalidation_triggered,
+        invalidation_reason: parsed.invalidation_reason ?? null,
+        confidence_pct: typeof parsed.confidence_pct === "number" ? parsed.confidence_pct : null,
+        trade_bias: parsed.trade_bias ?? null,
+        risk_reward_ratio:
+          typeof parsed.risk_reward_ratio === "number" ? parsed.risk_reward_ratio : null,
+        risk_assessment: parsed.risk_assessment ?? null,
+        prop_firm_notes: account_type === "prop_firm" ? parsed.prop_firm_notes ?? null : null,
+        overall_rationale: parsed.overall_rationale ?? null,
+        flags: (parsed.flags ?? null) as any,
+        image_url: data.image_path ?? null,
+        // Kept for pending setups so the posted card can extend its validity
+        // window when the scan implies a longer natural recheck horizon.
+        management_next_check:
+          typeof (parsed as any).next_check_trigger === "string"
+            ? (parsed as any).next_check_trigger
+            : null,
+      })
+      .select("id")
+      .single();
+    if (insertErr) throw insertErr;
+
+    const tradeId = inserted.id as string;
+
+    // Remember this call so the next scan on the same pair can ask the user
+    // how it played out (and feed that back to the model).
+    if (deliverable) {
+      const { error: outcomeErr } = await ctx.supabase.from("scan_outcomes").insert({
+        trade_id: tradeId,
+        user_id: ctx.userId,
+        pair: normalizedPair,
+        timeframe: data.timeframe,
+        trade_type: data.trade_type,
+        verdict_kind: isBinary ? "binary" : liveLevels ? "live" : "pending",
+        trade_bias: parsed.trade_bias ?? null,
+        gates_passed: typeof parsed.gates_passed === "number" ? parsed.gates_passed : null,
+        entry: (liveLevels ? parsed.entry : parsed.pending_entry) ?? null,
+        sl: (liveLevels ? parsed.stop_loss : parsed.pending_stop_loss) ?? null,
+        tp: (liveLevels ? parsed.take_profit : parsed.pending_take_profit) ?? null,
+        outcome: "pending",
+      });
+      if (outcomeErr) console.error("scan_outcomes insert failed", outcomeErr);
+    }
+
+    // Auto-post: a live (non-pending, non-WAIT) call with 3+ gates goes straight
+    // to the creator's profile and the community feed unless they opted out.
+    //
+    // HARD RULE: binary results never auto-publish, regardless of the toggle.
+    // We treat a scan as binary if any signal says so — trade_type, the graded
+    // result mode, the detected platform, or the creator's instrument type —
+    // so a mislabelled trade_type can't slip a Higher/Lower call onto the feed.
+    // Manual sharing of a binary result stays available (shareTradeToFeed /
+    // manual signal flow).
+    const binaryResult =
+      isBinary ||
+      (parsed as any).mode === "binary" ||
+      data.trade_type === "Binary" ||
+      (profile as any).instrument_type === "Binary" ||
+      (profile as any).account_type === "binary" ||
+      /quotex|iq ?option|expert ?option|pocket ?option|binary/i.test(data.platform ?? "");
+    const autoPostEnabled = (profile as any).auto_post_enabled !== false && !binaryResult;
+    // Thresholds are ratios of whatever gate system the active prompt defines
+    // (5 gates, 9 gates, renamed gates via the admin field map) — never a
+    // hardcoded count. countGates() runs after applyFieldMap, so aliases count.
+    const { countGates, AUTO_POST_GATE_RATIO, PENDING_AUTO_POST_GATE_RATIO } = await import(
+      "@/lib/scan-field-map"
+    );
+    const gateTally = countGates(parsed);
+    if (
+      autoPostEnabled &&
+      actionable &&
+      !binaryResult &&
+      gateTally.total > 0 &&
+      gateTally.ratio >= AUTO_POST_GATE_RATIO
+    ) {
+      const AUTO_POST_UNLOCK_COST = 50;
+      const { error: shareErr } = await ctx.supabase
+        .from("trades")
+        .update({ shared: true, unlock_cost: AUTO_POST_UNLOCK_COST })
+        .eq("id", tradeId)
+        .eq("user_id", ctx.userId);
+      if (shareErr) console.error("auto-post failed", shareErr);
+      else {
+        parsed.auto_posted = true;
+        parsed.auto_post_unlock_cost = AUTO_POST_UNLOCK_COST;
+        try {
+          const { notifyFollowersOfNewTrade } = await import("@/lib/follower-alerts.server");
+          await notifyFollowersOfNewTrade(ctx.userId, tradeId);
+        } catch {
+          // A failed fan-out must never fail the scan.
+        }
+      }
+    }
+
+    // Auto-post pending setups (resting Buy/Sell Limit/Stop orders). Same
+    // opt-out toggle as live calls, but cheaper to unlock since the level
+    // hasn't triggered yet. Gate floor is 40% of gates (2/5 on v23) vs 60% for
+    // live calls: a valid R:R alone isn't confluence, and viewers pay before
+    // anything triggers.
+    if (
+      autoPostEnabled &&
+      hasPending &&
+      !actionable &&
+      !binaryResult &&
+      gateTally.total > 0 &&
+      gateTally.ratio >= PENDING_AUTO_POST_GATE_RATIO
+    ) {
+      const PENDING_AUTO_POST_UNLOCK_COST = 20;
+      const { error: pendShareErr } = await ctx.supabase
+        .from("trades")
+        .update({ shared: true, unlock_cost: PENDING_AUTO_POST_UNLOCK_COST })
+        .eq("id", tradeId)
+        .eq("user_id", ctx.userId);
+      if (pendShareErr) console.error("pending auto-post failed", pendShareErr);
+      else {
+        parsed.auto_posted = true;
+        parsed.auto_post_unlock_cost = PENDING_AUTO_POST_UNLOCK_COST;
+        try {
+          const { notifyFollowersOfNewTrade } = await import("@/lib/follower-alerts.server");
+          await notifyFollowersOfNewTrade(ctx.userId, tradeId);
+        } catch {
+          // A failed fan-out must never fail the scan.
+        }
+      }
+    }
+
+    {
+      // First completed scan releases any pending referral reward.
+      const { settleReferralAfterScan } = await import("@/lib/referral.server");
+      await settleReferralAfterScan(ctx.userId);
+    }
+    return { trade_id: tradeId, result: parsed, scanned_at: scannedAt };
+}
+
+/**
+ * Runs a queued job if a global grading slot is free, otherwise leaves it queued.
+ * The chart image is pulled from storage so large base64 payloads never sit in
+ * the job row or travel through the request that started the scan.
+ */
+export async function processScanJob(jobId: string, ctx: EngineCtx) {
+  const { data: job, error: jobErr } = await ctx.supabase
+    .from("scan_jobs")
+    .select("id,status,input,result,trade_id,error_code")
+    .eq("id", jobId)
+    .maybeSingle();
+  if (jobErr) throw jobErr;
+  if (!job) throw new Error("job_not_found");
+  if (job.status === "done" || job.status === "error") {
+    const { data: trade } = job.trade_id ? await ctx.supabase.from("trades").select("scanned_at").eq("id", job.trade_id).maybeSingle() : { data: null };
+    return { status: job.status as string, result: job.result, trade_id: job.trade_id, error_code: job.error_code, scanned_at: trade?.scanned_at ?? null };
+  }
+  if (job.status === "running") return { status: "running" as const };
+
+  const { data: claimed, error: claimErr } = await ctx.supabase.rpc("claim_scan_job", {
+    _job_id: jobId,
+    // Load test (2,000 concurrent scans, empirical 13–19s grading latency) showed
+    // 25 slots drains the burst in ~29 min. 150 slots keeps p95 end-to-end under ~1 min.
+    _max_running: 150,
+  });
+  if (claimErr) throw claimErr;
+  if (claimed !== true) return { status: "queued" as const };
+
+  const finish = async (status: "done" | "error", result: any, tradeId: string | null, code: string | null) => {
+    await ctx.supabase.rpc("finish_scan_job", {
+      _job_id: jobId,
+      _status: status,
+      _result: result,
+      _trade_id: tradeId,
+      _error_code: code,
+    });
+  };
+
+  try {
+    const input = job.input as any;
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: file, error: dlErr } = await supabaseAdmin.storage
+      .from("chart-uploads")
+      .download(input.image_path);
+    if (dlErr || !file) throw new Error("chart_unavailable");
+    const buf = Buffer.from(await file.arrayBuffer());
+    const mime = input.image_mime || file.type || "image/jpeg";
+
+    const out = await runAnalysis({ ...input, image_mime: mime, image_base64: buf.toString("base64") }, ctx);
+    await finish("done", out.result as any, out.trade_id, null);
+    return { status: "done" as const, result: out.result, trade_id: out.trade_id, scanned_at: out.scanned_at };
+  } catch (err: any) {
+    const code = typeof err?.message === "string" ? err.message : "analysis_failed";
+    await finish("error", null, null, code);
+    // Only bin the upload when a retry could never help. Deleting it after a
+    // transient upstream failure is what turned a single "Analysis failed"
+    // into "chart_unavailable" on the very next attempt with the same image.
+    const permanent = code === "insufficient_credits";
+    if (permanent) {
+      try {
+        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+        const { deleteScanImage } = await import("@/lib/chart-cleanup.server");
+        await deleteScanImage(supabaseAdmin as any, (job.input as any)?.image_path);
+      } catch {
+        // cleanup is best-effort; the 5-minute sweep catches leftovers
+      }
+    }
+    return { status: "error" as const, error_code: code };
+  }
+}

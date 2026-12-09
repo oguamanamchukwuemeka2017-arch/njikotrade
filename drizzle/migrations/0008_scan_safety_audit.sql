@@ -1,0 +1,3 @@
+ALTER TABLE public.trades ADD COLUMN IF NOT EXISTS scan_duration_ms integer, ADD COLUMN IF NOT EXISTS scan_audit jsonb, ADD COLUMN IF NOT EXISTS scanned_at timestamptz;
+COMMENT ON COLUMN public.trades.scan_audit IS 'Server scan audit: account type, active model, kill zone, entry zone, targets, safety failure and repair usage; not part of the AI output schema.';
+CREATE INDEX IF NOT EXISTS trades_scanned_at_idx ON public.trades(scanned_at) WHERE scan_duration_ms IS NOT NULL;

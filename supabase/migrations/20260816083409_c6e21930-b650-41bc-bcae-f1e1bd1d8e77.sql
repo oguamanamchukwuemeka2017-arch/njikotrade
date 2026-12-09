@@ -1,0 +1,1 @@
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS risk_profile text NOT NULL DEFAULT 'Balanced' CHECK (risk_profile IN ('Safe','Balanced','Aggressive'));

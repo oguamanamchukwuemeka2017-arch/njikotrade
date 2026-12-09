@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX IF NOT EXISTS tx_subscription_reference_unique ON public.credit_transactions (reference) WHERE reference IS NOT NULL AND type = 'subscription';

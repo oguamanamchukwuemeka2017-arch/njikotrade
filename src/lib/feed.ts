@@ -1,0 +1,233 @@
+import { useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { supabase } from "@/integrations/supabase/client";
+import { useSession } from "@/lib/session";
+import { expiresAt } from "@/lib/expiry";
+
+/** Shared column list so feed and profile cards get identical trade shapes. */
+export const FEED_TRADE_COLUMNS =
+  "id,user_id,market,pair,timeframe,entry,sl,tp,status,score,unlock_cost,likes_count,comments_count,trade_type,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at";
+
+export type FeedTrade = {
+  id: string;
+  user_id: string;
+  market: string;
+  pair: string;
+  timeframe: string;
+  entry: number | null;
+  sl: number | null;
+  tp: number | null;
+  status: string;
+  score: number | null;
+  unlock_cost: number;
+  likes_count: number;
+  comments_count: number;
+  trade_type: string;
+  created_at: string;
+  scanned_at?: string | null;
+  image_url?: string | null;
+  direction?: string | null;
+  settled_at?: string | null;
+  settlement_verified?: boolean | null;
+  pending_order_type?: string | null;
+  pending_entry?: number | null;
+  pending_sl?: number | null;
+  pending_tp?: number | null;
+  pending_lot_size?: number | null;
+  management_next_check?: string | null;
+  trigger_verified?: boolean | null;
+  trigger_note?: string | null;
+  triggered_at?: string | null;
+  source?: string | null;
+  manual_note?: string | null;
+  gates_passed?: number | null;
+  risk_reward_ratio?: number | null;
+  /** Creator-chosen entry window for manual signals (minutes). */
+  entry_window_minutes?: number | null;
+  resolution_deadline_at?: string | null;
+  unresolved?: boolean | null;
+};
+
+export type Creator = {
+  id: string;
+  handle: string;
+  display_name: string | null;
+  avatar_url: string | null;
+  followers_count: number;
+  win_rate: number;
+};
+
+/** True once a shared setup's entry window has closed (card stays visible for settlement). */
+export function isFeedExpired(t: FeedTrade, now = Date.now()) {
+  const actionable = t.entry != null && t.sl != null && t.tp != null;
+  if (!actionable) return false;
+  return now >= expiresAt(t.created_at, t.trade_type, t.timeframe);
+}
+
+/** Aborts a request after 10s so mobile webviews never spin forever. */
+export const FEED_TIMEOUT_MS = 10_000;
+
+export function feedTimeout() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FEED_TIMEOUT_MS);
+  return { signal: controller.signal, done: () => clearTimeout(timer) };
+}
+
+export function useFeed() {
+  const session = useSession();
+  const uid = session?.user.id;
+
+  const tradesQ = useQuery({
+    queryKey: ["feed", "trades"],
+    staleTime: 30_000,
+    refetchOnMount: true,
+    retry: 1,
+    queryFn: async () => {
+      const t = feedTimeout();
+      try {
+        const { data, error } = await supabase
+          .from("trades")
+          .select(FEED_TRADE_COLUMNS)
+          .eq("shared", true)
+          .order("created_at", { ascending: false })
+          .limit(50)
+          .abortSignal(t.signal);
+        if (error) throw error;
+        return (data ?? []) as FeedTrade[];
+      } finally {
+        t.done();
+      }
+    },
+  });
+
+  // Expired setups stay on the feed (flagged as closed) so creators can settle them.
+  const trades = useMemo(() => tradesQ.data ?? [], [tradesQ.data]);
+  const userIds = useMemo(() => Array.from(new Set(trades.map((t) => t.user_id))), [trades]);
+
+  const creatorsQ = useQuery({
+    queryKey: ["feed", "creators", userIds.join(",")],
+    enabled: userIds.length > 0,
+    staleTime: 5 * 60_000,
+    placeholderData: (prev) => prev,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("profiles_public")
+        .select("id,handle,display_name,avatar_url,followers_count,win_rate")
+        .in("id", userIds);
+      if (error) throw error;
+      const map = new Map<string, Creator>();
+      for (const p of data ?? []) {
+        if (p.id) map.set(p.id, p as unknown as Creator);
+      }
+      return map;
+    },
+  });
+
+  const unlocksQ = useQuery({
+    // Keyed by user only — the previous per-trade-id key thrashed the cache on
+    // every feed refresh and re-queried on each poll.
+    queryKey: ["feed", "unlocks", uid],
+    enabled: !!uid,
+    staleTime: 60_000,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("trade_unlocks")
+        .select("trade_id");
+      if (error) throw error;
+      return new Set((data ?? []).map((r) => r.trade_id));
+    },
+  });
+
+  return {
+    isLoading: tradesQ.isLoading,
+    isError: tradesQ.isError,
+    error: tradesQ.error as Error | null,
+    refetch: () => {
+      void tradesQ.refetch();
+    },
+    trades,
+    creators: creatorsQ.data ?? new Map<string, Creator>(),
+    unlockedIds: unlocksQ.data ?? new Set<string>(),
+  };
+}
+
+/** Set of trade ids the signed-in user has liked. */
+export function useMyLikes() {
+  const session = useSession();
+  const uid = session?.user.id;
+  return useQuery({
+    queryKey: ["feed", "likes", uid],
+    enabled: !!uid,
+    staleTime: 60_000,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("trade_likes")
+        .select("trade_id")
+        .eq("user_id", uid!);
+      if (error) throw error;
+      return new Set((data ?? []).map((r) => r.trade_id as string));
+    },
+  });
+}
+
+export function useFollowing() {
+  const session = useSession();
+  const uid = session?.user.id;
+  return useQuery({
+    queryKey: ["follows", "following", uid],
+    enabled: !!uid,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("follows")
+        .select("following_id")
+        .eq("follower_id", uid!);
+      if (error) throw error;
+      return new Set((data ?? []).map((r) => r.following_id as string));
+    },
+  });
+}
+
+export function useTopTraders(limit = 6) {
+  return useQuery({
+    queryKey: ["profiles", "top", limit],
+    staleTime: 5 * 60_000,
+    retry: 1,
+    queryFn: async () => {
+      const t = feedTimeout();
+      try {
+        const { data, error } = await supabase
+          .from("profiles_public")
+          .select("id,handle,avatar_url,followers_count,win_rate,roi,max_drawdown,settled_trades")
+          .gte("settled_trades", 10)
+          .order("roi", { ascending: false })
+          .limit(limit)
+          .abortSignal(t.signal);
+        if (error) throw error;
+        return data ?? [];
+      } finally {
+        t.done();
+      }
+    },
+  });
+}
+
+/** Creator search by handle or display name for the feed search bar. */
+export function useCreatorSearch(term: string) {
+  const q = term.trim().replace(/^@/, "");
+  return useQuery({
+    queryKey: ["profiles", "search", q.toLowerCase()],
+    enabled: q.length >= 2,
+    staleTime: 60_000,
+    placeholderData: (prev) => prev,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("profiles_public")
+        .select("id,handle,display_name,avatar_url,followers_count,win_rate")
+        .or(`handle.ilike.%${q}%,display_name.ilike.%${q}%`)
+        .order("followers_count", { ascending: false })
+        .limit(10);
+      if (error) throw error;
+      return (data ?? []) as unknown as Creator[];
+    },
+  });
+}

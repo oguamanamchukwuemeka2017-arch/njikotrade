@@ -1,0 +1,228 @@
+import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { AnalyzeInput } from "@/lib/scan-schemas";
+import { isActionableBias, normalizePair } from "@/lib/scan-shared";
+import { tryParseJson } from "@/lib/json-utils";
+
+const JobIdInput = z.object({ job_id: z.string().uuid() });
+
+/**
+ * Last live/pending call on a pair that the user has not yet told us the
+ * outcome of. Drives the "what happened with your last EURUSD call?" prompt.
+ */
+export const getPriorCallForPair = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => z.object({ pair: z.string().min(1).max(40) }).parse(data))
+  .handler(async ({ data, context }) => {
+    const pair = normalizePair(data.pair) || data.pair.trim().toUpperCase();
+    const { data: row, error } = await context.supabase
+      .from("scan_outcomes")
+      .select("trade_id,pair,verdict_kind,trade_bias,scanned_at")
+      .eq("user_id", context.userId)
+      .eq("pair", pair)
+      .eq("outcome", "pending")
+      .in("verdict_kind", ["live", "pending", "binary"])
+      .order("scanned_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) throw error;
+    return row ?? null;
+  });
+
+/** Stores the user's answer so the next scan on that pair can pass it to the AI. */
+export const recordPriorOutcome = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) =>
+    z
+      .object({
+        trade_id: z.string().uuid(),
+        outcome: z.enum(["Win", "Loss", "Breakeven", "Didn't take it"]),
+      })
+      .parse(data),
+  )
+  .handler(async ({ data, context }) => {
+    const { error } = await context.supabase
+      .from("scan_outcomes")
+      .update({ outcome: data.outcome, manual: true, evaluated_at: new Date().toISOString() })
+      .eq("trade_id", data.trade_id)
+      .eq("user_id", context.userId);
+    if (error) throw error;
+    return { ok: true };
+  });
+
+/** Synchronous grading path (used when the chart could not be persisted to storage). */
+export const analyzeChart = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => AnalyzeInput.parse(data))
+  .handler(async ({ data, context }) => {
+    const { runAnalysis } = await import("@/lib/scan-engine.server");
+    return runAnalysis(data, { supabase: context.supabase, userId: context.userId });
+  });
+
+/** Queue a scan. Returns immediately so a slow grading call never blocks the request. */
+export const enqueueScan = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) =>
+    AnalyzeInput.omit({ image_base64: true }).extend({ image_path: z.string().min(1).max(300) }).parse(data),
+  )
+  .handler(async ({ data, context }) => {
+    const { data: row, error } = await context.supabase
+      .from("scan_jobs")
+      .insert({ user_id: context.userId, input: data as any, status: "queued" })
+      .select("id")
+      .single();
+    if (error) throw error;
+    return { job_id: row.id as string };
+  });
+
+/**
+ * Attempt to run one queued job. Returns { status: "queued" } when the global
+ * concurrency ceiling is hit so the client simply polls again shortly.
+ */
+export const runScanJob = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => JobIdInput.parse(data))
+  .handler(async ({ data, context }) => {
+    const { processScanJob } = await import("@/lib/scan-engine.server");
+    return processScanJob(data.job_id, { supabase: context.supabase, userId: context.userId });
+  });
+
+export const getScanJob = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => JobIdInput.parse(data))
+  .handler(async ({ data, context }) => {
+    const { data: row, error } = await context.supabase
+      .from("scan_jobs")
+      .select("id,status,result,trade_id,error_code")
+      .eq("id", data.job_id)
+      .maybeSingle();
+    if (error) throw error;
+    if (!row || row.status !== "done" || !row.trade_id) return { ...row, scanned_at: null };
+    const { data: trade } = await context.supabase.from("trades").select("scanned_at").eq("id", row.trade_id).maybeSingle();
+    return { ...row, scanned_at: trade?.scanned_at ?? null };
+  });
+
+const DetectInput = z.object({
+  image_base64: z.string().min(50).max(12_000_000),
+  image_mime: z.string().regex(/^image\/(png|jpe?g|webp)$/i),
+});
+
+/** Cheap vision pass that reads the pair + timeframe labels printed on the chart. */
+export const detectChartMeta = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => DetectInput.parse(data))
+  .handler(async ({ data }) => {
+    const { resolveGeminiKey } = await import("@/lib/gemini-key.server");
+    const { keys: geminiKeys } = await resolveGeminiKey();
+    if (geminiKeys.length === 0) return { pair: null, timeframe: null, market: null, platform: null, is_binary_platform: false, binary_timer: null, confidence: 0 };
+    try {
+      const dataUrl = `data:${data.image_mime};base64,${data.image_base64}`;
+      const { geminiChat, DETECTION_MODELS } = await import("@/lib/gemini-fetch.server");
+      const call = await geminiChat(
+        {
+          max_tokens: 200,
+          messages: [
+            {
+              role: "user",
+              content: [
+                {
+                  type: "text",
+                  text:
+                    'Read ONLY the on-screen labels of this trading chart screenshot. Return STRICT JSON: {"pair":string|null,"timeframe":string|null,"market":"Forex"|"Crypto"|"Stocks"|"Indices"|null,"platform":string|null,"is_binary_platform":boolean,"binary_timer":string|null,"confidence":0-1}.\n' +
+                    'pair = the instrument symbol in uppercase with no separators (e.g. XAUUSD, EURUSD, BTCUSD, USDPHP — "USD/PHP" becomes USDPHP; drop any "OTC" suffix but keep the currencies). timeframe = normalised to one of M1,M5,M15,M30,H1,H4,D1,W1 ("5m"->M5, "1H"->H1, "Daily"->D1).\n' +
+                    'FIRST decide which platform this is. MetaTrader 4/5, TradingView, cTrader: the symbol and timeframe sit in the TOP-LEFT of the chart or in the window/tab title, with a timeframe toolbar (M1 M5 M15 H1 H4 D1). Set is_binary_platform=false and binary_timer=null for these.\n' +
+                    'BINARY PLATFORMS — Quotex, IQ Option, Expert Option, Pocket Option — look completely different: dark UI, a large coloured candle chart, big green "UP"/"Higher" and red "DOWN"/"Lower" buttons on the RIGHT side, an investment/amount field, and a purchase time / expiration field.\n' +
+                    '• Quotex: the asset name is at the BOTTOM-LEFT of the screen (e.g. "USD/PHP", "EUR/USD OTC", often with a payout percentage next to it), and the expiry TIMER is in the bottom-left/left timer field shown as a clock value like "00:01:00" or "M1"/"S30". Read the pair from that bottom-left label and the timer from that timer field.\n' +
+                    '• IQ Option / Expert Option: asset name is in the TOP-LEFT selector pill; the expiry/purchase time is on the right panel above the amount and Higher/Lower buttons.\n' +
+                    '• Pocket Option: asset name top-left or on the asset tab; the time field sits on the right trade panel with +/- steppers.\n' +
+                    'For any binary platform set is_binary_platform=true, platform to the platform name, and binary_timer to the EXACT expiry duration shown (copy it verbatim, e.g. "00:01:00", "1 min", "00:05:00", "1:00:00", "2 hours"). If the field shows an end-of-candle clock counting down, still report the duration string you can see. Also set timeframe to the chart timeframe that matches that timer (1 min -> M1, 5 min -> M5, 15 min -> M15, 1 hour -> H1, 2 hours -> H1).\n' +
+                    'If a value is not clearly legible, set it to null and lower confidence. Never guess from candle shapes — only read printed text.',
+                },
+                { type: "image_url", image_url: { url: dataUrl } },
+              ],
+            },
+          ],
+          response_format: { type: "json_object" },
+        },
+        // Best-effort assist: short timeout, but still retried so a 503 burst
+        // doesn't make the app claim it "couldn't read pair/timeframe".
+        // Backoff retries + model chain + admin→env key fallback so detection
+        // survives 503 bursts and a stale custom key.
+        { apiKey: geminiKeys, models: DETECTION_MODELS, timeoutMs: 20_000, attemptsPerModel: 3 },
+      );
+      if (!call.ok) {
+        console.error("detectChartMeta gemini call failed", call.status, call.detail);
+        return { pair: null, timeframe: null, market: null, platform: null, is_binary_platform: false, binary_timer: null, confidence: 0 };
+      }
+      const body = call.body as any;
+      const content = body?.choices?.[0]?.message?.content ?? "";
+      const parsed = tryParseJson(typeof content === "string" ? content : JSON.stringify(content)) as any;
+      if (!parsed) return { pair: null, timeframe: null, market: null, platform: null, is_binary_platform: false, binary_timer: null, confidence: 0 };
+      const tfRaw = typeof parsed.timeframe === "string" ? parsed.timeframe.toUpperCase().trim() : "";
+      const allowedTf = ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1"];
+      return {
+        pair:
+          typeof parsed.pair === "string" && parsed.pair.trim()
+            ? parsed.pair.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 20)
+            : null,
+        timeframe: allowedTf.includes(tfRaw) ? tfRaw : null,
+        market: ["Forex", "Crypto", "Stocks", "Indices"].includes(parsed.market) ? parsed.market : null,
+        platform: typeof parsed.platform === "string" ? parsed.platform.trim().slice(0, 40) || null : null,
+        is_binary_platform: parsed.is_binary_platform === true,
+        binary_timer:
+          typeof parsed.binary_timer === "string" && parsed.binary_timer.trim()
+            ? parsed.binary_timer.trim().slice(0, 30)
+            : null,
+        confidence: typeof parsed.confidence === "number" ? parsed.confidence : 0,
+      };
+    } catch (e) {
+      console.error("detectChartMeta failed", e);
+      return {
+        pair: null,
+        timeframe: null,
+        market: null,
+        platform: null,
+        is_binary_platform: false,
+        binary_timer: null,
+        confidence: 0,
+      };
+    }
+  });
+
+export const shareTradeToFeed = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) =>
+    z.object({
+      trade_id: z.string().uuid(),
+      unlock_cost: z.number().int().min(0).max(10000),
+    }).parse(data),
+  )
+  .handler(async ({ data, context }) => {
+    const { data: trade, error: readErr } = await context.supabase
+      .from("trades")
+      .select("trade_bias, entry, sl, tp")
+      .eq("id", data.trade_id)
+      .eq("user_id", context.userId)
+      .maybeSingle();
+    if (readErr) throw readErr;
+    if (!trade) throw new Error("trade_not_found");
+    if (!isActionableBias(trade.trade_bias) || trade.entry == null || trade.sl == null || trade.tp == null) {
+      throw new Error("not_actionable");
+    }
+    const { error } = await context.supabase
+      .from("trades")
+      .update({ shared: true, unlock_cost: data.unlock_cost })
+      .eq("id", data.trade_id)
+      .eq("user_id", context.userId);
+    if (error) throw error;
+
+    // Followers get pinged immediately so they can act inside the entry window.
+    try {
+      const { notifyFollowersOfNewTrade } = await import("./follower-alerts.server");
+      await notifyFollowersOfNewTrade(context.userId, data.trade_id);
+    } catch {
+      // Never fail the share because a notification fan-out failed.
+    }
+    return { ok: true };
+  });

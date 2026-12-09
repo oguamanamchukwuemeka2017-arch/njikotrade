@@ -1,0 +1,236 @@
+import { Link, useRouterState } from "@tanstack/react-router";
+import { Bell, Home, LineChart, Trophy, Wallet, User, Zap, Settings } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ActiveWatches, useActiveWatches, useWatchDueChime } from "@/components/ActiveWatches";
+import { cn } from "@/lib/utils";
+import { primeAlertSound } from "@/lib/alert-sound";
+import { useMyProfile } from "@/lib/session";
+import { PushPrompt } from "@/components/PushPrompt";
+import { OnboardingTour } from "@/components/OnboardingTour";
+import { useNotifications, useMarkNotificationsRead } from "@/lib/notifications";
+import { useSignupBonusClaim } from "@/lib/bonus";
+import { useReferralAttach } from "@/lib/referral";
+import { FreeTrialPill, FreeTrialBanner } from "@/components/FreeTrialBanner";
+
+const tabs: Array<{ to: string; label: string; icon: typeof Home; exact?: boolean }> = [
+  { to: "/", label: "Feed", icon: Home, exact: true },
+  { to: "/scan", label: "Scan", icon: LineChart },
+  { to: "/leaderboard", label: "Ranks", icon: Trophy },
+  { to: "/wallet", label: "Wallet", icon: Wallet },
+  { to: "/profile", label: "Profile", icon: User },
+];
+
+export function AppShell({
+  children,
+  title,
+  subtitle,
+  hideHeader,
+}: {
+  children: ReactNode;
+  title?: string;
+  subtitle?: string;
+  hideHeader?: boolean;
+}) {
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { data: profile } = useMyProfile();
+  const { data: watches = [] } = useActiveWatches();
+  const { data: notifications = [] } = useNotifications();
+  const markRead = useMarkNotificationsRead();
+  useWatchDueChime();
+  useSignupBonusClaim();
+  useReferralAttach();
+  const unread = notifications.filter((n) => !n.read_at).length;
+  const credits = profile?.credits ?? 0;
+  const watchCount = watches.length + unread;
+  const [notifOpen, setNotifOpen] = useState(false);
+  const notifRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!notifOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (!notifRef.current?.contains(e.target as Node)) setNotifOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    return () => document.removeEventListener("mousedown", onDoc);
+  }, [notifOpen]);
+
+  // Browsers block programmatic audio until a user gesture; prime once.
+  useEffect(() => {
+    const prime = () => primeAlertSound();
+    document.addEventListener("pointerdown", prime, { once: true });
+    document.addEventListener("keydown", prime, { once: true });
+    return () => {
+      document.removeEventListener("pointerdown", prime);
+      document.removeEventListener("keydown", prime);
+    };
+  }, []);
+  return (
+    <div className="min-h-screen bg-background text-foreground">
+      <div className="mx-auto flex min-h-screen w-full max-w-md flex-col pb-24">
+        {!hideHeader && (
+          <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-border/60 bg-background/85 px-4 py-3 backdrop-blur">
+            <Link to="/" className="flex items-center gap-2">
+              <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[image:var(--gradient-primary)] text-primary-foreground shadow-[var(--shadow-neon)]">
+                <span className="text-sm font-black">N</span>
+              </div>
+              <div className="min-w-0 leading-tight">
+                <div className="truncate text-sm font-bold tracking-tight">NjikoTrade</div>
+                <div className="truncate text-[10px] uppercase tracking-widest text-muted-foreground">AI trade journal</div>
+              </div>
+            </Link>
+            <div className="ml-auto flex items-center gap-2">
+              <FreeTrialPill />
+              {profile ? (
+                <Link
+                  to="/wallet"
+                  className="flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-1 text-xs font-semibold text-primary"
+                >
+                  <Zap className="h-3.5 w-3.5 fill-primary" />
+                  {credits.toLocaleString()} CR
+                </Link>
+              ) : (
+                <Link
+                  to="/auth"
+                  className="rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-xs font-semibold text-primary"
+                >
+                  Sign in
+                </Link>
+              )}
+              <div className="relative" ref={notifRef}>
+                <button
+                  onClick={() => {
+                    setNotifOpen((o) => !o);
+                    if (!notifOpen && unread > 0) markRead.mutate();
+                  }}
+                  aria-label="Notifications"
+                  className="relative grid h-9 w-9 place-items-center rounded-full border border-border/60 bg-card text-muted-foreground hover:text-foreground"
+                >
+                  <Bell className="h-4 w-4" />
+                  {watchCount > 0 && (
+                    <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-primary px-1 text-[9px] font-black text-primary-foreground">
+                      {watchCount > 9 ? "9+" : watchCount}
+                    </span>
+                  )}
+                </button>
+                {notifOpen && (
+                  <div className="absolute right-0 top-11 z-50 w-72 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xl">
+                    <div className="border-b border-border/60 px-4 py-3">
+                      <div className="text-sm font-bold">Notifications</div>
+                      <div className="text-[11px] text-muted-foreground">Likes, comments and active watches</div>
+                    </div>
+                    {notifications.length > 0 && (
+                      <div className="max-h-64 divide-y divide-border/60 overflow-y-auto">
+                        {notifications.map((n) => (
+                          <Link
+                            key={n.id}
+                            to={n.url === "/" ? "/" : "/"}
+                            onClick={() => setNotifOpen(false)}
+                            className={cn("block px-4 py-2.5", !n.read_at && "bg-primary/5")}
+                          >
+                            <div className="truncate text-[12px] font-semibold">{n.title}</div>
+                            <div className="truncate text-[11px] text-muted-foreground">{n.body}</div>
+                          </Link>
+                        ))}
+                      </div>
+                    )}
+                    <ActiveWatches compact className="rounded-none border-0" />
+                  </div>
+                )}
+              </div>
+              <Link
+                to="/settings"
+                className="grid h-9 w-9 place-items-center rounded-full border border-border/60 bg-card text-muted-foreground hover:text-foreground"
+              >
+                <Settings className="h-4 w-4" />
+              </Link>
+            </div>
+          </header>
+        )}
+        <FreeTrialBanner />
+        <PushPrompt />
+        <OnboardingTour />
+        {(title || subtitle) && (
+          <div className="px-4 pt-5">
+            {title && <h1 className="text-2xl font-black tracking-tight">{title}</h1>}
+            {subtitle && <p className="mt-1 text-sm text-muted-foreground">{subtitle}</p>}
+          </div>
+        )}
+        <main className="flex-1 px-4 pt-4">{children}</main>
+        <footer className="mt-8 px-4 pb-4 text-center text-[11px] leading-relaxed text-muted-foreground">
+          © 2026 NjikoTrade by Joshua Oguamanam (Njiko Technologies Limited). All rights reserved.
+        </footer>
+      </div>
+
+      <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-border/60 bg-background/95 backdrop-blur">
+        <div className="mx-auto grid max-w-md grid-cols-5">
+          {tabs.map((t) => {
+            const active = t.exact ? pathname === t.to : pathname.startsWith(t.to);
+            const Icon = t.icon;
+            return (
+              <Link
+                key={t.to}
+                to={t.to as "/"}
+                className={cn(
+                  "flex flex-col items-center gap-1 py-3 text-[10px] font-medium",
+                  active ? "text-primary" : "text-muted-foreground",
+                )}
+              >
+                <div
+                  className={cn(
+                    "grid h-9 w-9 place-items-center rounded-xl transition",
+                    active && "bg-primary/15 shadow-[var(--shadow-neon)]",
+                  )}
+                >
+                  <Icon className={cn("h-5 w-5", active && "text-primary")} />
+                </div>
+                {t.label}
+              </Link>
+            );
+          })}
+        </div>
+      </nav>
+    </div>
+  );
+}
+
+export function StatusBadge({ status }: { status: string }) {
+  const map: Record<string, string> = {
+    WIN: "bg-success/15 text-success border-success/40",
+    LOSS: "bg-destructive/15 text-destructive border-destructive/40",
+    OPEN: "bg-primary/15 text-primary border-primary/40",
+    PENDING: "bg-warning/15 text-warning border-warning/40",
+    BE: "bg-muted text-muted-foreground border-border",
+    VOID: "bg-warning/15 text-warning border-warning/40",
+  };
+  return (
+    <span className={cn("rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-wider", map[status] ?? map.PENDING)}>
+      {status === "BE" ? "BREAKEVEN" : status}
+    </span>
+  );
+}
+
+export function ConfidenceRing({ value }: { value: number }) {
+  const size = 44;
+  const stroke = 4;
+  const r = (size - stroke) / 2;
+  const c = 2 * Math.PI * r;
+  const offset = c - (value / 100) * c;
+  return (
+    <div className="relative grid place-items-center" style={{ width: size, height: size }}>
+      <svg width={size} height={size} className="-rotate-90">
+        <circle cx={size / 2} cy={size / 2} r={r} stroke="var(--border)" strokeWidth={stroke} fill="none" />
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={r}
+          stroke="var(--primary)"
+          strokeWidth={stroke}
+          fill="none"
+          strokeDasharray={c}
+          strokeDashoffset={offset}
+          strokeLinecap="round"
+        />
+      </svg>
+      <span className="absolute text-[11px] font-bold text-foreground">{value}</span>
+    </div>
+  );
+}
