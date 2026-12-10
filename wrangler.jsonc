@@ -1,5 +1,6 @@
 {
   "name": "njikotrade",
   "compatibility_date": "2026-12-10",
-  "compatibility_flags": ["nodejs_compat"]
+  "compatibility_flags": ["nodejs_compat"],
+  "keep_vars": true
 }
