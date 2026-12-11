@@ -100,6 +100,8 @@ export type AnalyzeResult = {
   low_clarity_refund?: boolean;
   free_scan?: boolean;
   free_scans_remaining?: number;
+  free_scans_used?: number;
+  free_scans_limit?: number;
   mode?: "entry" | "trade_management" | "binary";
   binary_direction?: "UP" | "DOWN" | null;
   binary_expiry?: string | null;
@@ -269,46 +271,37 @@ export async function runAnalysis(
           }
         : null;
 
-    // New-user perk: the first few scans are free regardless of verdict.
+    // Phase 2 onboarding: up to 3 free scans per eligible account, enforced
+    // server-side. Once exhausted, require an active paid entitlement (subscription
+    // daily credits or wallet credits) — no client-side ad/daily-refill bypasses.
     let usedFreeScan = false;
-    let usedAdScan = false;
     let freeScansLeft: number | null = null;
-    if (data.pay_with === "ad") {
-      // Rewarded-ad scan: open to every user up to the admin daily cap; Scalp/Binary only.
-      if (data.trade_type !== "Scalp" && data.trade_type !== "Binary") throw new Error("ad_scan_type");
-      const { error: adErr } = await ctx.supabase.rpc("consume_ad_scan" as any);
-      if (adErr) throw new Error(/ad_limit_reached/i.test(adErr.message) ? "ad_limit_reached" : "ad_scan_failed");
-      usedAdScan = true;
-    } else {
-      const { data: freeRes, error: freeErr } = await ctx.supabase.rpc("consume_free_scan");
-      if (!freeErr && typeof freeRes === "number" && freeRes >= 0) {
-        usedFreeScan = true;
-        freeScansLeft = freeRes;
-      }
+    let freeScansUsed: number | null = null;
+    let freeScansLimit: number | null = null;
+
+    const { data: freeRes, error: freeErr } = await supabaseAdmin.rpc("consume_onboarding_free_scan", {
+      _user_id: ctx.userId,
+    });
+    if (freeErr) throw freeErr;
+    const freePayload = freeRes as { ok?: boolean; remaining?: number; used?: number; limit?: number } | null;
+    if (freePayload?.ok) {
+      usedFreeScan = true;
+      freeScansLeft = Number(freePayload.remaining ?? 0);
+      freeScansUsed = Number(freePayload.used ?? 1);
+      freeScansLimit = Number(freePayload.limit ?? 3);
     }
 
-    if (!usedFreeScan && !usedAdScan) {
-      // Deduct credits atomically (throws insufficient_credits)
+    if (!usedFreeScan) {
+      // Deduct paid entitlement credits atomically (active subscription credits first, then wallet).
       const { error: deductErr } = await ctx.supabase.rpc("deduct_scan_credits", {
         _amount: cost,
         _description: `AI ${data.trade_type} scan · ${data.pair} ${data.timeframe}`,
       });
       if (deductErr) {
         if (/insufficient_credits/i.test(deductErr.message)) {
-          // Ad-gate: users with no credits get a small daily allowance,
-          // extendable by watching rewarded ads. Falls through to the
-          // original error when the gate is off or the allowance is spent.
-          // Ad-funded scans are limited to Scalp and Binary; heavier types need credits.
-          if (data.trade_type !== "Scalp" && data.trade_type !== "Binary") throw new Error("insufficient_credits");
-          const { data: gateRes, error: gateErr } = await ctx.supabase.rpc("consume_gated_scan");
-          if (gateErr) {
-            if (/daily_scan_limit/i.test(gateErr.message)) throw new Error("daily_scan_limit");
-            throw new Error("insufficient_credits");
-          }
-          if (!(gateRes as any)?.gated) throw new Error("insufficient_credits");
-        } else {
-          throw deductErr;
+          throw new Error("subscription_required");
         }
+        throw deductErr;
       }
     }
 
@@ -544,9 +537,7 @@ export async function runAnalysis(
         // These two RPCs are service_role-only: they are no longer callable by
         // the user's own client, so they must go through the admin client here.
         const { supabaseAdmin: admin } = await import("@/integrations/supabase/client.server");
-        if (usedAdScan) {
-          await admin.rpc("restore_ad_scan" as any, { _user_id: ctx.userId });
-        } else if (usedFreeScan) {
+        if (usedFreeScan) {
           await admin.rpc("restore_free_scan", { _user_id: ctx.userId });
         } else {
           await admin.rpc("refund_scan_credits", {
@@ -970,8 +961,9 @@ export async function runAnalysis(
         parsed.charged_credits = 0;
         parsed.free_scan = true;
         parsed.free_scans_remaining = freeScansLeft ?? 0;
+        parsed.free_scans_used = freeScansUsed ?? undefined;
+        parsed.free_scans_limit = freeScansLimit ?? undefined;
       }
-      if (usedAdScan) parsed.charged_credits = 0;
       const positionKey =
         providedKey ??
         buildPositionKey(data.pair, position.direction, position.entry, position.lot_size);
@@ -1063,10 +1055,8 @@ export async function runAnalysis(
       parsed.charged_credits = 0;
       parsed.free_scan = true;
       parsed.free_scans_remaining = freeScansLeft ?? 0;
-    } else if (usedAdScan) {
-      // Ad-funded: no credits were charged, so nothing to refund.
-      parsed.charged_credits = 0;
-      (parsed as any).ad_scan = true;
+      parsed.free_scans_used = freeScansUsed ?? undefined;
+      parsed.free_scans_limit = freeScansLimit ?? undefined;
     } else if (safetyKeepsFullCharge(safetyDowngraded, deliverable)) {
       // Full deliverable (live/pending Entry + SL + TP, or a binary UP/DOWN
       // call): 100% of the selected scan fee, zero refund. Shielded from every
@@ -1398,7 +1388,7 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
     // Only bin the upload when a retry could never help. Deleting it after a
     // transient upstream failure is what turned a single "Analysis failed"
     // into "chart_unavailable" on the very next attempt with the same image.
-    const permanent = code === "insufficient_credits";
+    const permanent = code === "insufficient_credits" || code === "subscription_required";
     if (permanent) {
       try {
         const { supabaseAdmin } = await import("@/integrations/supabase/client.server");

@@ -1,47 +1,73 @@
 import { useEffect, useRef } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { computeDeviceFingerprint } from "@/lib/device";
 import { claimSignupBonus } from "@/lib/bonus.functions";
 import { useMyProfile, useSession } from "@/lib/session";
 
+const inFlightClaims = new Map<string, Promise<boolean>>();
+
 /**
- * Claims the one-time ad-funded onboarding allowance (3 Scalp scans, each paid
- * for with a rewarded ad) once per physical device. Duplicate devices get an
- * account but no allowance.
+ * Triggers the one-time server eligibility check for the 3-free-scan onboarding
+ * trial if this account has not yet completed it. Deduplicated per user ID.
+ */
+export async function ensureOnboardingAllowance(
+  userId: string,
+  qc: QueryClient,
+  opts: { notify?: boolean } = {},
+): Promise<boolean> {
+  const existing = inFlightClaims.get(userId);
+  if (existing) return existing;
+
+  const run = (async () => {
+    const fp = await computeDeviceFingerprint();
+    if (!fp) return false;
+    const res = await claimSignupBonus({
+      data: {
+        fingerprint: fp.fingerprint,
+        legacyFingerprint: fp.legacy,
+        ...(fp.installId ? { installId: fp.installId } : {}),
+      },
+    });
+    await qc.invalidateQueries({ queryKey: ["profile", "me"] });
+    if (opts.notify) {
+      if (res.granted) {
+        toast.success(`Welcome! ${res.allowed ?? 3} free AI scans unlocked 🎉`, {
+          description: "Try any chart setup free — upgrade anytime for unlimited daily credits.",
+        });
+      } else if (res.reason === "device_already_claimed") {
+        toast.message("Starter trial already used on this device", {
+          description: "Free onboarding scans are limited to one eligible account per device.",
+        });
+      }
+    }
+    return !!res.granted;
+  })().finally(() => {
+    inFlightClaims.delete(userId);
+  });
+
+  inFlightClaims.set(userId, run);
+  return run;
+}
+
+/**
+ * Claims the one-time 3-free-scan onboarding allowance once per eligible device.
+ * Duplicate accounts on the same device get an account with 0 free scans.
  */
 export function useSignupBonusClaim() {
   const session = useSession();
   const { data: profile } = useMyProfile();
   const qc = useQueryClient();
-  const attempted = useRef(false);
+  const attemptedFor = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!session || !profile || attempted.current) return;
+    if (!session || !profile) return;
     if (profile.signup_bonus_claimed) return;
-    attempted.current = true;
+    if (attemptedFor.current === profile.id) return;
+    attemptedFor.current = profile.id;
 
-    (async () => {
-      const fp = await computeDeviceFingerprint();
-      if (!fp) return;
-      try {
-        const res = await claimSignupBonus({
-          data: { fingerprint: fp.fingerprint, legacyFingerprint: fp.legacy },
-        });
-        qc.invalidateQueries({ queryKey: ["profile", "me"] });
-        qc.invalidateQueries({ queryKey: ["onboarding-ads"] });
-        if (res.granted) {
-          toast.success(`Welcome! ${res.allowed ?? 3} ad-funded scans unlocked 🎉`, {
-            description: "Watch one short ad per scan for your first 3 Scalp scans.",
-          });
-        } else if (res.reason === "device_already_claimed" || res.reason === "ip_limit") {
-          toast.message("Starter scans already used on this device", {
-            description: "The ad-funded onboarding scans are limited to one per device.",
-          });
-        }
-      } catch {
-        attempted.current = false; // allow a retry on the next mount
-      }
-    })();
+    void ensureOnboardingAllowance(profile.id, qc, { notify: true }).catch(() => {
+      attemptedFor.current = null;
+    });
   }, [session, profile, qc]);
 }

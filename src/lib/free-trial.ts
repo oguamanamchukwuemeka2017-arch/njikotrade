@@ -1,24 +1,29 @@
 import { useEffect, useState } from "react";
 import { useMyProfile } from "@/lib/session";
-import { useQueryClient } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
+import { evaluateScanEntitlement, FREE_ONBOARDING_SCANS } from "@/lib/scan-entitlement";
 
-export const FREE_TRIAL_SCANS = 3;
+export const FREE_TRIAL_SCANS = FREE_ONBOARDING_SCANS;
 
 export type FreeTrialState = {
-  /** Free scans that are still usable right now (0 once the window lapses). */
+  /** Free scans that are still usable right now. */
   remaining: number;
-  /** Total scans granted at signup. */
+  /** Free onboarding scans already consumed. */
+  used: number;
+  /** Total scans granted for the trial (typically 3, or 0 if device ineligible). */
   total: number;
-  /** Milliseconds until the 24h welcome window closes (0 when expired/absent). */
+  /** Milliseconds until any expiry window closes (0 when absent/expired). */
   msLeft: number;
   active: boolean;
   expired: boolean;
-  /** True once the trial existed and is now over (used up or timed out). */
+  /** True once the trial is exhausted or unavailable (0 free scans left). */
   ended: boolean;
-  /** e.g. "3 Free Scans • Expires in 12h 04m" */
+  /** True while onboarding eligibility check is still resolving for a new account. */
+  pendingCheck: boolean;
+  /** True when the account completed eligibility check with 0 free scans granted (e.g. repeat device). */
+  ineligible: boolean;
+  /** e.g. "3 Free Scans left" */
   label: string;
-  /** e.g. "2 of 3 free scans left · 18h remaining" */
+  /** e.g. "1 of 3 free scans used · 2 free scans left" */
   counterLabel: string;
 };
 
@@ -29,17 +34,9 @@ function fmt(ms: number) {
   return `${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m`;
 }
 
-function shortFmt(ms: number) {
-  const mins = Math.max(0, Math.floor(ms / 60000));
-  if (mins >= 60) return `${Math.floor(mins / 60)}h remaining`;
-  return `${mins}m remaining`;
-}
-
 /**
- * The welcome allowance is 3 AI scans that expire 24 hours after signup.
- * The database is the source of truth (consume_free_scan zeroes the balance
- * once the window lapses); this hook mirrors that rule in the UI so an expired
- * trial never looks usable.
+ * Reads the database-backed 3-free-scan onboarding allowance and progress.
+ * The backend enforces the allowance and locks out repeat devices and scan #4.
  */
 export function useFreeTrial(): FreeTrialState {
   const { data: profile } = useMyProfile();
@@ -57,24 +54,35 @@ export function useFreeTrial(): FreeTrialState {
     return () => clearInterval(t);
   }, [hasWindow, rawRemaining]);
 
+  const ent = evaluateScanEntitlement(profile, 0, now);
   const msLeft = hasWindow ? Math.max(0, (expiresAt as number) - now) : 0;
-  const expired = hasWindow ? msLeft <= 0 : false;
-  const remaining = expired ? 0 : rawRemaining;
-  const active = remaining > 0 && (!hasWindow || msLeft > 0);
+
+  const label = ent.freeActive
+    ? hasWindow
+      ? `${ent.freeRemaining} Free Scan${ent.freeRemaining === 1 ? "" : "s"} • ${fmt(msLeft)}`
+      : `${ent.freeRemaining} Free Scan${ent.freeRemaining === 1 ? "" : "s"}`
+    : "0 Free Scans";
+
+  const counterLabel = ent.freeActive
+    ? ent.freeUsed > 0
+      ? `${ent.freeUsed} of ${ent.freeLimit} free scans used · ${ent.freeRemaining} free scan${ent.freeRemaining === 1 ? "" : "s"} left`
+      : `${ent.freeRemaining} of ${ent.freeLimit} free scans available`
+    : ent.ineligibleForFreeScans
+      ? "Starter trial already claimed on this device"
+      : `${ent.freeUsed || FREE_TRIAL_SCANS} of ${ent.freeLimit || FREE_TRIAL_SCANS} free scans used`;
 
   return {
-    remaining,
-    total: FREE_TRIAL_SCANS,
+    remaining: ent.freeRemaining,
+    used: ent.freeUsed,
+    total: ent.freeLimit,
     msLeft,
-    expired,
-    active,
-    ended: !active,
-    label: hasWindow
-      ? `${remaining} Free Scan${remaining === 1 ? "" : "s"} • Expires in ${fmt(msLeft)}`
-      : `${remaining} Free Scan${remaining === 1 ? "" : "s"}`,
-    counterLabel: hasWindow
-      ? `${remaining} of ${FREE_TRIAL_SCANS} free scans left · ${shortFmt(msLeft)}`
-      : `${remaining} of ${FREE_TRIAL_SCANS} free scans left`,
+    active: ent.freeActive,
+    expired: ent.freeExpired,
+    ended: !ent.freeActive && !ent.pendingOnboardingCheck && !!profile,
+    pendingCheck: ent.pendingOnboardingCheck,
+    ineligible: ent.ineligibleForFreeScans,
+    label,
+    counterLabel,
   };
 }
 
@@ -120,44 +128,14 @@ export function useFreeTrialReminder() {
   };
 }
 
-function msUntilUtcMidnight(now: number) {
-  const d = new Date(now);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - now;
-}
-
 /**
- * Daily refill: once per UTC day, a user with 0 credits and 0 free scans gets
- * 1 non-stackable free scan. Claimed lazily when the Scan screen opens.
+ * Legacy export retained as a strict no-op: daily free refills are retired so
+ * users cannot unlock a 4th free scan after completing their 3-scan trial.
  */
 export function useDailyFreeScan() {
-  const { data: profile } = useMyProfile();
-  const qc = useQueryClient();
-  const [now, setNow] = useState(() => Date.now());
-  const credits = Number(profile?.credits ?? 0);
-  const remaining = Number(profile?.free_scans_remaining ?? 0);
-  const uid = profile?.id;
-
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(t);
-  }, []);
-
-  // Claim on open and again whenever the UTC day rolls over while the page is open.
-  const day = new Date(now).toISOString().slice(0, 10);
-  useEffect(() => {
-    if (!uid || credits > 0 || remaining > 0) return;
-    void (async () => {
-      const { data } = await (supabase.rpc as any)("claim_daily_free_scan");
-      if (data?.granted) qc.invalidateQueries({ queryKey: ["profile", "me"] });
-    })();
-  }, [uid, credits, remaining, day, qc]);
-
-  const ms = msUntilUtcMidnight(now);
-  const h = Math.floor(ms / 3_600_000);
-  const m = Math.floor((ms % 3_600_000) / 60_000);
   return {
-    eligible: !!uid && credits <= 0,
-    ready: remaining > 0,
-    nextLabel: h > 0 ? `${h} hour${h === 1 ? "" : "s"} ${m}m` : `${m} min`,
+    eligible: false,
+    ready: false,
+    nextLabel: "",
   };
 }

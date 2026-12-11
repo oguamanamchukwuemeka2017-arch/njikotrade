@@ -2,7 +2,8 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { AnalyzeInput } from "@/lib/scan-schemas";
-import { isActionableBias, normalizePair } from "@/lib/scan-shared";
+import { isActionableBias, MANAGEMENT_SCAN_FEE, normalizePair, TRADE_TYPE_COSTS } from "@/lib/scan-shared";
+import { evaluateScanEntitlement } from "@/lib/scan-entitlement";
 import { tryParseJson } from "@/lib/json-utils";
 
 const JobIdInput = z.object({ job_id: z.string().uuid() });
@@ -67,6 +68,15 @@ export const enqueueScan = createServerFn({ method: "POST" })
     AnalyzeInput.omit({ image_base64: true }).extend({ image_path: z.string().min(1).max(300) }).parse(data),
   )
   .handler(async ({ data, context }) => {
+    const { data: profRows, error: profErr } = await context.supabase.rpc("get_my_profile");
+    if (profErr) throw profErr;
+    const profile = (profRows as any[])?.[0] ?? null;
+    const cost = data.scan_mode === "management" ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[data.trade_type];
+    const entitlement = evaluateScanEntitlement(profile, cost);
+    if (!entitlement.canScan) {
+      throw new Error("subscription_required");
+    }
+
     const { data: row, error } = await context.supabase
       .from("scan_jobs")
       .insert({ user_id: context.userId, input: data as any, status: "queued" })

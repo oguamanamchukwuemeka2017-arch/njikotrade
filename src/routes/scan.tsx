@@ -1,5 +1,5 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
-import { Wallet } from "lucide-react";
+import { createFileRoute } from "@tanstack/react-router";
+import { Crown } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -25,9 +25,6 @@ import {
   Clock3,
 } from "lucide-react";
 import { TutorialHint } from "@/components/TutorialHint";
-import { AdGateCard } from "@/components/AdGateCard";
-import { useAdNetworks, useScanGate, playRewardedAd } from "@/lib/ads";
-import { OnboardingAdCard } from "@/components/OnboardingAdCard";
 import { AppShell } from "@/components/AppShell";
 import { ActiveWatches } from "@/components/ActiveWatches";
 import { WhatsAppChannelCard } from "@/components/CommunityLinks";
@@ -36,8 +33,11 @@ import { Button } from "@/components/ui/button";
 import { NotifyMeAlert } from "@/components/NotifyMeAlert";
 import { AI_NAME, disclaimer } from "@/lib/mock";
 import { cn } from "@/lib/utils";
-import { useFreeTrial, useDailyFreeScan } from "@/lib/free-trial";
-import { FreeTrialPill } from "@/components/FreeTrialBanner";
+import { useFreeTrial } from "@/lib/free-trial";
+import { FreeScanProgressBanner, FreeTrialPill } from "@/components/FreeTrialBanner";
+import { SubscriptionPaywallCard, SubscriptionPaywallSheet } from "@/components/SubscriptionPaywall";
+import { evaluateScanEntitlement } from "@/lib/scan-entitlement";
+import { ensureOnboardingAllowance } from "@/lib/bonus";
 import { useMyProfile, useSession } from "@/lib/session";
 import { supabase } from "@/integrations/supabase/client";
 import { SAMPLE_SCAN } from "@/lib/demo-scan";
@@ -170,13 +170,44 @@ function Scan() {
   const cost = isManagement ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[type];
   const subActive = !!(profile as any)?.subscription_expires_at && new Date((profile as any).subscription_expires_at) > new Date();
   const credits = (profile?.credits ?? 0) + (subActive ? Number((profile as any)?.subscription_credits ?? 0) : 0);
-  // Welcome scans expire 24h after signup — the trial hook mirrors that rule.
   const trial = useFreeTrial();
-  const daily = useDailyFreeScan();
   const freeScans = trial.remaining;
   const isFreeScan = trial.active;
+  const entitlement = evaluateScanEntitlement(profile, cost);
+  const [paywallOpen, setPaywallOpen] = useState(false);
+  const [onboardingCheckError, setOnboardingCheckError] = useState(false);
+  const [retryingEligibility, setRetryingEligibility] = useState(false);
+  const qc = useQueryClient();
   const lotMode: "manual" | "automatic" =
     profile?.lot_sizing_mode === "automatic" ? "automatic" : "manual";
+
+  useEffect(() => {
+    if (!session || !profile || profile.signup_bonus_claimed) {
+      setOnboardingCheckError(false);
+      return;
+    }
+    let cancelled = false;
+    setOnboardingCheckError(false);
+    void ensureOnboardingAllowance(profile.id, qc).catch(() => {
+      if (!cancelled) setOnboardingCheckError(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [session, profile, qc]);
+
+  const retryEligibilityCheck = async () => {
+    if (!profile || retryingEligibility) return;
+    setRetryingEligibility(true);
+    setOnboardingCheckError(false);
+    try {
+      await ensureOnboardingAllowance(profile.id, qc);
+    } catch {
+      setOnboardingCheckError(true);
+    } finally {
+      setRetryingEligibility(false);
+    }
+  };
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -205,15 +236,7 @@ function Scan() {
     }
   };
 
-  const [payWithAd, setPayWithAd] = useState(false);
-  const payWithAdRef = useRef(false);
-  const { data: adGate } = useScanGate(!!session);
-  const { data: adNetworks = [] } = useAdNetworks();
-  const adLimit = adGate?.ad_limit ?? 0;
-  const adsLeft = Math.max(adLimit - (adGate?.ad_unlocks ?? 0), 0);
-  const adTypeOk = type === "Scalp" || type === "Binary";
-  const adChoiceOn = payWithAd && adTypeOk && adsLeft > 0;
-  payWithAdRef.current = adChoiceOn;
+  // Onboarding 3 free scans & paid entitlements are enforced server-side.
 
   const analyze = useMutation({
     mutationFn: async () => {
@@ -250,7 +273,7 @@ function Scan() {
         current_price:
           isManagement && currentPrice && Number(currentPrice) > 0 ? Number(currentPrice) : null,
         prior_trade_outcome: priorOutcomeRef.current,
-        pay_with: payWithAdRef.current ? ("ad" as const) : ("credits" as const),
+        pay_with: "credits" as const,
         ...(userLot && userLot > 0 ? { user_lot_size: userLot } : {}),
       };
 
@@ -303,8 +326,7 @@ function Scan() {
     },
   });
 
-  const qc = useQueryClient();
-  // One scan (and therefore at most one rewarded ad) in flight at a time.
+  // One scan in flight at a time.
   const scanInFlight = useRef(false);
 
   // Free in-app watches (no credits): auto-created at the computed check-back
@@ -372,43 +394,15 @@ function Scan() {
     if (scanInFlight.current) return;
     scanInFlight.current = true;
     try {
-      if (payWithAdRef.current) {
-        // Start the analysis the moment the single ad starts, so the result is
-        // ready (or nearly) when the ad is dismissed.
-        const scanP = analyze.mutateAsync();
-        scanP.catch(() => {});
-        const rewarded = await playRewardedAd(adNetworks.find((n) => n.enabled), {
-          rewardLabel: "See my results",
-          note: "Your chart is being analysed while the ad plays.",
-        });
-        if (!rewarded) {
-          scanP.catch(() => {});
-          throw new Error("ad_not_completed");
-        }
-        const res = await scanP;
-        setResult({ id: res.trade_id, data: res.result, scannedAt: res.scanned_at });
-        void autoScheduleReminders(res);
-      } else {
-        const res = await analyze.mutateAsync();
-        setResult({ id: res.trade_id, data: res.result, scannedAt: res.scanned_at });
-        void autoScheduleReminders(res);
-      }
+      const res = await analyze.mutateAsync();
+      setResult({ id: res.trade_id, data: res.result, scannedAt: res.scanned_at });
+      void autoScheduleReminders(res);
       qc.invalidateQueries({ queryKey: ["profile", "me"] });
-      qc.invalidateQueries({ queryKey: ["scan-gate"] });
     } catch (e: any) {
       const msg = String(e?.message || "");
-      if (msg.includes("ad_not_completed")) {
-        setError("Ad wasn't finished, so the results stay locked. That ad scan counts toward today's limit.");
-        qc.invalidateQueries({ queryKey: ["scan-gate"] });
-      } else if (msg.includes("ad_limit_reached")) {
-        setError(`You've used today's ${adLimit} ad scans (${adLimit}/${adLimit}). Scan with credits or come back tomorrow.`);
-        setPayWithAd(false);
-        qc.invalidateQueries({ queryKey: ["scan-gate"] });
-      } else if (msg.includes("ad_scan_type")) {
-        setError("Ad scans work for Scalp and Binary only.");
-      } else if (msg.includes("daily_scan_limit")) {
-        setError("Daily free scans used — watch an ad for one more, or top up credits");
-        qc.invalidateQueries({ queryKey: ["scan-gate"] });
+      if (msg.includes("subscription_required")) {
+        setError("All 3 free onboarding scans used — subscribe or fund your wallet to continue");
+        setPaywallOpen(true);
       } else if (msg.includes("insufficient_credits")) {
         setError("Not enough credits — top up in Wallet");
         openTopUpSheet({ needed: cost, reason: `This scan costs ${cost} CR.` });
@@ -435,9 +429,43 @@ function Scan() {
       setError("Please sign in to run a scan");
       return;
     }
-    if (!adChoiceOn && !isFreeScan && credits < cost) {
-      setError("Not enough credits — top up in Wallet");
-      openTopUpSheet({ needed: cost, reason: `This scan costs ${cost} CR.` });
+    if (entitlement.pendingOnboardingCheck && profile) {
+      setRetryingEligibility(true);
+      setOnboardingCheckError(false);
+      try {
+        const granted = await ensureOnboardingAllowance(profile.id, qc);
+        if (!granted) {
+          const freshProfile = qc.getQueryData<typeof profile>(["profile", "me"]) ?? profile;
+          const freshEnt = evaluateScanEntitlement(freshProfile, cost);
+          if (!freshEnt.canScan) {
+            setError(
+              freshEnt.ineligibleForFreeScans
+                ? "Starter trial already claimed on this device — subscribe to scan."
+                : "Free scans unavailable — subscribe to continue scanning.",
+            );
+            setPaywallOpen(true);
+            return;
+          }
+        }
+      } catch {
+        setOnboardingCheckError(true);
+        setError("Could not check free-trial eligibility. Please try again.");
+        return;
+      } finally {
+        setRetryingEligibility(false);
+      }
+    } else if (!entitlement.canScan) {
+      if (Number((profile as any)?.purchased_credits ?? 0) > 0 || entitlement.hasActiveSubscription) {
+        setError("Not enough credits — top up in Wallet");
+        openTopUpSheet({ needed: cost, reason: `This scan costs ${cost} CR.` });
+      } else {
+        setError(
+          trial.ineligible
+            ? "Starter trial already claimed on this device — subscribe to scan."
+            : "All 3 free scans used — subscribe to continue scanning.",
+        );
+        setPaywallOpen(true);
+      }
       return;
     }
     // Re-scanning a pair we already gave a live/pending call on? Ask how that
@@ -533,6 +561,8 @@ function Scan() {
             timeframe={timeframe}
             tradeId={result.id}
             scannedAt={result.scannedAt}
+            hasPaidEntitlement={entitlement.hasPaidEntitlement}
+            onUpgrade={() => setPaywallOpen(true)}
           />
         ) : isBinaryResult ? (
           <BinaryResultView
@@ -542,6 +572,8 @@ function Scan() {
             timeframe={timeframe}
             scannedAt={result.scannedAt}
             balance={Number(profile?.current_balance ?? profile?.account_size ?? 0)}
+            hasPaidEntitlement={entitlement.hasPaidEntitlement}
+            onUpgrade={() => setPaywallOpen(true)}
           />
         ) : (
         <ScanResultView
@@ -551,8 +583,15 @@ function Scan() {
           isPropFirm={profile?.account_type === "prop_firm"}
           pair={pair.toUpperCase()}
           timeframe={timeframe}
+          hasPaidEntitlement={entitlement.hasPaidEntitlement}
+          onUpgrade={() => setPaywallOpen(true)}
         />
         )}
+        <SubscriptionPaywallSheet
+          open={paywallOpen}
+          onOpenChange={setPaywallOpen}
+          ineligible={trial.ineligible}
+        />
       </AppShell>
     );
   }
@@ -599,23 +638,58 @@ function Scan() {
   return (
     <AppShell title="AI Trade Review Studio" subtitle={`Get any setup graded by ${AI_NAME}.`}>
       {trial.active && (
-        <div className="mt-4 flex flex-col items-center gap-2">
-          <FreeTrialPill />
-          <p className="text-[12px] font-semibold text-foreground">{trial.counterLabel}</p>
+        <div className="mt-4 space-y-2.5">
+          <div className="flex justify-center">
+            <FreeTrialPill />
+          </div>
+          <FreeScanProgressBanner
+            remaining={trial.remaining}
+            used={trial.used}
+            limit={trial.total}
+          />
         </div>
       )}
-      {trial.ended && credits < cost && (
-        <div className="mt-4 rounded-2xl border border-primary/40 bg-primary/10 p-3 text-center">
-          <p className="text-[13px] font-bold text-foreground">Free scans used</p>
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            You've used your free scans. A new free scan unlocks daily at 00:00 UTC — or fund your wallet to keep scanning now.
-          </p>
+      {entitlement.pendingOnboardingCheck && (
+        <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-border/60 bg-card px-4 py-3 text-xs text-muted-foreground">
+          <div className="flex items-center gap-2">
+            {onboardingCheckError && !retryingEligibility ? (
+              <span>Could not verify free-trial eligibility.</span>
+            ) : (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                <span>Checking free-trial eligibility…</span>
+              </>
+            )}
+          </div>
+          {onboardingCheckError && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={retryEligibilityCheck}
+              disabled={retryingEligibility}
+            >
+              Retry
+            </Button>
+          )}
         </div>
       )}
-      <div className="mt-4 space-y-3 empty:mt-0">
-        <OnboardingAdCard tradeType={type} onUseScalp={() => setType("Scalp")} />
-        <AdGateCard />
-      </div>
+      {entitlement.paywallRequired && (
+        <SubscriptionPaywallCard
+          className="mt-4"
+          ineligible={trial.ineligible}
+          headline={
+            trial.ineligible
+              ? "Starter trial already used on this device"
+              : "All 3 free scans used"
+          }
+          description={
+            trial.ineligible
+              ? "Free onboarding scans are limited to one eligible account per device. Subscribe or top up credits to scan."
+              : "You have completed your 3 free onboarding scans. Choose a subscription plan or fund your wallet to unlock scan #4."
+          }
+        />
+      )}
       {!tipDismissed && freeScans > 0 && (
 
         <div className="mt-4 flex items-start gap-2 rounded-2xl border border-border/60 bg-card p-3">
@@ -1101,55 +1175,10 @@ function Scan() {
 
       {analyze.isPending && <ScanProgress queued={queued} />}
 
-      {session && adLimit > 0 && (
-        <div className="mt-6">
-          <div className="grid grid-cols-2 gap-2 rounded-2xl border border-border/60 bg-card p-1">
-            <button
-              type="button"
-              onClick={() => setPayWithAd(false)}
-              className={cn(
-                "rounded-xl py-2 text-[11px] font-bold transition-colors",
-                !adChoiceOn ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Wallet className="mr-1 inline h-3.5 w-3.5" />
-              {isFreeScan ? "Use free scan" : `Use credits · ${cost} CR`}
-            </button>
-            <button
-              type="button"
-              disabled={!adTypeOk || adsLeft <= 0}
-              onClick={() => setPayWithAd(true)}
-              className={cn(
-                "rounded-xl py-2 text-[11px] font-bold transition-colors disabled:opacity-50",
-                adChoiceOn ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <PlayCircle className="mr-1 inline h-3.5 w-3.5" />
-              Watch Ad to Scan · {adsLeft}/{adLimit}
-            </button>
-          </div>
-          <p className="mt-1.5 text-center text-[10px] text-muted-foreground">
-            {adsLeft <= 0
-              ? `Daily ad scans used (${adLimit}/${adLimit}). Resets at 00:00 UTC.`
-              : !adTypeOk
-                ? "Ad scans work for Scalp and Binary. Single, Swing and Position use credits."
-                : `${adsLeft} ad scan${adsLeft === 1 ? "" : "s"} left today — no credits needed.`}
-          </p>
-        </div>
-      )}
-      {daily.eligible && (
-        <div className="mt-6 flex justify-center">
-          <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-[11px] font-bold text-primary">
-            <Zap className="h-3 w-3" />
-            {daily.ready ? "1 Free Daily Scan Ready" : `Next free scan available in: ${daily.nextLabel}`}
-          </span>
-        </div>
-      )}
-      {trial.ended && credits < cost && !adChoiceOn ? (
-        <Button variant="hero" size="lg" className="mt-6 w-full" asChild>
-          <Link to="/wallet">
-            <Wallet className="h-4 w-4" /> Out of scans — fund your wallet to continue
-          </Link>
+      {entitlement.paywallRequired ? (
+        <Button variant="hero" size="lg" className="mt-6 w-full" onClick={() => setPaywallOpen(true)}>
+          <Crown className="h-4 w-4" />
+          {trial.ineligible ? "Subscribe to unlock scanning" : "Free scans used — Subscribe to continue"}
         </Button>
       ) : (
       <Button
@@ -1157,22 +1186,37 @@ function Scan() {
         size="lg"
         className="mt-6 w-full"
         onClick={onAnalyze}
-        disabled={analyze.isPending}
+        disabled={analyze.isPending || (entitlement.pendingOnboardingCheck && !onboardingCheckError)}
       >
         {analyze.isPending ? (
           <>
             <Loader2 className="h-4 w-4 animate-spin" />{" "}
             {queued ? "Queued — waiting for a slot…" : "Analyzing…"}
           </>
+        ) : entitlement.pendingOnboardingCheck ? (
+          onboardingCheckError && !retryingEligibility ? (
+            <>
+              <Sparkles className="h-4 w-4" /> Check eligibility & analyze
+            </>
+          ) : (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" /> Checking eligibility…
+            </>
+          )
         ) : (
           <>
             <Sparkles className="h-4 w-4" />{" "}
             {isManagement ? `Check my open trade with ${AI_NAME}` : `Analyze trade with ${AI_NAME}`} ·{" "}
-            {adChoiceOn ? "Ad" : isFreeScan ? `FREE (${freeScans} left)` : `${cost} CR`}
+            {isFreeScan ? `FREE (${freeScans} left)` : `${cost} CR`}
           </>
         )}
       </Button>
       )}
+      <SubscriptionPaywallSheet
+        open={paywallOpen}
+        onOpenChange={setPaywallOpen}
+        ineligible={trial.ineligible}
+      />
 
 
       <button
@@ -1189,6 +1233,37 @@ function Scan() {
   );
 }
 
+function FreeScanResultSection({
+  data,
+  hasPaidEntitlement,
+  onUpgrade,
+}: {
+  data: any;
+  hasPaidEntitlement?: boolean;
+  onUpgrade?: () => void;
+}) {
+  if (!data?.free_scan) return null;
+  const remaining = Number(data.free_scans_remaining ?? 0);
+  const used = data.free_scans_used != null ? Number(data.free_scans_used) : undefined;
+  const limit = data.free_scans_limit != null ? Number(data.free_scans_limit) : 3;
+  return (
+    <div className="space-y-3">
+      <FreeScanProgressBanner
+        remaining={remaining}
+        used={used}
+        limit={limit}
+        onUpgrade={!hasPaidEntitlement ? onUpgrade : undefined}
+      />
+      {remaining <= 0 && !hasPaidEntitlement && (
+        <SubscriptionPaywallCard
+          headline="Subscribe to unlock your next scan"
+          description="You've completed all 3 free onboarding scans. Choose a subscription plan below or buy credits in Wallet to keep scanning."
+        />
+      )}
+    </div>
+  );
+}
+
 function ScanResultView({
   tradeId,
   data,
@@ -1197,6 +1272,8 @@ function ScanResultView({
   timeframe,
   sample = false,
   scannedAt,
+  hasPaidEntitlement = false,
+  onUpgrade,
 }: {
   tradeId: string;
   data: AnalyzeResult;
@@ -1205,6 +1282,8 @@ function ScanResultView({
   timeframe?: string | null;
   sample?: boolean;
   scannedAt?: string;
+  hasPaidEntitlement?: boolean;
+  onUpgrade?: () => void;
 }) {
   const [gatesOpen, setGatesOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -1356,16 +1435,11 @@ function ScanResultView({
         )
       )}
 
-      {(data as any)?.free_scan && (
-        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-3 text-xs font-semibold text-primary">
-          Free scan used — 0 CR charged.{" "}
-          {Number((data as any).free_scans_remaining) > 0
-            ? `${(data as any).free_scans_remaining} free scan${
-                Number((data as any).free_scans_remaining) === 1 ? "" : "s"
-              } left.`
-            : "That was your last free scan — normal pricing applies from here."}
-        </div>
-      )}
+      <FreeScanResultSection
+        data={data}
+        hasPaidEntitlement={hasPaidEntitlement}
+        onUpgrade={onUpgrade}
+      />
 
       {isWait && (
         <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
@@ -1818,6 +1892,8 @@ function BinaryResultView({
   timeframe,
   scannedAt,
   balance,
+  hasPaidEntitlement = false,
+  onUpgrade,
 }: {
   tradeId: string;
   data: any;
@@ -1825,6 +1901,8 @@ function BinaryResultView({
   timeframe?: string | null;
   scannedAt?: string;
   balance?: number;
+  hasPaidEntitlement?: boolean;
+  onUpgrade?: () => void;
 }) {
   const [shareOpen, setShareOpen] = useState(false);
   const [unlockCost, setUnlockCost] = useState(50);
@@ -1885,11 +1963,11 @@ function BinaryResultView({
         </div>
       )}
 
-      {data?.free_scan && (
-        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-3 text-xs font-semibold text-primary">
-          Free scan used — 0 CR charged.
-        </div>
-      )}
+      <FreeScanResultSection
+        data={data}
+        hasPaidEntitlement={hasPaidEntitlement}
+        onUpgrade={onUpgrade}
+      />
 
       <div className="grid grid-cols-2 gap-2">
         <StatCard label="Recommended expiry" value={expiry} />
@@ -2189,12 +2267,16 @@ function ManagementResultView({
   timeframe,
   tradeId,
   scannedAt,
+  hasPaidEntitlement = false,
+  onUpgrade,
 }: {
   data: any;
   pair: string;
   timeframe?: string | null;
   tradeId: string;
   scannedAt?: string;
+  hasPaidEntitlement?: boolean;
+  onUpgrade?: () => void;
 }) {
   const pos = data?.open_position ?? {};
   const list: any[] =
@@ -2229,6 +2311,11 @@ function ManagementResultView({
   return (
     <div className="mt-4 space-y-4">
       {checkBack && <CheckBackCard at={checkBack} />}
+      <FreeScanResultSection
+        data={data}
+        hasPaidEntitlement={hasPaidEntitlement}
+        onUpgrade={onUpgrade}
+      />
       {exposure && (
         <div className="rounded-2xl border border-amber-500/50 bg-amber-500/10 p-4">
           <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-amber-400">

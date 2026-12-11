@@ -1,12 +1,19 @@
+import { Preferences } from "@capacitor/preferences";
+import { isNativeApp } from "@/integrations/supabase/nativeStorage";
+
+const INSTALL_ID_KEY = "njiko_device_install_id";
+
 /**
- * Stable-per-device fingerprint used to make sure the welcome bonus can only
- * be claimed once from a physical phone/browser, no matter how many accounts
- * are created. It is a coarse hash — it is not used for tracking or ads.
+ * Coarse device identity used to limit the 3-free-scan onboarding trial to one
+ * eligible account per device across account switching and normal app restarts.
  *
- * It is recomputed from hardware/canvas/WebGL signals on every call and is
- * never cached in localStorage: clearing site data or using a private window
- * produces the exact same hash, and the database is the only source of truth
- * for whether the device already claimed.
+ * Known limitations (best-effort deterrence, not hardware attestation):
+ * - Web browsers do not expose a hardware serial number: clearing all site data,
+ *   switching browsers (e.g. Chrome vs Firefox), or using an anti-fingerprinting
+ *   extension can produce a different browser fingerprint and clear localStorage.
+ * - On Capacitor Android, `@capacitor/preferences` persists `installId` across
+ *   account switching, WebView updates, and app restarts, though uninstalling and
+ *   reinstalling the app clears app-private storage (falling back to WebView signals).
  */
 async function sha256Hex(input: string) {
   const bytes = new TextEncoder().encode(input);
@@ -14,6 +21,63 @@ async function sha256Hex(input: string) {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+function generateInstallId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `dev_${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return `dev_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/**
+ * Reads or creates a stable per-install identifier stored outside auth session
+ * keys so signing out or switching accounts on the same phone/browser keeps the
+ * same device anchor across restarts.
+ */
+export async function getOrCreateInstallId(): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+
+  if (isNativeApp()) {
+    try {
+      const { value } = await Preferences.get({ key: INSTALL_ID_KEY });
+      if (value && value.length >= 16) {
+        try {
+          window.localStorage.setItem(INSTALL_ID_KEY, value);
+        } catch {
+          /* ignore */
+        }
+        return value;
+      }
+    } catch {
+      /* fall through to localStorage / generate */
+    }
+  }
+
+  let existing: string | null = null;
+  try {
+    const raw = window.localStorage.getItem(INSTALL_ID_KEY);
+    if (raw && raw.length >= 16) existing = raw;
+  } catch {
+    /* ignore */
+  }
+
+  const installId = existing ?? generateInstallId();
+  try {
+    window.localStorage.setItem(INSTALL_ID_KEY, installId);
+  } catch {
+    /* ignore */
+  }
+  if (isNativeApp()) {
+    try {
+      await Preferences.set({ key: INSTALL_ID_KEY, value: installId });
+    } catch {
+      /* ignore */
+    }
+  }
+  return installId;
 }
 
 function canvasSignature() {
@@ -68,19 +132,25 @@ function baseParts() {
   ];
 }
 
-export type DeviceFingerprint = { fingerprint: string; legacy: string };
+export type DeviceFingerprint = {
+  fingerprint: string;
+  legacy: string;
+  installId?: string;
+};
 
 /**
- * Computes the current device fingerprint plus the previous-generation hash
- * (canvas only, no WebGL) so devices that already claimed under the old
- * algorithm are still recognised server-side.
+ * Computes the deterministic device fingerprint, previous-generation canvas hash,
+ * and persistent app-install ID so account switching on the same device is tracked.
  */
 export async function computeDeviceFingerprint(): Promise<DeviceFingerprint | null> {
   if (typeof window === "undefined" || !crypto?.subtle) return null;
   const parts = baseParts();
-  const legacy = await sha256Hex(parts.join("|"));
-  const fingerprint = await sha256Hex([...parts, webglSignature()].join("|"));
-  return { fingerprint, legacy };
+  const [legacy, fingerprint, installId] = await Promise.all([
+    sha256Hex(parts.join("|")),
+    sha256Hex([...parts, webglSignature()].join("|")),
+    getOrCreateInstallId(),
+  ]);
+  return { fingerprint, legacy, ...(installId ? { installId } : {}) };
 }
 
 export async function getDeviceFingerprint(): Promise<string | null> {

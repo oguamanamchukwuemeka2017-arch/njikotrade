@@ -8,6 +8,7 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 const schema = z.object({
   fingerprint: z.string().min(16).max(128),
   legacyFingerprint: z.string().min(16).max(128).optional(),
+  installId: z.string().min(16).max(128).optional(),
 });
 
 async function hashIp(ip: string) {
@@ -41,6 +42,7 @@ export const claimSignupBonus = createServerFn({ method: "POST" })
       _fingerprint: data.fingerprint,
       _ip_hash: ipHash as unknown as string,
       _legacy_fingerprint: (data.legacyFingerprint ?? null) as unknown as string,
+      _install_id: (data.installId ?? null) as unknown as string,
     });
     if (error) throw new Error(error.message);
 

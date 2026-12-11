@@ -611,6 +611,8 @@ export type Database = {
           no_time_limit: boolean
           onboarding_ad_scans_allowed: number
           onboarding_ad_scans_used: number
+          onboarding_free_scans_granted: number
+          onboarding_free_scans_used: number
           payout_approved: boolean
           phase_time_limit_days: number | null
           profit_target_unit: string
@@ -671,6 +673,8 @@ export type Database = {
           no_time_limit?: boolean
           onboarding_ad_scans_allowed?: number
           onboarding_ad_scans_used?: number
+          onboarding_free_scans_granted?: number
+          onboarding_free_scans_used?: number
           payout_approved?: boolean
           phase_time_limit_days?: number | null
           profit_target_unit?: string
@@ -731,6 +735,8 @@ export type Database = {
           no_time_limit?: boolean
           onboarding_ad_scans_allowed?: number
           onboarding_ad_scans_used?: number
+          onboarding_free_scans_granted?: number
+          onboarding_free_scans_used?: number
           payout_approved?: boolean
           phase_time_limit_days?: number | null
           profit_target_unit?: string
@@ -1742,6 +1748,7 @@ export type Database = {
       claim_onboarding_allowance: {
         Args: {
           _fingerprint: string
+          _install_id?: string
           _ip_hash: string
           _legacy_fingerprint?: string
           _user_id: string
@@ -1769,6 +1776,10 @@ export type Database = {
       consume_gated_scan: { Args: never; Returns: Json }
       consume_onboarding_ad_scan: {
         Args: { _trade_type: string }
+        Returns: Json
+      }
+      consume_onboarding_free_scan: {
+        Args: { _user_id: string }
         Returns: Json
       }
       credit_topup: {
@@ -1841,6 +1852,8 @@ export type Database = {
           no_time_limit: boolean
           onboarding_ad_scans_allowed: number
           onboarding_ad_scans_used: number
+          onboarding_free_scans_granted: number
+          onboarding_free_scans_used: number
           payout_approved: boolean
           phase_time_limit_days: number | null
           profit_target_unit: string
