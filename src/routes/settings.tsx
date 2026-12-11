@@ -215,12 +215,6 @@ function SettingsPage() {
 
       <CommunitySection />
 
-      <Section title="Help & learning">
-        <Link to="/learn">
-          <Row label="Video tutorials" hint="Learn scanning, signals, gates and account setup" />
-        </Link>
-      </Section>
-
       <Section title="Legal & compliance">
         <Link to="/terms">
           <Row label="Terms of Service" hint="Read the terms that govern your use of NjikoTrade" />

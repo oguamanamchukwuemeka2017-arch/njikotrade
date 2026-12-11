@@ -19,6 +19,7 @@ import { Route as ProfileRouteImport } from './routes/profile'
 import { Route as ScanRouteImport } from './routes/scan'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TermsRouteImport } from './routes/terms'
+import { Route as VideosRouteImport } from './routes/videos'
 import { Route as WalletRouteImport } from './routes/wallet'
 import { Route as DotwellKnownBlockbeeVerificationDottxtRouteImport } from './routes/[.]well-known.blockbee-verification[.]txt'
 import { Route as AuthCallbackRouteImport } from './routes/auth_.callback'
@@ -83,6 +84,11 @@ const SettingsRoute = SettingsRouteImport.update({
 const TermsRoute = TermsRouteImport.update({
   id: '/terms',
   path: '/terms',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const VideosRoute = VideosRouteImport.update({
+  id: '/videos',
+  path: '/videos',
   getParentRoute: () => rootRouteImport,
 } as any)
 const WalletRoute = WalletRouteImport.update({
@@ -178,6 +184,7 @@ export interface FileRoutesByFullPath {
   '/scan': typeof ScanRoute
   '/settings': typeof SettingsRoute
   '/terms': typeof TermsRoute
+  '/videos': typeof VideosRoute
   '/wallet': typeof WalletRoute
   '/.well-known/blockbee-verification.txt': typeof DotwellKnownBlockbeeVerificationDottxtRoute
   '/auth/callback': typeof AuthCallbackRoute
@@ -205,6 +212,7 @@ export interface FileRoutesByTo {
   '/scan': typeof ScanRoute
   '/settings': typeof SettingsRoute
   '/terms': typeof TermsRoute
+  '/videos': typeof VideosRoute
   '/wallet': typeof WalletRoute
   '/.well-known/blockbee-verification.txt': typeof DotwellKnownBlockbeeVerificationDottxtRoute
   '/auth/callback': typeof AuthCallbackRoute
@@ -233,6 +241,7 @@ export interface FileRoutesById {
   '/scan': typeof ScanRoute
   '/settings': typeof SettingsRoute
   '/terms': typeof TermsRoute
+  '/videos': typeof VideosRoute
   '/wallet': typeof WalletRoute
   '/.well-known/blockbee-verification.txt': typeof DotwellKnownBlockbeeVerificationDottxtRoute
   '/auth_/callback': typeof AuthCallbackRoute
@@ -262,6 +271,7 @@ export interface FileRouteTypes {
     | '/scan'
     | '/settings'
     | '/terms'
+    | '/videos'
     | '/wallet'
     | '/.well-known/blockbee-verification.txt'
     | '/auth/callback'
@@ -289,6 +299,7 @@ export interface FileRouteTypes {
     | '/scan'
     | '/settings'
     | '/terms'
+    | '/videos'
     | '/wallet'
     | '/.well-known/blockbee-verification.txt'
     | '/auth/callback'
@@ -316,6 +327,7 @@ export interface FileRouteTypes {
     | '/scan'
     | '/settings'
     | '/terms'
+    | '/videos'
     | '/wallet'
     | '/.well-known/blockbee-verification.txt'
     | '/auth_/callback'
@@ -344,6 +356,7 @@ export interface RootRouteChildren {
   ScanRoute: typeof ScanRoute
   SettingsRoute: typeof SettingsRoute
   TermsRoute: typeof TermsRoute
+  VideosRoute: typeof VideosRoute
   WalletRoute: typeof WalletRoute
   DotwellKnownBlockbeeVerificationDottxtRoute: typeof DotwellKnownBlockbeeVerificationDottxtRoute
   AuthCallbackRoute: typeof AuthCallbackRoute
@@ -431,6 +444,13 @@ declare module '@tanstack/react-router' {
       path: '/terms'
       fullPath: '/terms'
       preLoaderRoute: typeof TermsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/videos': {
+      id: '/videos'
+      path: '/videos'
+      fullPath: '/videos'
+      preLoaderRoute: typeof VideosRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/wallet': {
@@ -552,6 +572,7 @@ const rootRouteChildren: RootRouteChildren = {
   ScanRoute: ScanRoute,
   SettingsRoute: SettingsRoute,
   TermsRoute: TermsRoute,
+  VideosRoute: VideosRoute,
   WalletRoute: WalletRoute,
   DotwellKnownBlockbeeVerificationDottxtRoute:
     DotwellKnownBlockbeeVerificationDottxtRoute,

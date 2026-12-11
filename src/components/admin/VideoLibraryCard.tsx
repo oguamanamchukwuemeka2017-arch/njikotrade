@@ -1,6 +1,7 @@
+import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Plus, Trash2, Pencil, ArrowUp, ArrowDown, PlayCircle } from "lucide-react";
+import { Loader2, Plus, Trash2, Pencil, ArrowUp, ArrowDown, PlayCircle, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
@@ -83,19 +84,27 @@ export function VideoLibraryCard() {
 
   return (
     <div className="rounded-2xl border border-border/60 bg-card p-4">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <div className="min-w-0">
           <div className="text-sm font-bold">Video library</div>
-          <div className="text-[11px] text-muted-foreground">Tutorials shown on the Learn page</div>
+          <div className="text-[11px] text-muted-foreground">YouTube tutorials shown on the Videos tab</div>
         </div>
-        <Button
-          size="sm"
-          variant="hero"
-          className="ml-auto h-8 rounded-full text-[11px]"
-          onClick={() => setDraft(empty((videos.at(-1)?.sort_order ?? 0) + 10))}
-        >
-          <Plus className="h-3.5 w-3.5" /> Add video
-        </Button>
+        <div className="ml-auto flex items-center gap-2">
+          <Link
+            to="/videos"
+            className="inline-flex h-8 items-center gap-1 rounded-full border border-border/60 bg-background/60 px-2.5 text-[11px] font-semibold text-muted-foreground hover:text-foreground"
+          >
+            Open tab <ExternalLink className="h-3 w-3" />
+          </Link>
+          <Button
+            size="sm"
+            variant="hero"
+            className="h-8 rounded-full text-[11px]"
+            onClick={() => setDraft(empty((videos.at(-1)?.sort_order ?? 0) + 10))}
+          >
+            <Plus className="h-3.5 w-3.5" /> Add video
+          </Button>
+        </div>
       </div>
 
       {draft && (

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Home, LineChart, Trophy, Wallet, User } from "lucide-react";
+import { Home, LineChart, Trophy, Wallet, PlayCircle, User } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useSession } from "@/lib/session";
@@ -9,8 +9,9 @@ const STORAGE_KEY = "njiko_tour_done";
 const steps = [
   { icon: Home, title: "Feed", text: "See setups other traders have shared and graded." },
   { icon: LineChart, title: "Scan", text: "Upload your chart and get it graded by the AI in seconds." },
-  { icon: Trophy, title: "Leaderboard", text: "Follow the top-performing traders ranked by results." },
+  { icon: Trophy, title: "Ranks", text: "Follow the top-performing traders ranked by results." },
   { icon: Wallet, title: "Wallet", text: "Your credits live here — top up and track every spend." },
+  { icon: PlayCircle, title: "Videos", text: "Watch quick YouTube tutorials on scanning, gates and setup." },
   { icon: User, title: "Profile", text: "Your journal, stats and settings all in one place." },
 ];
 

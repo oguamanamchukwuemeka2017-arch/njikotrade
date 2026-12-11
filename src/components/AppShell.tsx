@@ -1,5 +1,5 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Bell, Home, LineChart, Trophy, Wallet, User, Zap, Settings } from "lucide-react";
+import { Bell, Home, LineChart, Trophy, Wallet, PlayCircle, User, Zap, Settings } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ActiveWatches, useActiveWatches, useWatchDueChime } from "@/components/ActiveWatches";
 import { cn } from "@/lib/utils";
@@ -11,25 +11,46 @@ import { useNotifications, useMarkNotificationsRead } from "@/lib/notifications"
 import { useSignupBonusClaim } from "@/lib/bonus";
 import { useReferralAttach } from "@/lib/referral";
 import { FreeTrialPill, FreeTrialBanner } from "@/components/FreeTrialBanner";
+import { useUnreadVideoCount } from "@/lib/tutorials";
 
-const tabs: Array<{ to: string; label: string; icon: typeof Home; exact?: boolean }> = [
+export type BottomTab = {
+  to: "/" | "/scan" | "/leaderboard" | "/wallet" | "/videos" | "/profile";
+  label: string;
+  icon: typeof Home;
+  exact?: boolean;
+  matchPaths?: readonly string[];
+};
+
+export const BOTTOM_TABS: readonly BottomTab[] = [
   { to: "/", label: "Feed", icon: Home, exact: true },
   { to: "/scan", label: "Scan", icon: LineChart },
   { to: "/leaderboard", label: "Ranks", icon: Trophy },
   { to: "/wallet", label: "Wallet", icon: Wallet },
+  { to: "/videos", label: "Videos", icon: PlayCircle, matchPaths: ["/videos", "/learn"] },
   { to: "/profile", label: "Profile", icon: User },
 ];
+
+export function isBottomTabActive(pathname: string, tab: BottomTab): boolean {
+  if (tab.matchPaths?.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {
+    return true;
+  }
+  return tab.exact ? pathname === tab.to : pathname === tab.to || pathname.startsWith(`${tab.to}/`);
+}
 
 export function AppShell({
   children,
   title,
   subtitle,
   hideHeader,
+  wide,
+  unreadVideosOverride,
 }: {
   children: ReactNode;
   title?: string;
   subtitle?: string;
   hideHeader?: boolean;
+  wide?: boolean;
+  unreadVideosOverride?: number;
 }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { data: profile } = useMyProfile();
@@ -39,6 +60,8 @@ export function AppShell({
   useWatchDueChime();
   useSignupBonusClaim();
   useReferralAttach();
+  const unreadVideosHook = useUnreadVideoCount();
+  const unreadVideos = unreadVideosOverride ?? unreadVideosHook;
   const unread = notifications.filter((n) => !n.read_at).length;
   const credits = profile?.credits ?? 0;
   const watchCount = watches.length + unread;
@@ -65,7 +88,12 @@ export function AppShell({
   }, []);
   return (
     <div className="min-h-screen bg-background text-foreground">
-      <div className="mx-auto flex min-h-screen w-full max-w-md flex-col pb-24">
+      <div
+        className={cn(
+          "mx-auto flex min-h-screen w-full flex-col pb-24",
+          wide ? "max-w-md md:max-w-2xl lg:max-w-3xl" : "max-w-md",
+        )}
+      >
         {!hideHeader && (
           <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-border/60 bg-background/85 px-4 py-3 backdrop-blur">
             <Link to="/" className="flex items-center gap-2">
@@ -160,29 +188,42 @@ export function AppShell({
         </footer>
       </div>
 
-      <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-border/60 bg-background/95 backdrop-blur">
-        <div className="mx-auto grid max-w-md grid-cols-5">
-          {tabs.map((t) => {
-            const active = t.exact ? pathname === t.to : pathname.startsWith(t.to);
+      <nav
+        aria-label="Primary navigation"
+        className="fixed inset-x-0 bottom-0 z-40 border-t border-border/60 bg-background/95 pb-[env(safe-area-inset-bottom)] backdrop-blur"
+      >
+        <div className={cn("mx-auto grid grid-cols-6", wide ? "max-w-md md:max-w-2xl lg:max-w-3xl" : "max-w-md")}>
+          {BOTTOM_TABS.map((t) => {
+            const active = isBottomTabActive(pathname, t);
             const Icon = t.icon;
+            const badgeCount = t.to === "/videos" && !active ? unreadVideos : 0;
             return (
               <Link
                 key={t.to}
-                to={t.to as "/"}
+                to={t.to}
+                aria-label={badgeCount > 0 ? `${t.label} (${badgeCount} new)` : t.label}
                 className={cn(
-                  "flex flex-col items-center gap-1 py-3 text-[10px] font-medium",
-                  active ? "text-primary" : "text-muted-foreground",
+                  "flex min-w-0 flex-col items-center gap-0.5 px-0.5 py-2.5 text-[10px] font-medium sm:gap-1 sm:py-3",
+                  active ? "text-primary" : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 <div
                   className={cn(
-                    "grid h-9 w-9 place-items-center rounded-xl transition",
+                    "relative grid h-8 w-8 place-items-center rounded-xl transition sm:h-9 sm:w-9",
                     active && "bg-primary/15 shadow-[var(--shadow-neon)]",
                   )}
                 >
-                  <Icon className={cn("h-5 w-5", active && "text-primary")} />
+                  <Icon className={cn("h-4 w-4 sm:h-5 sm:w-5", active && "text-primary")} />
+                  {badgeCount > 0 && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full bg-primary px-1 text-[9px] font-black leading-none text-primary-foreground"
+                    >
+                      {badgeCount > 9 ? "9+" : badgeCount}
+                    </span>
+                  )}
                 </div>
-                {t.label}
+                <span className="max-w-full truncate">{t.label}</span>
               </Link>
             );
           })}
