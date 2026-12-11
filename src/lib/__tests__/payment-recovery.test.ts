@@ -296,7 +296,7 @@ describe("Korapay payment recovery & PGlite subscription idempotency", () => {
       "SELECT subscription_plan, subscription_credits FROM public.profiles WHERE id = $1",
       [userId],
     );
-    expect(prof.rows[0]).toEqual({ subscription_plan: "Monthly Pro", subscription_credits: 4000 });
+    expect(prof.rows[0]).toEqual({ subscription_plan: "Monthly Pro", subscription_credits: SUBSCRIPTION_PLANS.monthly.dailyCredits });
   });
 
   it("recovers automatically when customer returns hours later with empty localStorage", async () => {
@@ -565,7 +565,7 @@ describe("Korapay payment recovery & PGlite subscription idempotency", () => {
       return new Response(
         JSON.stringify({
           status: true,
-          data: { reference: "retry_ref", status: "success", amount: 9950, currency: "NGN", metadata: { plan: "monthly" } },
+          data: { reference: "retry_ref", status: "success", amount: SUBSCRIPTION_PLANS.monthly.naira, currency: "NGN", metadata: { plan: "monthly" } },
         }),
         { status: 200 },
       );
@@ -650,7 +650,7 @@ describe("Korapay payment recovery & PGlite subscription idempotency", () => {
       "SELECT subscription_plan, subscription_credits FROM public.profiles WHERE id = $1",
       [userId],
     );
-    expect(prof.rows[0]).toEqual({ subscription_plan: "Monthly Pro", subscription_credits: 4000 });
+    expect(prof.rows[0]).toEqual({ subscription_plan: "Monthly Pro", subscription_credits: SUBSCRIPTION_PLANS.monthly.dailyCredits });
   });
 
   it("verifies Korapay ownership before inserting a legacy reference so a mismatched caller cannot poison it", async () => {
@@ -859,7 +859,7 @@ describe("Korapay payment recovery & PGlite subscription idempotency", () => {
       "SELECT subscription_plan, subscription_credits FROM public.profiles WHERE id = $1",
       [userId],
     );
-    expect(prof.rows[0]).toEqual({ subscription_plan: "Monthly Pro", subscription_credits: 4000 });
+    expect(prof.rows[0]).toEqual({ subscription_plan: "Monthly Pro", subscription_credits: SUBSCRIPTION_PLANS.monthly.dailyCredits });
 
     // 4. Separate expired intent where Korapay API itself reports terminal "expired" -> returns 400 (no endless retries).
     mode = "processing";

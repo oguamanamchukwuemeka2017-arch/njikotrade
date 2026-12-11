@@ -8,12 +8,13 @@ import { useMutation } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { Button } from "@/components/ui/button";
 import { initSubscription } from "@/lib/payments.functions";
-import { PLAN_LIST, formatPlanPrice, type Currency, type PlanId } from "@/lib/payments/packs";
+import { PLAN_LIST, formatPlanPrice, getPlanSavings, type Currency, type PlanId } from "@/lib/payments/packs";
 import { track } from "@/lib/track";
 import { cn } from "@/lib/utils";
 
 const BENEFITS = [
-  "Daily Credits Allowance (Instant ad-free unlocks)",
+  "Daily CR Allowance (Spent first before permanent Wallet CR)",
+  "Resets daily at 00:00 UTC (no stacking or rollover)",
   "Fast Trade Journal Verification",
   "Priority Server Response Queue",
   "Direct Access to All Scanning Frameworks",
@@ -30,6 +31,8 @@ export function PremiumSubscriptionCard({
   activePlan,
   expiresAt,
   subscriptionCredits,
+  subscriptionDailyCredits,
+  nextRefillAt,
   currency,
   onCurrencyChange,
   onCryptoCheckout,
@@ -43,6 +46,8 @@ export function PremiumSubscriptionCard({
   activePlan?: string | null;
   expiresAt?: string | null;
   subscriptionCredits?: number;
+  subscriptionDailyCredits?: number;
+  nextRefillAt?: string | null;
   pendingPayment?: PaymentIntentSummary | null;
   onPaymentUpdated?: () => void;
 }) {
@@ -54,6 +59,12 @@ export function PremiumSubscriptionCard({
   const enabled = (["NGN", "USD", "USDT"] as const).filter((c) => c === "NGN" || (c === "USD" ? flags?.usd_enabled !== false : flags?.usdt_enabled !== false));
   useEffect(() => { if (flags && !enabled.includes(currency as never)) onCurrencyChange("NGN"); }, [flags, currency]); // eslint-disable-line react-hooks/exhaustive-deps
   const active = activePlan && expiresAt && new Date(expiresAt) > new Date();
+  const matchedActivePlan = PLAN_LIST.find((p) => p.name === activePlan);
+  const effectiveDailyLimit =
+    subscriptionDailyCredits && subscriptionDailyCredits > 0
+      ? subscriptionDailyCredits
+      : matchedActivePlan?.dailyCredits ?? 0;
+  const selectedSavings = getPlanSavings(plan, currency);
   const hasBlockingPending = currency === "NGN" && !!pendingPayment && (pendingPayment.status === "pending" || pendingPayment.status === "confirming");
 
   const mut = useMutation({
@@ -107,52 +118,85 @@ export function PremiumSubscriptionCard({
       </div>
       {active ? (
         <div className="mt-2 rounded-xl border border-primary/40 bg-primary/10 p-3 text-[11px]">
-          <div className="font-bold text-primary">{activePlan} active</div>
-          <div className="mt-0.5 text-muted-foreground">
-            {(subscriptionCredits ?? 0).toLocaleString()} CR left ·{" "}
-            refills daily at 00:00 UTC · ends{" "}
-            {expiresAt && new Date(expiresAt).toLocaleDateString()}
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-primary">{activePlan} active</span>
+            {effectiveDailyLimit > 0 && (
+              <span className="font-bold tabular-nums text-foreground">
+                {(subscriptionCredits ?? 0).toLocaleString()} / {effectiveDailyLimit.toLocaleString()} CR today
+              </span>
+            )}
+          </div>
+          <div className="mt-1 text-muted-foreground">
+            {effectiveDailyLimit > 0
+              ? `Resets to ${effectiveDailyLimit.toLocaleString()} CR daily at 00:00 UTC`
+              : "Resets daily at 00:00 UTC"}
+            {nextRefillAt ? ` · next reset ${new Date(nextRefillAt).toLocaleDateString()}` : ""}
+            {expiresAt ? ` · ends ${new Date(expiresAt).toLocaleDateString()}` : ""}
           </div>
         </div>
       ) : (
-        <div className="mt-0.5 text-[11px] text-muted-foreground">Plan credits are used before your wallet.</div>
+        <div className="mt-0.5 text-[11px] text-muted-foreground">
+          Daily plan CR reset at 00:00 UTC and are spent before your permanent Wallet CR.
+        </div>
       )}
 
       <div role="group" aria-label="Subscription plans" className="mt-3 grid grid-cols-3 gap-2">
-        {PLAN_LIST.map((p) => (
-          <Button
-            variant="ghost"
-            key={p.id}
-            onClick={() => setSelected(p.id)}
-            aria-pressed={selected === p.id}
-            className={cn(
-              "relative h-auto min-h-24 min-w-0 items-start justify-end whitespace-normal rounded-xl border p-2 text-left transition-colors flex-col",
-              selected === p.id
-                ? "border-primary bg-primary/10 shadow-[var(--shadow-neon)]"
-                : "border-border/60 bg-card opacity-70",
-            )}
-          >
-            {p.badge && (
-              <span className="mb-1 self-start rounded-full bg-primary/15 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-primary">
-                {p.badge}
+        {PLAN_LIST.map((p) => {
+          const planSavings = getPlanSavings(p, currency);
+          return (
+            <Button
+              variant="ghost"
+              key={p.id}
+              onClick={() => setSelected(p.id)}
+              aria-pressed={selected === p.id}
+              className={cn(
+                "relative h-auto min-h-28 min-w-0 items-start justify-end whitespace-normal rounded-xl border p-2 text-left transition-colors flex-col",
+                selected === p.id
+                  ? "border-primary bg-primary/10 shadow-[var(--shadow-neon)]"
+                  : "border-border/60 bg-card opacity-80 hover:opacity-100",
+              )}
+            >
+              {p.badge && (
+                <span className="mb-1 self-start rounded-full bg-primary/15 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-primary">
+                  {p.badge}
+                </span>
+              )}
+              <span className="text-xs font-bold">{p.name}</span>
+              <span className="mt-0.5 text-[10px] font-bold leading-tight text-foreground">
+                {formatPlanPrice(p, currency)}
               </span>
-            )}
-            <span className="text-xs font-bold">{p.name}</span>
-            <span className="mt-1 text-[10px] font-bold leading-tight">
-              {formatPlanPrice(p, currency)}
-            </span>
-          </Button>
-        ))}
+              <span className="mt-1 text-[10px] font-semibold text-primary">
+                {p.dailyCredits.toLocaleString()} CR/day
+              </span>
+              {planSavings && (
+                <span className="mt-1 text-[9px] font-bold text-success">
+                  {planSavings.shortBadge}
+                </span>
+              )}
+            </Button>
+          );
+        })}
       </div>
 
       <div className="mt-3 rounded-xl border border-border/60 p-3">
-        <div className="inline-flex items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-primary">
-          <Zap className="h-3 w-3" /> {plan.dailyCredits.toLocaleString()} CR{" "}
-          REFILLED DAILY
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="inline-flex items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-primary">
+            <Zap className="h-3 w-3" /> {plan.dailyCredits.toLocaleString()} CR DAILY
+          </div>
+          {selectedSavings && (
+            <div className="inline-flex items-center rounded-full bg-success/15 px-2 py-0.5 text-[10px] font-bold text-success">
+              {selectedSavings.shortBadge}
+            </div>
+          )}
         </div>
         <div className="mt-2 text-sm font-black">
           {formatPlanPrice(plan, currency)}
         </div>
+        {selectedSavings && (
+          <div className="mt-0.5 text-[11px] font-semibold text-success">
+            {selectedSavings.detailLabel}
+          </div>
+        )}
         <ul className="mt-2 space-y-1.5">
           {BENEFITS.map((b) => (
             <li key={b} className="flex items-start gap-2 text-[11px]">

@@ -632,6 +632,7 @@ export type Database = {
           subscription_credits: number
           subscription_daily_credits: number
           subscription_expires_at: string | null
+          subscription_last_refill_on: string | null
           subscription_next_refill_at: string | null
           subscription_plan: string | null
           timezone: string | null
@@ -694,6 +695,7 @@ export type Database = {
           subscription_credits?: number
           subscription_daily_credits?: number
           subscription_expires_at?: string | null
+          subscription_last_refill_on?: string | null
           subscription_next_refill_at?: string | null
           subscription_plan?: string | null
           timezone?: string | null
@@ -756,6 +758,7 @@ export type Database = {
           subscription_credits?: number
           subscription_daily_credits?: number
           subscription_expires_at?: string | null
+          subscription_last_refill_on?: string | null
           subscription_next_refill_at?: string | null
           subscription_plan?: string | null
           timezone?: string | null
@@ -1873,6 +1876,7 @@ export type Database = {
           subscription_credits: number
           subscription_daily_credits: number
           subscription_expires_at: string | null
+          subscription_last_refill_on: string | null
           subscription_next_refill_at: string | null
           subscription_plan: string | null
           timezone: string | null
@@ -1972,6 +1976,10 @@ export type Database = {
           _user_id: string
         }
         Returns: number
+      }
+      sync_subscription_refill: {
+        Args: { _user_id: string }
+        Returns: Json
       }
       unlock_trade: {
         Args: { _trade_id: string }

@@ -259,6 +259,33 @@ export const reconcilePendingPayments = createServerFn({ method: "POST" })
     };
   });
 
+/**
+ * Safely syncs the authenticated user's daily subscription credit allowance once
+ * per UTC day without granting duplicate or retroactive credits.
+ */
+export const syncSubscriptionCredits = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data, error } = await supabaseAdmin.rpc("sync_subscription_refill", {
+      _user_id: context.userId,
+    });
+    if (error) {
+      const msg = error.message ?? "";
+      // Before migration 0015 is applied, degrade cleanly without breaking Wallet/Scan.
+      if (error.code === "42883" || error.code === "PGRST202" || /sync_subscription_refill|schema cache/i.test(msg)) {
+        return { refilled: false, reason: "pending_migration" };
+      }
+      throw new Error(msg || "Could not sync subscription credits");
+    }
+    return (data ?? { refilled: false }) as {
+      refilled: boolean;
+      reason?: string;
+      subscription_credits?: number;
+      next_refill_at?: string;
+    };
+  });
+
 /** Which provider the checkout is currently wired to (for admin/UI labels). */
 export const getPaymentProviderInfo = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])

@@ -69,9 +69,9 @@ export interface SubscriptionPlan {
   badge?: string;
 }
 export const SUBSCRIPTION_PLANS: Record<PlanId, SubscriptionPlan> = {
-  weekly: { id: "weekly", name: "Weekly Pro", naira: 3950, usd: 3, period: "week", days: 7, dailyCredits: 1500 },
-  monthly: { id: "monthly", name: "Monthly Pro", naira: 9950, usd: 10, period: "month", days: 30, dailyCredits: 4000, badge: "POPULAR" },
-  yearly: { id: "yearly", name: "Yearly Pro", naira: 64950, usd: 50, period: "year", days: 365, dailyCredits: 7500, badge: "BEST VALUE" },
+  weekly: { id: "weekly", name: "Weekly Pro", naira: 4950, usd: 3, period: "week", days: 7, dailyCredits: 1500 },
+  monthly: { id: "monthly", name: "Monthly Pro", naira: 12950, usd: 10, period: "month", days: 30, dailyCredits: 2500, badge: "POPULAR" },
+  yearly: { id: "yearly", name: "Yearly Pro", naira: 79950, usd: 50, period: "year", days: 365, dailyCredits: 4000, badge: "BEST VALUE" },
 };
 export const PLAN_LIST: SubscriptionPlan[] = [SUBSCRIPTION_PLANS.weekly, SUBSCRIPTION_PLANS.monthly, SUBSCRIPTION_PLANS.yearly];
 export const SUB_REF_PREFIX = "ntsub_";
@@ -80,6 +80,64 @@ export function formatPlanPrice(plan: SubscriptionPlan, currency: Currency): str
   if (currency === "USD") return `$${plan.usd.toFixed(2)} / ${plan.period}`;
   if (currency === "USDT") return `${plan.usd.toFixed(2)} USDT / ${plan.period}`;
   return `NGN ₦${plan.naira.toLocaleString("en-NG", { minimumFractionDigits: 2 })} / ${plan.period}`;
+}
+
+export interface PlanSavings {
+  percent: number;
+  savedAmount: number;
+  baselineAmount: number;
+  comparedTo: "weekly" | "monthly";
+  shortBadge: string;
+  detailLabel: string;
+}
+
+/**
+ * Exact, auditable savings vs repeating shorter billing periods:
+ * - Monthly vs 4 x Weekly
+ * - Yearly vs 12 x Monthly
+ */
+export function getPlanSavings(plan: SubscriptionPlan, currency: Currency): PlanSavings | null {
+  const isUsd = currency === "USD" || currency === "USDT";
+  const fmt = (v: number) =>
+    currency === "USDT"
+      ? `${v.toFixed(2)} USDT`
+      : isUsd
+        ? `$${v.toFixed(2)}`
+        : `₦${v.toLocaleString("en-NG")}`;
+
+  if (plan.id === "monthly") {
+    const baseline = isUsd ? SUBSCRIPTION_PLANS.weekly.usd * 4 : SUBSCRIPTION_PLANS.weekly.naira * 4;
+    const price = isUsd ? plan.usd : plan.naira;
+    const saved = Math.max(0, baseline - price);
+    if (saved <= 0 || baseline <= 0) return null;
+    const percent = Math.round((saved / baseline) * 100);
+    return {
+      percent,
+      savedAmount: saved,
+      baselineAmount: baseline,
+      comparedTo: "weekly",
+      shortBadge: `Save ${percent}%`,
+      detailLabel: `Save ${fmt(saved)} vs 4 wks Weekly (${fmt(baseline)})`,
+    };
+  }
+
+  if (plan.id === "yearly") {
+    const baseline = isUsd ? SUBSCRIPTION_PLANS.monthly.usd * 12 : SUBSCRIPTION_PLANS.monthly.naira * 12;
+    const price = isUsd ? plan.usd : plan.naira;
+    const saved = Math.max(0, baseline - price);
+    if (saved <= 0 || baseline <= 0) return null;
+    const percent = Math.round((saved / baseline) * 100);
+    return {
+      percent,
+      savedAmount: saved,
+      baselineAmount: baseline,
+      comparedTo: "monthly",
+      shortBadge: `Save ${percent}%`,
+      detailLabel: `Save ${fmt(saved)} vs 12 mos Monthly (${fmt(baseline)})`,
+    };
+  }
+
+  return null;
 }
 
 /** Smallest USDT wallet deposit; Weekly/Monthly are paid from this wallet in USDT mode. */

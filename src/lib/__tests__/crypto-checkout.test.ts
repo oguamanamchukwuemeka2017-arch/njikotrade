@@ -25,7 +25,7 @@ describe("direct USDT subscription payments", () => {
   it("requires at least a $10 USDT wallet deposit", () => {
     expect(MIN_USDT_DEPOSIT).toBe(10);
   });
-  it("uses the restored Naira prices", () => {
-    expect([SUBSCRIPTION_PLANS.weekly.naira, SUBSCRIPTION_PLANS.monthly.naira, SUBSCRIPTION_PLANS.yearly.naira]).toEqual([3950, 9950, 64950]);
+  it("uses the agreed Naira prices", () => {
+    expect([SUBSCRIPTION_PLANS.weekly.naira, SUBSCRIPTION_PLANS.monthly.naira, SUBSCRIPTION_PLANS.yearly.naira]).toEqual([4950, 12950, 79950]);
   });
 });

@@ -292,6 +292,20 @@ export async function runAnalysis(
     }
 
     if (!usedFreeScan) {
+      // Ensure any due daily subscription refill or expired plan is synced before debiting.
+      if ((profile as any).subscription_plan || (profile as any).subscription_expires_at) {
+        const { error: syncErr } = await supabaseAdmin.rpc("sync_subscription_refill", {
+          _user_id: ctx.userId,
+        });
+        if (
+          syncErr &&
+          syncErr.code !== "42883" &&
+          syncErr.code !== "PGRST202" &&
+          !/sync_subscription_refill|schema cache/i.test(syncErr.message ?? "")
+        ) {
+          console.error("sync_subscription_refill error", syncErr.message);
+        }
+      }
       // Deduct paid entitlement credits atomically (active subscription credits first, then wallet).
       const { error: deductErr } = await ctx.supabase.rpc("deduct_scan_credits", {
         _amount: cost,

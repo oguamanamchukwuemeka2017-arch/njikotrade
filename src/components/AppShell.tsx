@@ -63,7 +63,11 @@ export function AppShell({
   const unreadVideosHook = useUnreadVideoCount();
   const unreadVideos = unreadVideosOverride ?? unreadVideosHook;
   const unread = notifications.filter((n) => !n.read_at).length;
-  const credits = profile?.credits ?? 0;
+  const subActive =
+    !!(profile as any)?.subscription_expires_at &&
+    new Date((profile as any).subscription_expires_at) > new Date();
+  const subCredits = subActive ? Number((profile as any)?.subscription_credits ?? 0) : 0;
+  const credits = (profile?.credits ?? 0) + subCredits;
   const watchCount = watches.length + unread;
   const [notifOpen, setNotifOpen] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);

@@ -9,8 +9,8 @@ import {
 } from "@/lib/pending-payment";
 import { track } from "@/lib/track";
 import { createFileRoute, useNavigate, useSearch } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
-import { Zap, ArrowUpRight, ArrowDownLeft, Loader2, ShieldCheck } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Zap, ArrowUpRight, ArrowDownLeft, Loader2, ShieldCheck, Info } from "lucide-react";
 import { toast } from "sonner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -20,8 +20,9 @@ import { Button } from "@/components/ui/button";
 import { CryptoSubscriptionCheckout } from "@/components/CryptoSubscriptionCheckout";
 import { supabase } from "@/integrations/supabase/client";
 import { useMyProfile, useSession } from "@/lib/session";
-import { verifyTopup, reconcilePendingPayments } from "@/lib/payments.functions";
+import { verifyTopup, reconcilePendingPayments, syncSubscriptionCredits } from "@/lib/payments.functions";
 import { type PlanId } from "@/lib/payments/packs";
+import { MANAGEMENT_SCAN_FEE, TRADE_TYPE_COSTS, WAIT_REVIEW_FEE } from "@/lib/scan-shared";
 import { useWalletCurrency } from "@/lib/currency";
 import { ShareReferralButton } from "@/components/ShareReferralButton";
 import { FollowEarnCard } from "@/components/FollowEarnCard";
@@ -63,6 +64,8 @@ function WalletPage() {
 
   const verifyFn = useServerFn(verifyTopup);
   const reconcileFn = useServerFn(reconcilePendingPayments);
+  const syncSubFn = useServerFn(syncSubscriptionCredits);
+  const syncedSubForRef = useRef<string | null>(null);
   const [intents, setIntents] = useState<PaymentIntentSummary[]>([]);
   const [dismissedRefs, setDismissedRefs] = useState<Record<string, boolean>>({});
   const [checkingPending, setCheckingPending] = useState(false);
@@ -85,6 +88,21 @@ function WalletPage() {
     if (session) track("view_pricing");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.user.id]);
+
+  useEffect(() => {
+    if (!session?.user.id || !profile) return;
+    if (!(profile as any).subscription_plan && !(profile as any).subscription_expires_at) return;
+    if (syncedSubForRef.current === session.user.id) return;
+    syncedSubForRef.current = session.user.id;
+    void syncSubFn({})
+      .then((res) => {
+        if (res?.refilled || res?.reason === "expired") {
+          void qc.invalidateQueries({ queryKey: ["profile", "me"] });
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.user.id, (profile as any)?.subscription_plan, (profile as any)?.subscription_expires_at]);
 
   // Server-backed payment recovery: runs automatically whenever the customer opens
   // Wallet (even hours later or with cleared localStorage) and also handles return ?ref= polling.
@@ -318,26 +336,33 @@ function WalletPage() {
         {(() => {
           const subActive = !!(profile as any).subscription_expires_at && new Date((profile as any).subscription_expires_at) > new Date();
           const subCr = subActive ? Number((profile as any).subscription_credits ?? 0) : 0;
+          const purchasedCr = Number((profile as any).purchased_credits ?? 0);
           return (
             <>
               <div className="mt-2 text-4xl font-black tabular-nums">
                 {(profile.credits + subCr).toLocaleString()} <span className="text-lg font-bold opacity-80">CR</span>
               </div>
-              <div className="mt-1 text-[11px] font-semibold opacity-90">Total balance</div>
+              <div className="mt-1 text-[11px] font-semibold opacity-90">Total available today</div>
               <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
-                <div className="rounded-lg bg-black/20 px-2 py-1.5">
-                  <div className="opacity-80">Subscription</div>
+                <div className="rounded-lg bg-black/20 px-2.5 py-2">
+                  <div className="opacity-85">Subscription (today)</div>
                   <div className="font-bold tabular-nums">{subCr.toLocaleString()} CR</div>
+                  <div className="mt-0.5 text-[10px] opacity-75">Resets 00:00 UTC · spent first</div>
                 </div>
-                <div className="rounded-lg bg-black/20 px-2 py-1.5">
-                  <div className="opacity-80">Wallet</div>
+                <div className="rounded-lg bg-black/20 px-2.5 py-2">
+                  <div className="opacity-85">Permanent wallet</div>
                   <div className="font-bold tabular-nums">{profile.credits.toLocaleString()} CR</div>
+                  <div className="mt-0.5 text-[10px] opacity-75">
+                    {purchasedCr > 0 ? `${purchasedCr.toLocaleString()} purchased · never expires` : "Never expires"}
+                  </div>
                 </div>
               </div>
             </>
           );
         })()}
-        <div className="mt-2 text-[11px] opacity-80">1 CR ≈ ₦0.1 · used for scans, unlocks, tips</div>
+        <div className="mt-2 text-[11px] opacity-85">
+          Spend order: Free onboarding scans → Daily Subscription CR → Permanent Wallet CR
+        </div>
         <div className="mt-2 inline-flex items-center gap-1 rounded-full bg-black/20 px-2 py-0.5 text-[11px] font-bold">
           Referral credits: {(profile.referral_credits ?? 0).toLocaleString()} CR
         </div>
@@ -399,12 +424,45 @@ function WalletPage() {
         activePlan={(profile as any).subscription_plan}
         expiresAt={(profile as any).subscription_expires_at}
         subscriptionCredits={(profile as any).subscription_credits}
+        subscriptionDailyCredits={(profile as any).subscription_daily_credits}
+        nextRefillAt={(profile as any).subscription_next_refill_at}
         currency={currency}
         onCurrencyChange={setCurrency}
         onCryptoCheckout={setCryptoCheckout}
         pendingPayment={activePendingIntent}
         onPaymentUpdated={() => void runReconcile({ bypassCooldown: false })}
       />
+
+      <div className="mt-3 rounded-2xl border border-border/60 bg-card p-4">
+        <div className="flex items-center gap-2 text-sm font-bold text-foreground">
+          <Info className="h-4 w-4 text-primary" /> How credits &amp; scan costs work
+        </div>
+        <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
+          <div className="rounded-xl border border-border/60 bg-background/40 px-3 py-2">
+            <div className="text-muted-foreground">Scalp / Binary scan</div>
+            <div className="font-bold text-foreground tabular-nums">{TRADE_TYPE_COSTS.Scalp} CR</div>
+          </div>
+          <div className="rounded-xl border border-border/60 bg-background/40 px-3 py-2">
+            <div className="text-muted-foreground">Trade management</div>
+            <div className="font-bold text-foreground tabular-nums">{MANAGEMENT_SCAN_FEE} CR</div>
+          </div>
+          <div className="rounded-xl border border-border/60 bg-background/40 px-3 py-2">
+            <div className="text-muted-foreground">Single / Swing scan</div>
+            <div className="font-bold text-foreground tabular-nums">
+              {TRADE_TYPE_COSTS.Single} / {TRADE_TYPE_COSTS.Swing} CR
+            </div>
+          </div>
+          <div className="rounded-xl border border-border/60 bg-background/40 px-3 py-2">
+            <div className="text-muted-foreground">Position scan</div>
+            <div className="font-bold text-foreground tabular-nums">{TRADE_TYPE_COSTS.Position} CR</div>
+          </div>
+        </div>
+        <ul className="mt-2.5 space-y-1 text-[11px] leading-relaxed text-muted-foreground">
+          <li>• Subscription daily CR resets once per day at 00:00 UTC to your plan allowance (unused daily CR do not stack or carry over).</li>
+          <li>• Purchased &amp; earned Wallet CR never expire and stay untouched until daily plan CR run out.</li>
+          <li>• Non-actionable WAIT verdicts charge {WAIT_REVIEW_FEE} CR flat and refund the remainder.</li>
+        </ul>
+      </div>
 
       <FollowEarnCard className="mt-3" />
 
