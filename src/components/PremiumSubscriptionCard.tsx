@@ -1,4 +1,4 @@
-import { savePendingPayment } from "@/lib/pending-payment";
+import { clearPendingPayment, savePendingPayment, type PaymentIntentSummary } from "@/lib/pending-payment";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { usePaymentFlags } from "@/lib/payment-flags";
@@ -33,6 +33,8 @@ export function PremiumSubscriptionCard({
   currency,
   onCurrencyChange,
   onCryptoCheckout,
+  pendingPayment,
+  onPaymentUpdated,
 }: {
   currency: Currency;
   onCurrencyChange: (c: Currency) => void;
@@ -41,6 +43,8 @@ export function PremiumSubscriptionCard({
   activePlan?: string | null;
   expiresAt?: string | null;
   subscriptionCredits?: number;
+  pendingPayment?: PaymentIntentSummary | null;
+  onPaymentUpdated?: () => void;
 }) {
   const [selected, setSelected] = useState<PlanId>("monthly");
   const plan = PLAN_LIST.find((p) => p.id === selected) ?? PLAN_LIST[0];
@@ -50,6 +54,7 @@ export function PremiumSubscriptionCard({
   const enabled = (["NGN", "USD", "USDT"] as const).filter((c) => c === "NGN" || (c === "USD" ? flags?.usd_enabled !== false : flags?.usdt_enabled !== false));
   useEffect(() => { if (flags && !enabled.includes(currency as never)) onCurrencyChange("NGN"); }, [flags, currency]); // eslint-disable-line react-hooks/exhaustive-deps
   const active = activePlan && expiresAt && new Date(expiresAt) > new Date();
+  const hasBlockingPending = currency === "NGN" && !!pendingPayment && (pendingPayment.status === "pending" || pendingPayment.status === "confirming");
 
   const mut = useMutation({
     mutationFn: async () => {
@@ -57,12 +62,23 @@ export function PremiumSubscriptionCard({
       return subscribeFn({ data: { plan: selected, currency } });
     },
     onSuccess: (res) => {
-      savePendingPayment(res.reference);
-      window.location.href = res.authorization_url;
+      if (res.alreadyConfirmed) {
+        clearPendingPayment("subscription");
+        toast.success(`${res.plan ?? plan.name} confirmed & activated`);
+        void qc.invalidateQueries({ queryKey: ["profile", "me"] });
+        void qc.invalidateQueries({ queryKey: ["credit_transactions"] });
+        onPaymentUpdated?.();
+        return;
+      }
+      if (res.authorization_url) {
+        savePendingPayment(res.reference, "subscription");
+        window.location.href = res.authorization_url;
+      }
     },
     onError: (e) => {
       track("purchase_failed", { stage: "init", plan: selected });
       toast.error(e instanceof Error ? e.message : "Subscription checkout failed");
+      onPaymentUpdated?.();
     },
   });
 
@@ -146,14 +162,25 @@ export function PremiumSubscriptionCard({
         </ul>
       </div>
 
-        <Button variant="hero" size="lg" className="mt-3 w-full" disabled={mut.isPending} onClick={() => {
+        <Button variant="hero" size="lg" className="mt-3 w-full" disabled={mut.isPending || hasBlockingPending} onClick={() => {
           if (currency === "USDT") {
             track("checkout_initiated", { plan: selected, source: "subscription", currency });
             onCryptoCheckout(selected);
           } else mut.mutate();
         }}>
-          {mut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : "🚀 Subscribe Now"}
+          {mut.isPending ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : hasBlockingPending ? (
+            "Payment verification in progress…"
+          ) : (
+            "🚀 Subscribe Now"
+          )}
         </Button>
+      {hasBlockingPending && (
+        <p className="mt-1.5 text-center text-[10px] font-semibold text-amber-400">
+          Your existing transfer is still being verified — please do not pay again.
+        </p>
+      )}
       <p className="mt-2 text-center text-[10px] text-muted-foreground">
         {FOOTER[currency]}
       </p>

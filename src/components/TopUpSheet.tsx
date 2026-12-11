@@ -1,9 +1,9 @@
-import { savePendingPayment } from "@/lib/pending-payment";
+import { clearPendingPayment, savePendingPayment } from "@/lib/pending-payment";
 import { track } from "@/lib/track";
 import { useEffect, useState } from "react";
 import { Loader2, Zap } from "lucide-react";
 import { toast } from "sonner";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,7 @@ import { registerTopUpHost, type TopUpRequest } from "@/lib/topup-sheet";
 export function TopUpSheet() {
   const [req, setReq] = useState<TopUpRequest | null>(null);
   const initFn = useServerFn(initTopup);
+  const qc = useQueryClient();
 
   useEffect(() => {
     registerTopUpHost((r) => setReq(r));
@@ -27,8 +28,18 @@ export function TopUpSheet() {
       return initFn({ data: { credits: MICRO_PACK.credits } });
     },
     onSuccess: (res) => {
-      savePendingPayment(res.reference);
-      window.location.href = res.authorization_url;
+      if (res.alreadyConfirmed) {
+        clearPendingPayment("topup");
+        void qc.invalidateQueries({ queryKey: ["profile", "me"] });
+        void qc.invalidateQueries({ queryKey: ["credit_transactions"] });
+        toast.success(res.credits ? `Top-up confirmed · +${res.credits} CR` : "Payment confirmed!");
+        setReq(null);
+        return;
+      }
+      if (res.authorization_url) {
+        savePendingPayment(res.reference, "topup");
+        window.location.href = res.authorization_url;
+      }
     },
     onError: (e) => {
       track("purchase_failed", { stage: "init" });

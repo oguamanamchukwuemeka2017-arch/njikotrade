@@ -4,8 +4,7 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { getRequest } from "@tanstack/react-start/server";
 
 /**
- * Checkout entry points. These are provider-agnostic: all provider specifics
- * live behind the adapter interface in src/lib/payments/.
+ * Checkout & recovery entry points. Provider specifics live in src/lib/payments/.
  */
 
 export const initTopup = createServerFn({ method: "POST" })
@@ -16,6 +15,9 @@ export const initTopup = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { getPack, USD_REF_PREFIX } = await import("@/lib/payments/packs");
     const { getActiveProvider, getProvider } = await import("@/lib/payments/registry.server");
+    const { createDefaultRecoveryDeps, findOrReconcileActiveIntent, recordPendingIntent } = await import(
+      "@/lib/payments/recovery.server"
+    );
 
     const { assertCurrencyEnabled } = await import("@/lib/payments/flags.server");
     await assertCurrencyEnabled(data.currency);
@@ -29,6 +31,30 @@ export const initTopup = createServerFn({ method: "POST" })
     const provider = isCrypto ? getProvider("crypto")! : isUsd ? getProvider("paystack")! : getActiveProvider();
     if (!provider.isConfigured()) throw new Error(`${provider.label} is not configured`);
 
+    const deps = createDefaultRecoveryDeps();
+    if (provider.id === "korapay") {
+      const existing = await findOrReconcileActiveIntent(deps, {
+        userId: context.userId,
+        provider: provider.id,
+        kind: "topup",
+      });
+      if (existing.confirmedNow) {
+        return {
+          provider: provider.id,
+          reference: existing.confirmedNow.intent?.reference ?? "",
+          alreadyConfirmed: true as const,
+          plan: existing.confirmedNow.plan,
+          credits: existing.confirmedNow.credits,
+          authorization_url: undefined,
+        };
+      }
+      if (existing.blockingIntent) {
+        throw new Error(
+          `You already have a pending payment (${existing.blockingIntent.reference}) awaiting confirmation. Do not pay again — wait a moment or check its status.`,
+        );
+      }
+    }
+
     const email = context.claims?.email || `user-${context.userId}@njikotrade.app`;
     const reference = isCrypto
       ? `ntcrypto_${context.userId}_${pack.credits}_${Date.now().toString(36)}`
@@ -36,11 +62,13 @@ export const initTopup = createServerFn({ method: "POST" })
 
     const req = getRequest();
     const origin = req ? new URL(req.url).origin : "";
+    const amount = isUsd ? pack.usd! : pack.naira;
+    const currency = isUsd ? "USD" : "NGN";
 
     const charge = await provider.createCharge({
       reference,
-      amount: isUsd ? pack.usd! : pack.naira,
-      currency: isUsd ? "USD" : "NGN",
+      amount,
+      currency,
       email,
       narration: `NjikoTrade ${pack.credits} credits`,
       redirectUrl: `${origin}/wallet?ref=${reference}`,
@@ -49,14 +77,26 @@ export const initTopup = createServerFn({ method: "POST" })
         user_id: context.userId,
         credits: String(pack.credits),
         naira: String(pack.naira),
-        currency: isUsd ? "USD" : "NGN",
+        currency,
       },
+    });
+
+    await recordPendingIntent(deps, {
+      reference: charge.reference,
+      user_id: context.userId,
+      provider: provider.id,
+      kind: "topup",
+      credits: pack.credits,
+      amount,
+      currency,
+      checkout_url: charge.checkoutUrl,
     });
 
     return {
       provider: provider.id,
       authorization_url: charge.checkoutUrl,
       reference: charge.reference,
+      alreadyConfirmed: false as const,
     };
   });
 
@@ -67,24 +107,43 @@ export const verifyTopup = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }) => {
     const { getActiveProvider, getProvider } = await import("@/lib/payments/registry.server");
-    const { creditFromTransaction } = await import("@/lib/payments/credit.server");
+    const { createDefaultRecoveryDeps, reconcileReference } = await import("@/lib/payments/recovery.server");
     const { USD_REF_PREFIX } = await import("@/lib/payments/packs");
 
-    const provider = data.reference.startsWith("ntcrypto_")
-      ? getProvider("crypto")!
+    const fallbackProvider = data.reference.startsWith("ntcrypto_")
+      ? getProvider("crypto")!.id
       : data.reference.startsWith(USD_REF_PREFIX)
-      ? getProvider("paystack")!
-      : getActiveProvider();
-    if (!provider.isConfigured()) throw new Error(`${provider.label} is not configured`);
+        ? getProvider("paystack")!.id
+        : getActiveProvider().id;
 
-    const tx = await provider.getTransactionStatus(data.reference);
-    const outcome = await creditFromTransaction(tx, { expectUserId: context.userId });
-    return outcome.credited
-      ? { credited: true as const, credits: outcome.credits, naira: outcome.naira, plan: outcome.plan, status: tx.rawStatus }
-      : { credited: false as const, status: tx.rawStatus || outcome.reason };
+    const res = await reconcileReference(createDefaultRecoveryDeps(), {
+      reference: data.reference,
+      userId: context.userId,
+      source: "verify",
+      bypassCooldown: true,
+      fallbackProvider,
+    });
+
+    if (res.status === "confirmed") {
+      return {
+        credited: true as const,
+        credits: res.credits ?? 0,
+        naira: res.naira ?? 0,
+        plan: res.plan,
+        status: res.rawStatus,
+        intentStatus: res.status,
+      };
+    }
+
+    return {
+      credited: false as const,
+      status: res.transientError ? "pending" : res.rawStatus,
+      intentStatus: res.status,
+      transient: Boolean(res.transientError),
+    };
   });
 
-/** Premium subscription checkout — always NGN via the local provider (Korapay). */
+/** Premium subscription checkout — NGN via Korapay, USD via Paystack, USDT via crypto. */
 export const initSubscription = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((data: { plan: "weekly" | "monthly" | "yearly"; currency?: "NGN" | "USD" | "USDT" }) =>
@@ -93,6 +152,9 @@ export const initSubscription = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { SUBSCRIPTION_PLANS, SUB_REF_PREFIX, USD_REF_PREFIX } = await import("@/lib/payments/packs");
     const { getActiveProvider, getProvider } = await import("@/lib/payments/registry.server");
+    const { createDefaultRecoveryDeps, findOrReconcileActiveIntent, recordPendingIntent } = await import(
+      "@/lib/payments/recovery.server"
+    );
     const plan = SUBSCRIPTION_PLANS[data.plan];
     const { assertCurrencyEnabled } = await import("@/lib/payments/flags.server");
     await assertCurrencyEnabled(data.currency);
@@ -101,35 +163,112 @@ export const initSubscription = createServerFn({ method: "POST" })
     // NGN → Korapay; USD → Paystack; USDT → crypto gateway.
     const provider = isCrypto ? getProvider("crypto")! : isUsd ? getProvider("paystack")! : getActiveProvider();
     if (!provider.isConfigured()) throw new Error(`${provider.label} is not configured`);
+
+    const deps = createDefaultRecoveryDeps();
+    if (provider.id === "korapay") {
+      const existing = await findOrReconcileActiveIntent(deps, {
+        userId: context.userId,
+        provider: provider.id,
+        kind: "subscription",
+      });
+      if (existing.confirmedNow) {
+        return {
+          provider: provider.id,
+          reference: existing.confirmedNow.intent?.reference ?? "",
+          alreadyConfirmed: true as const,
+          plan: existing.confirmedNow.plan ?? plan.name,
+          credits: existing.confirmedNow.credits ?? 0,
+          authorization_url: undefined,
+        };
+      }
+      if (existing.blockingIntent) {
+        throw new Error(
+          `You already have a payment awaiting confirmation (${existing.blockingIntent.reference}). Please wait for verification before paying again.`,
+        );
+      }
+    }
+
     const rand = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const reference = isCrypto
       ? `ntcrypto_${context.userId}_${plan.id}_${rand}`
       : `${isUsd ? USD_REF_PREFIX + "sub_" : SUB_REF_PREFIX}${context.userId.slice(0, 8)}_${rand}`;
     const req = getRequest();
     const origin = req ? new URL(req.url).origin : "";
+    const amount = isUsd ? plan.usd : plan.naira;
+    const currency = isUsd ? "USD" : "NGN";
+
     const charge = await provider.createCharge({
       reference,
-      amount: isUsd ? plan.usd : plan.naira,
-      currency: isUsd ? "USD" : "NGN",
+      amount,
+      currency,
       email: context.claims?.email || `user-${context.userId}@njikotrade.app`,
       narration: `NjikoTrade ${plan.name}`,
       redirectUrl: `${origin}/wallet?ref=${reference}`,
       notificationUrl: `${origin}/api/public/payments/${provider.id}`,
-      metadata: { user_id: context.userId, plan: plan.id, credits: "0", naira: String(plan.naira), currency: isUsd ? "USD" : "NGN" },
+      metadata: { user_id: context.userId, plan: plan.id, credits: "0", naira: String(plan.naira), currency },
     });
-    return { provider: provider.id, authorization_url: charge.checkoutUrl, reference: charge.reference };
+
+    await recordPendingIntent(deps, {
+      reference: charge.reference,
+      user_id: context.userId,
+      provider: provider.id,
+      kind: "subscription",
+      plan_id: plan.id,
+      credits: 0,
+      amount,
+      currency,
+      checkout_url: charge.checkoutUrl,
+    });
+
+    return {
+      provider: provider.id,
+      authorization_url: charge.checkoutUrl,
+      reference: charge.reference,
+      alreadyConfirmed: false as const,
+    };
+  });
+
+/** Reconcile all server-side pending/confirming payments for the signed-in user. */
+export const reconcilePendingPayments = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data?: { reference?: string | null; bypassCooldown?: boolean }) =>
+    z
+      .object({
+        reference: z.string().min(6).max(120).nullable().optional(),
+        bypassCooldown: z.boolean().optional(),
+      })
+      .optional()
+      .parse(data),
+  )
+  .handler(async ({ data, context }) => {
+    const { createDefaultRecoveryDeps, reconcileUserPayments } = await import("@/lib/payments/recovery.server");
+    const result = await reconcileUserPayments(createDefaultRecoveryDeps(), {
+      userId: context.userId,
+      explicitRef: data?.reference ?? null,
+      bypassCooldown: data?.bypassCooldown ?? false,
+    });
+    return {
+      activeIntents: result.activeIntents,
+      recentIntents: result.recentIntents,
+      confirmedNow: result.confirmedNow.map((c) => ({
+        reference: c.intent?.reference ?? "",
+        plan: c.plan,
+        credits: c.credits,
+      })),
+      transientError: result.transientError,
+    };
   });
 
 /** Which provider the checkout is currently wired to (for admin/UI labels). */
 export const getPaymentProviderInfo = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async () => {
-  const { getActiveProvider } = await import("@/lib/payments/registry.server");
-  const provider = getActiveProvider();
-  return {
-    id: provider.id,
-    label: provider.label,
-    configured: provider.isConfigured(),
-    webhookPath: `/api/public/payments/${provider.id}`,
-  };
-});
+    const { getActiveProvider } = await import("@/lib/payments/registry.server");
+    const provider = getActiveProvider();
+    return {
+      id: provider.id,
+      label: provider.label,
+      configured: provider.isConfigured(),
+      webhookPath: `/api/public/payments/${provider.id}`,
+    };
+  });

@@ -31,7 +31,8 @@ export async function creditFromTransaction(
     if (!plan || !userId || !tx.reference) return { credited: false, reason: "invalid_plan" };
     if (opts.expectUserId && opts.expectUserId !== userId) throw new Error("Reference does not belong to this account");
     const planUsd = tx.metadata.currency === "USD";
-    if (planUsd && tx.currency && tx.currency !== "USD") return { credited: false, reason: "currency_mismatch" };
+    const expectedCurrency = planUsd ? "USD" : "NGN";
+    if (tx.currency && tx.currency.toUpperCase() !== expectedCurrency) return { credited: false, reason: "currency_mismatch" };
     const due = planUsd ? plan.usd : plan.naira;
     if (tx.amount !== null && Math.round(tx.amount * 100) < Math.round(due * 100)) return { credited: false, reason: "amount_mismatch" };
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
@@ -56,7 +57,8 @@ export async function creditFromTransaction(
   if (!pack) return { credited: false, reason: "unknown_pack" };
   const isUsd = tx.metadata.currency === "USD";
   if (isUsd && pack.usd == null) return { credited: false, reason: "unknown_pack" };
-  if (isUsd && tx.currency && tx.currency !== "USD") return { credited: false, reason: "currency_mismatch" };
+  const expectedCurrency = isUsd ? "USD" : "NGN";
+  if (tx.currency && tx.currency.toUpperCase() !== expectedCurrency) return { credited: false, reason: "currency_mismatch" };
   const expected = isUsd ? pack.usd! : pack.naira;
   if (tx.amount !== null && Math.round(tx.amount * 100) < Math.round(expected * 100)) {
     console.error("payment underpaid", { reference: tx.reference, paid: tx.amount, expected });

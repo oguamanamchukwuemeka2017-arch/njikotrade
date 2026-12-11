@@ -1,4 +1,12 @@
-import { savePendingPayment, readPendingPayment, clearPendingPayment, isFinalFailure } from "@/lib/pending-payment";
+import {
+  savePendingPayment,
+  readAllPendingPayments,
+  clearPendingPayment,
+  isFinalFailure,
+  describePaymentIntent,
+  pendingVerificationLabel,
+  type PaymentIntentSummary,
+} from "@/lib/pending-payment";
 import { track } from "@/lib/track";
 import { createFileRoute, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
@@ -12,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { CryptoSubscriptionCheckout } from "@/components/CryptoSubscriptionCheckout";
 import { supabase } from "@/integrations/supabase/client";
 import { useMyProfile, useSession } from "@/lib/session";
-import { verifyTopup } from "@/lib/payments.functions";
+import { verifyTopup, reconcilePendingPayments } from "@/lib/payments.functions";
 import { type PlanId } from "@/lib/payments/packs";
 import { useWalletCurrency } from "@/lib/currency";
 import { ShareReferralButton } from "@/components/ShareReferralButton";
@@ -54,6 +62,10 @@ function WalletPage() {
   const [cryptoCheckout, setCryptoCheckout] = useState<PlanId | null>(null);
 
   const verifyFn = useServerFn(verifyTopup);
+  const reconcileFn = useServerFn(reconcilePendingPayments);
+  const [intents, setIntents] = useState<PaymentIntentSummary[]>([]);
+  const [dismissedRefs, setDismissedRefs] = useState<Record<string, boolean>>({});
+  const [checkingPending, setCheckingPending] = useState(false);
 
   const txQ = useQuery({
     queryKey: ["credit_transactions", session?.user.id],
@@ -74,63 +86,155 @@ function WalletPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.user.id]);
 
-  // Pending checkout: taken from the return URL or remembered locally when the
-  // user left for a bank transfer. Polled every 4s until credited or failed.
+  // Server-backed payment recovery: runs automatically whenever the customer opens
+  // Wallet (even hours later or with cleared localStorage) and also handles return ?ref= polling.
   const [verifying, setVerifying] = useState(false);
-  const verifyMut = { isPending: verifying };
+  const [verifyingRef, setVerifyingRef] = useState<string | null>(null);
+  const [checkingRef, setCheckingRef] = useState<string | null>(null);
+  const verifyMut = { isPending: verifying || checkingPending };
+  const refreshWalletData = () => {
+    void qc.invalidateQueries({ queryKey: ["profile", "me"] });
+    void qc.invalidateQueries({ queryKey: ["credit_transactions"] });
+  };
+
+  const runReconcile = async (opts: { explicitRef?: string | null; bypassCooldown?: boolean; showToast?: boolean } = {}) => {
+    if (!session) return null;
+    setCheckingPending(true);
+    setCheckingRef(opts.explicitRef ?? null);
+    try {
+      const res = await reconcileFn({
+        data: {
+          reference: opts.explicitRef ?? null,
+          bypassCooldown: opts.bypassCooldown ?? false,
+        },
+      });
+      const recentIntents = (res.recentIntents ?? []) as PaymentIntentSummary[];
+      setIntents(recentIntents);
+      for (const intent of recentIntents) {
+        if (intent.status === "confirmed" || intent.status === "failed" || intent.status === "expired") {
+          clearPendingPayment(intent.reference);
+        }
+      }
+      if ((res.confirmedNow ?? []).length > 0) {
+        for (const c of res.confirmedNow) {
+          if (c.reference) clearPendingPayment(c.reference);
+          toast.success(c.plan ? `${c.plan} activated` : c.credits ? `Top-up successful · +${c.credits} CR` : "Payment confirmed");
+        }
+        refreshWalletData();
+      } else if (opts.showToast) {
+        const stillPending = (res.activeIntents ?? []).length > 0;
+        toast.message(
+          res.transientError
+            ? "Korapay check temporarily delayed — your payment is safe and we will retry automatically."
+            : stillPending
+              ? "Still awaiting bank confirmation from Korapay — please do not pay again."
+              : "Payment status updated.",
+        );
+      }
+      return res;
+    } catch {
+      if (opts.showToast) {
+        toast.message("Could not reach Korapay right now — we will retry automatically.");
+      }
+      return null;
+    } finally {
+      setCheckingPending(false);
+      setCheckingRef(null);
+    }
+  };
+
   useEffect(() => {
     if (!session) return;
-    const reference = ref || readPendingPayment();
+    const initialHints = readAllPendingPayments();
+    const explicitRef = ref || initialHints.subscription || initialHints.topup || null;
     if (ref) navigate({ to: "/wallet", search: {}, replace: true });
-    if (!reference) return;
-    savePendingPayment(reference);
+
     let stopped = false;
     let tries = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = () => {
-      qc.invalidateQueries({ queryKey: ["profile", "me"] });
-      qc.invalidateQueries({ queryKey: ["credit_transactions"] });
-    };
-    const finish = () => { stopped = true; clearPendingPayment(); setVerifying(false); };
-    const tick = async () => {
+
+    void runReconcile({ explicitRef, bypassCooldown: !!ref }).then((res) => {
       if (stopped) return;
-      tries += 1;
-      try {
-        const res = await verifyFn({ data: { reference } });
-        if (stopped) return;
-        if (res.credited) {
-          track("purchase_completed", { reference, credits: res.credits });
-          toast.success(res.plan ? `${res.plan} activated` : `Top-up successful · +${res.credits} CR`);
-          refresh();
-          return finish();
-        }
-        if (/success|complete|paid|finished|already/i.test(String(res.status))) {
-          refresh(); // already credited (e.g. by the webhook)
-          return finish();
-        }
-        if (isFinalFailure(res.status)) {
-          track("purchase_failed", { reference, status: res.status });
-          toast.error(`Payment ${res.status}`);
-          return finish();
-        }
-      } catch {
-        /* transient — keep polling */
-      }
-      if (tries >= 45) {
-        setVerifying(false);
+      const remainingHints = readAllPendingPayments();
+      const activeList = (res?.activeIntents ?? []) as PaymentIntentSummary[];
+      const recentList = (res?.recentIntents ?? []) as PaymentIntentSummary[];
+      const urlIntent = ref ? recentList.find((i) => i.reference === ref) : undefined;
+      const urlSettled = Boolean(
+        urlIntent && (urlIntent.status === "confirmed" || urlIntent.status === "failed" || urlIntent.status === "expired"),
+      );
+      const activeHintRef =
+        (remainingHints.subscription && activeList.some((i) => i.reference === remainingHints.subscription)
+          ? remainingHints.subscription
+          : null) ??
+        (remainingHints.topup && activeList.some((i) => i.reference === remainingHints.topup)
+          ? remainingHints.topup
+          : null) ??
+        remainingHints.subscription ??
+        remainingHints.topup;
+      const targetRef =
+        (ref && !urlSettled ? ref : null) ||
+        activeHintRef ||
+        (ref && !urlSettled ? activeList.find((i) => i.provider === "korapay")?.reference : null);
+      if (!targetRef) return;
+      if (!ref && !remainingHints.subscription && !remainingHints.topup) return; // Avoid background polling loop when user simply revisited hours later; banner + Check button stay visible.
+
+      savePendingPayment(targetRef);
+      const finish = () => {
         stopped = true;
-        if (reference.startsWith("ntcrypto_")) {
-          toast.message("Crypto payment pending — credits arrive automatically once confirmed on-chain.");
-        } else {
-          toast.message("Still waiting for your bank — we'll keep checking next time you open Wallet.");
+        clearPendingPayment(targetRef);
+        setVerifying(false);
+        setVerifyingRef(null);
+        void runReconcile({ bypassCooldown: false });
+      };
+      const tick = async () => {
+        if (stopped) return;
+        tries += 1;
+        try {
+          const v = await verifyFn({ data: { reference: targetRef } });
+          if (stopped) return;
+          if (v.credited) {
+            track("purchase_completed", { reference: targetRef, credits: v.credits });
+            toast.success(v.plan ? `${v.plan} activated` : `Top-up successful · +${v.credits} CR`);
+            refreshWalletData();
+            return finish();
+          }
+          if (/success|complete|paid|finished|already/i.test(String(v.status))) {
+            refreshWalletData();
+            return finish();
+          }
+          if (!v.transient && (isFinalFailure(v.status) || v.intentStatus === "failed" || v.intentStatus === "expired")) {
+            track("purchase_failed", { reference: targetRef, status: v.status });
+            toast.error(`Payment ${v.status}`);
+            return finish();
+          }
+        } catch {
+          /* transient — keep polling */
         }
-        return;
-      }
+        if (tries >= 45) {
+          setVerifying(false);
+          setVerifyingRef(null);
+          stopped = true;
+          void runReconcile({ bypassCooldown: false });
+          if (targetRef.startsWith("ntcrypto_")) {
+            toast.message("Crypto payment pending — credits arrive automatically once confirmed on-chain.");
+          } else {
+            toast.message("Still waiting for your bank — your payment reference is saved safely on your account.");
+          }
+          return;
+        }
+        timer = setTimeout(tick, 4000);
+      };
+      setVerifyingRef(targetRef);
+      setVerifying(true);
       timer = setTimeout(tick, 4000);
+    });
+
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      setVerifying(false);
+      setVerifyingRef(null);
     };
-    setVerifying(true);
-    void tick();
-    return () => { stopped = true; if (timer) clearTimeout(timer); setVerifying(false); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ref, session?.user.id]);
 
@@ -180,6 +284,29 @@ function WalletPage() {
   const winRate = Number(profile.win_rate);
   const creatorEligibility = manualSignalEligibility(profile);
   const transactions = txQ.data ?? [];
+  const activePendingIntent =
+    intents.find((i) => i.kind === "subscription" && (i.status === "pending" || i.status === "confirming")) ?? null;
+  const activeTopupIntent =
+    intents.find((i) => i.kind !== "subscription" && (i.status === "pending" || i.status === "confirming")) ?? null;
+  const pendingHints = readAllPendingPayments();
+  const explicitVerifyRef = verifyingRef ?? checkingRef ?? ref ?? null;
+  const explicitVerifyIntent = explicitVerifyRef
+    ? intents.find((i) => i.reference === explicitVerifyRef) ?? null
+    : null;
+  const activeVerificationTarget =
+    explicitVerifyIntent ??
+    explicitVerifyRef ??
+    (pendingHints.topup || pendingHints.subscription
+      ? pendingHints
+      : activePendingIntent && activeTopupIntent
+        ? "mixed"
+        : activePendingIntent ?? activeTopupIntent);
+  const verificationLabel = pendingVerificationLabel(activeVerificationTarget);
+  const visibleIntents = intents.filter((i) => {
+    if (i.status === "pending" || i.status === "confirming") return true;
+    if (dismissedRefs[i.reference]) return false;
+    return Date.now() - Date.parse(i.created_at) <= 24 * 60 * 60 * 1000;
+  }).slice(0, 3);
 
   return (
     <AppShell title="Wallet" subtitle="Credits fuel scans, unlocks, and creator rewards.">
@@ -217,10 +344,55 @@ function WalletPage() {
         <div className="mt-1 text-[10px] opacity-80">Referral credits are scan-only — not withdrawable.</div>
         {verifyMut.isPending && (
           <div className="mt-3 flex items-center gap-2 text-[11px] opacity-90">
-            <Loader2 className="h-3 w-3 animate-spin" /> Verifying top-up…
+            <Loader2 className="h-3 w-3 animate-spin" /> {verificationLabel}
           </div>
         )}
       </div>
+
+      {visibleIntents.map((intent) => {
+        const info = describePaymentIntent(intent);
+        const isPending = info.tone === "pending";
+        const toneClasses =
+          info.tone === "confirmed"
+            ? "border-success/40 bg-success/10 text-foreground"
+            : info.tone === "failed" || info.tone === "expired"
+              ? "border-destructive/40 bg-destructive/10 text-foreground"
+              : "border-amber-500/40 bg-amber-500/10 text-foreground";
+        return (
+          <div key={intent.reference} className={cn("mt-3 rounded-2xl border p-4", toneClasses)}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-sm font-bold">{info.title}</div>
+                <div className="mt-1 text-xs text-muted-foreground">{info.detail}</div>
+                <div className="mt-1.5 text-[10px] text-muted-foreground">
+                  Ref: <span className="font-mono">{intent.reference}</span> · Started{" "}
+                  {new Date(intent.created_at).toLocaleString()}
+                </div>
+              </div>
+              {isPending ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={checkingPending}
+                  onClick={() => void runReconcile({ explicitRef: intent.reference, bypassCooldown: true, showToast: true })}
+                  className="shrink-0"
+                >
+                  {checkingPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Check status"}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setDismissedRefs((prev) => ({ ...prev, [intent.reference]: true }))}
+                  className="shrink-0 text-xs text-muted-foreground"
+                >
+                  Dismiss
+                </Button>
+              )}
+            </div>
+          </div>
+        );
+      })}
 
       <PremiumSubscriptionCard
         className="mt-3"
@@ -230,6 +402,8 @@ function WalletPage() {
         currency={currency}
         onCurrencyChange={setCurrency}
         onCryptoCheckout={setCryptoCheckout}
+        pendingPayment={activePendingIntent}
+        onPaymentUpdated={() => void runReconcile({ bypassCooldown: false })}
       />
 
       <FollowEarnCard className="mt-3" />

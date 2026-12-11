@@ -30,6 +30,7 @@ import { Route as ApiPublicKorapayWebhookRouteImport } from './routes/api/public
 import { Route as ApiPublicHooksCleanupScanImagesRouteImport } from './routes/api/public/hooks/cleanup-scan-images'
 import { Route as ApiPublicPaymentsProviderRouteImport } from './routes/api/public/payments/$provider'
 import { Route as ApiPublicPaymentsBlockbeeRouteImport } from './routes/api/public/payments/blockbee'
+import { Route as ApiPublicPaymentsReconcileRouteImport } from './routes/api/public/payments/reconcile'
 import { Route as ApiPublicPushDispatchRouteImport } from './routes/api/public/push/dispatch'
 import { Route as ApiPublicPushEngagementRouteImport } from './routes/api/public/push/engagement'
 import { Route as ApiPublicSocialYoutubeCallbackRouteImport } from './routes/api/public/social/youtube-callback'
@@ -143,6 +144,12 @@ const ApiPublicPaymentsBlockbeeRoute =
     path: '/api/public/payments/blockbee',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiPublicPaymentsReconcileRoute =
+  ApiPublicPaymentsReconcileRouteImport.update({
+    id: '/api/public/payments/reconcile',
+    path: '/api/public/payments/reconcile',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiPublicPushDispatchRoute = ApiPublicPushDispatchRouteImport.update({
   id: '/api/public/push/dispatch',
   path: '/api/public/push/dispatch',
@@ -182,6 +189,7 @@ export interface FileRoutesByFullPath {
   '/api/public/hooks/cleanup-scan-images': typeof ApiPublicHooksCleanupScanImagesRoute
   '/api/public/payments/$provider': typeof ApiPublicPaymentsProviderRoute
   '/api/public/payments/blockbee': typeof ApiPublicPaymentsBlockbeeRoute
+  '/api/public/payments/reconcile': typeof ApiPublicPaymentsReconcileRoute
   '/api/public/push/dispatch': typeof ApiPublicPushDispatchRoute
   '/api/public/push/engagement': typeof ApiPublicPushEngagementRoute
   '/api/public/social/youtube-callback': typeof ApiPublicSocialYoutubeCallbackRoute
@@ -208,6 +216,7 @@ export interface FileRoutesByTo {
   '/api/public/hooks/cleanup-scan-images': typeof ApiPublicHooksCleanupScanImagesRoute
   '/api/public/payments/$provider': typeof ApiPublicPaymentsProviderRoute
   '/api/public/payments/blockbee': typeof ApiPublicPaymentsBlockbeeRoute
+  '/api/public/payments/reconcile': typeof ApiPublicPaymentsReconcileRoute
   '/api/public/push/dispatch': typeof ApiPublicPushDispatchRoute
   '/api/public/push/engagement': typeof ApiPublicPushEngagementRoute
   '/api/public/social/youtube-callback': typeof ApiPublicSocialYoutubeCallbackRoute
@@ -235,6 +244,7 @@ export interface FileRoutesById {
   '/api/public/hooks/cleanup-scan-images': typeof ApiPublicHooksCleanupScanImagesRoute
   '/api/public/payments/$provider': typeof ApiPublicPaymentsProviderRoute
   '/api/public/payments/blockbee': typeof ApiPublicPaymentsBlockbeeRoute
+  '/api/public/payments/reconcile': typeof ApiPublicPaymentsReconcileRoute
   '/api/public/push/dispatch': typeof ApiPublicPushDispatchRoute
   '/api/public/push/engagement': typeof ApiPublicPushEngagementRoute
   '/api/public/social/youtube-callback': typeof ApiPublicSocialYoutubeCallbackRoute
@@ -263,6 +273,7 @@ export interface FileRouteTypes {
     | '/api/public/hooks/cleanup-scan-images'
     | '/api/public/payments/$provider'
     | '/api/public/payments/blockbee'
+    | '/api/public/payments/reconcile'
     | '/api/public/push/dispatch'
     | '/api/public/push/engagement'
     | '/api/public/social/youtube-callback'
@@ -289,6 +300,7 @@ export interface FileRouteTypes {
     | '/api/public/hooks/cleanup-scan-images'
     | '/api/public/payments/$provider'
     | '/api/public/payments/blockbee'
+    | '/api/public/payments/reconcile'
     | '/api/public/push/dispatch'
     | '/api/public/push/engagement'
     | '/api/public/social/youtube-callback'
@@ -315,6 +327,7 @@ export interface FileRouteTypes {
     | '/api/public/hooks/cleanup-scan-images'
     | '/api/public/payments/$provider'
     | '/api/public/payments/blockbee'
+    | '/api/public/payments/reconcile'
     | '/api/public/push/dispatch'
     | '/api/public/push/engagement'
     | '/api/public/social/youtube-callback'
@@ -342,6 +355,7 @@ export interface RootRouteChildren {
   ApiPublicHooksCleanupScanImagesRoute: typeof ApiPublicHooksCleanupScanImagesRoute
   ApiPublicPaymentsProviderRoute: typeof ApiPublicPaymentsProviderRoute
   ApiPublicPaymentsBlockbeeRoute: typeof ApiPublicPaymentsBlockbeeRoute
+  ApiPublicPaymentsReconcileRoute: typeof ApiPublicPaymentsReconcileRoute
   ApiPublicPushDispatchRoute: typeof ApiPublicPushDispatchRoute
   ApiPublicPushEngagementRoute: typeof ApiPublicPushEngagementRoute
   ApiPublicSocialYoutubeCallbackRoute: typeof ApiPublicSocialYoutubeCallbackRoute
@@ -496,6 +510,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPublicPaymentsBlockbeeRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/public/payments/reconcile': {
+      id: '/api/public/payments/reconcile'
+      path: '/api/public/payments/reconcile'
+      fullPath: '/api/public/payments/reconcile'
+      preLoaderRoute: typeof ApiPublicPaymentsReconcileRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/public/push/dispatch': {
       id: '/api/public/push/dispatch'
       path: '/api/public/push/dispatch'
@@ -543,6 +564,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPublicHooksCleanupScanImagesRoute: ApiPublicHooksCleanupScanImagesRoute,
   ApiPublicPaymentsProviderRoute: ApiPublicPaymentsProviderRoute,
   ApiPublicPaymentsBlockbeeRoute: ApiPublicPaymentsBlockbeeRoute,
+  ApiPublicPaymentsReconcileRoute: ApiPublicPaymentsReconcileRoute,
   ApiPublicPushDispatchRoute: ApiPublicPushDispatchRoute,
   ApiPublicPushEngagementRoute: ApiPublicPushEngagementRoute,
   ApiPublicSocialYoutubeCallbackRoute: ApiPublicSocialYoutubeCallbackRoute,

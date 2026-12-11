@@ -415,6 +415,75 @@ export type Database = {
         }
         Relationships: []
       }
+      payment_intents: {
+        Row: {
+          amount: number
+          attempt_count: number
+          checkout_url: string | null
+          confirmed_at: string | null
+          created_at: string
+          credits: number | null
+          currency: string
+          expires_at: string
+          id: string
+          kind: string
+          last_checked_at: string | null
+          last_error: string | null
+          next_retry_at: string | null
+          plan_id: string | null
+          provider: string
+          provider_status: string | null
+          reference: string
+          status: string
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          amount: number
+          attempt_count?: number
+          checkout_url?: string | null
+          confirmed_at?: string | null
+          created_at?: string
+          credits?: number | null
+          currency?: string
+          expires_at?: string
+          id?: string
+          kind: string
+          last_checked_at?: string | null
+          last_error?: string | null
+          next_retry_at?: string | null
+          plan_id?: string | null
+          provider?: string
+          provider_status?: string | null
+          reference: string
+          status?: string
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          amount?: number
+          attempt_count?: number
+          checkout_url?: string | null
+          confirmed_at?: string | null
+          created_at?: string
+          credits?: number | null
+          currency?: string
+          expires_at?: string
+          id?: string
+          kind?: string
+          last_checked_at?: string | null
+          last_error?: string | null
+          next_retry_at?: string | null
+          plan_id?: string | null
+          provider?: string
+          provider_status?: string | null
+          reference?: string
+          status?: string
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       payment_provider_config: {
         Row: {
           created_at: string

@@ -102,10 +102,21 @@ export const Route = createFileRoute("/api/public/push/dispatch")({
           engagement = { error: err instanceof Error ? err.message : "engagement failed" };
         }
 
+        let paymentReconcile: unknown = { skipped: true };
+        try {
+          const { createDefaultRecoveryDeps, reconcileDuePendingPayments } = await import(
+            "@/lib/payments/recovery.server"
+          );
+          paymentReconcile = await reconcileDuePendingPayments(createDefaultRecoveryDeps(), { limit: 15 });
+        } catch (err) {
+          paymentReconcile = { error: err instanceof Error ? err.message : "reconcile failed" };
+        }
+
         return Response.json({
           processed: (due?.length ?? 0) + (rechecks?.length ?? 0),
           delivered,
           engagement,
+          paymentReconcile,
         });
       },
     },
