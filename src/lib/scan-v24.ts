@@ -15,6 +15,12 @@
  *   take_profit = tp2 (primary target); tp1/tp3 are scan-view detail only.
  */
 
+import {
+  derivePendingRewardRatio,
+  isNonActionableScanResult,
+  parseRewardRatio,
+} from "@/lib/result-display";
+
 const num = (v: any): number | null => {
   const n = typeof v === "string" ? Number(v.replace(/[^0-9.\-]/g, "")) : v;
   return typeof n === "number" && Number.isFinite(n) ? n : null;
@@ -100,6 +106,22 @@ export function normalizeV24<T extends Record<string, any>>(raw: T): T {
     consumed.add("execution");
   }
 
+  const nonActionable = isNonActionableScanResult(out);
+  if (nonActionable) {
+    if ("risk_reward_ratio" in out && parseRewardRatio(out.risk_reward_ratio) !== null) {
+      out.risk_reward_ratio = null;
+    }
+  } else {
+    const normalizedRr =
+      parseRewardRatio(out.risk_reward_ratio) ??
+      parseRewardRatio(out.risk_to_reward) ??
+      parseRewardRatio(ex?.risk_to_reward) ??
+      parseRewardRatio(ex?.risk_reward_ratio);
+    if (normalizedRr !== null) {
+      out.risk_reward_ratio = normalizedRr;
+    }
+  }
+
   // --- compatibility bridge for feed card + settlement ----------------------
   const zLow = num(out.entry_zone_low);
   const zHigh = num(out.entry_zone_high);
@@ -113,7 +135,7 @@ export function normalizeV24<T extends Record<string, any>>(raw: T): T {
   }
 
   // Derive R:R from the bridged levels when the prompt didn't state one.
-  if (isEmpty(out.risk_reward_ratio)) {
+  if (!nonActionable && parseRewardRatio(out.risk_reward_ratio) === null) {
     const e = num(out.entry);
     const s = num(out.stop_loss);
     const t = num(out.take_profit);
@@ -180,6 +202,11 @@ export function normalizeV24<T extends Record<string, any>>(raw: T): T {
         out.pending_note = out.signal_reasoning;
       }
     }
+  }
+
+  if (!nonActionable && parseRewardRatio(out.risk_reward_ratio) === null) {
+    const pendingRr = derivePendingRewardRatio(out);
+    if (pendingRr !== null) out.risk_reward_ratio = pendingRr;
   }
 
 

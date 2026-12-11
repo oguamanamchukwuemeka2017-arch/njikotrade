@@ -57,7 +57,15 @@ import { prepareChartImage } from "@/lib/image-prep";
 import { latestEntryLine } from "@/lib/latest-entry";
 import { binaryClock, checkBackAt, hasOtcFlag, pendingValidUntil } from "@/lib/scan-timers";
 import { BinaryClockCard, CheckBackCard, OtcFeedBanner, PendingValidUntilCard } from "@/components/ScanTimingCards";
-import { hasResultValue, resultValue, resultNumber, resultRewardRatio, showPendingResult } from "@/lib/result-display";
+import {
+  hasResultValue,
+  resultValue,
+  resultNumber,
+  resultRewardRatio,
+  resolveDisplayRewardRatio,
+  resolveRiskAssessmentText,
+  showPendingResult,
+} from "@/lib/result-display";
 import { uploadChartImage } from "@/lib/chart-storage";
 import { DynamicScanFields } from "@/components/DynamicScanFields";
 import {
@@ -1264,7 +1272,7 @@ function FreeScanResultSection({
   );
 }
 
-function ScanResultView({
+export function ScanResultView({
   tradeId,
   data,
   isPropFirm,
@@ -1455,10 +1463,8 @@ function ScanResultView({
       )}
 
       <div className="grid grid-cols-2 gap-2">
-        <StatCard label="Risk : Reward" preserveEmpty value={resultRewardRatio(
-          Object.prototype.hasOwnProperty.call(data, "risk_to_reward")
-            ? (data as any).risk_to_reward : data?.risk_reward_ratio)} />
-        <StatCard label="Risk assessment" value={data?.risk_assessment || "—"} />
+        <StatCard label="Risk : Reward" preserveEmpty value={resultRewardRatio(resolveDisplayRewardRatio(data))} />
+        <StatCard label="Risk assessment" preserveEmpty value={resolveRiskAssessmentText(data?.risk_assessment)} />
       </div>
 
       {hasLevels ? (

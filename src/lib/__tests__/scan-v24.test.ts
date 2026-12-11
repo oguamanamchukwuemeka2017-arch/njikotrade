@@ -86,4 +86,61 @@ describe("pending order derivation", () => {
     const out = normalizeV24({ trade_bias: "WAIT" } as any) as any;
     expect(out.pending_order_type).toBeUndefined();
   });
+
+  it("normalizes numeric and string execution.risk_to_reward onto risk_reward_ratio", () => {
+    const numOut = normalizeV24({
+      rationale: { verdict: "PENDING ORDER", confidence_pct: 74 },
+      execution: { risk_to_reward: 2.4 },
+      pending_order: { order_type: "BUY LIMIT", trigger_price: 3340, stop_loss: 3330, take_profit: 3364 },
+    } as any) as any;
+    expect(numOut.risk_reward_ratio).toBe(2.4);
+
+    const strOut = normalizeV24({
+      rationale: { verdict: "SELL", confidence_pct: 70 },
+      risk_reward_ratio: null,
+      execution: { risk_to_reward: "1:2.2" },
+    } as any) as any;
+    expect(strOut.risk_reward_ratio).toBe(2.2);
+  });
+
+  it("derives risk_reward_ratio from pending_order when execution has no levels or R:R", () => {
+    const out = normalizeV24({
+      rationale: { verdict: "PENDING ORDER", confidence_pct: 75 },
+      execution: { risk_to_reward: null },
+      pending_order: {
+        order_type: "SELL LIMIT",
+        trigger_price: 3360,
+        stop_loss: 3370,
+        take_profit: 3335,
+      },
+    } as any) as any;
+    expect(out.pending_order_type).toBe("SELL LIMIT");
+    expect(out.risk_reward_ratio).toBe(2.5);
+  });
+
+  it("never derives R:R on WAIT or CONDITIONAL even when pre-planned order prices are present", () => {
+    const waitOut = normalizeV24({
+      rationale: { verdict: "WAIT", confidence_pct: 45 },
+      execution: { risk_to_reward: 2.4 },
+      pending_order: {
+        order_type: "BUY LIMIT",
+        trigger_price: 3340,
+        stop_loss: 3330,
+        take_profit: 3365,
+      },
+    } as any) as any;
+    expect(waitOut.risk_reward_ratio).toBeUndefined();
+
+    const condOut = normalizeV24({
+      trade_bias: "CONDITIONAL",
+      risk_reward_ratio: 2.1,
+      pending_order: {
+        order_type: "SELL STOP",
+        trigger_price: 100,
+        stop_loss: 110,
+        take_profit: 75,
+      },
+    } as any) as any;
+    expect(condOut.risk_reward_ratio).toBeNull();
+  });
 });

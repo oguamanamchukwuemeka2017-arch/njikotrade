@@ -31,6 +31,11 @@ import type { AnalyzeInputT } from "@/lib/scan-schemas";
 import { tryParseJson } from "@/lib/json-utils";
 import { geminiChat, GRADING_MODELS } from "@/lib/gemini-fetch.server";
 import { dailyLoggedLoss, scanTimeLocal } from "@/lib/scan-prompt-input";
+import {
+  derivePendingRewardRatio,
+  isNonActionableScanResult,
+  parseRewardRatio,
+} from "@/lib/result-display";
 import { repairScanSafety, safetyKeepsFullCharge } from "@/lib/scan-safety";
 
 
@@ -690,10 +695,8 @@ export async function runAnalysis(
           ? (parsed as any).pending_note.trim()
           : null)
       : null;
-    if (typeof parsed.risk_reward_ratio === "string") {
-      const m = parsed.risk_reward_ratio.match(/1\s*:\s*([0-9.]+)/);
-      const rr = m ? Number(m[1]) : Number(parsed.risk_reward_ratio);
-      parsed.risk_reward_ratio = Number.isFinite(rr) && rr > 0 ? rr : undefined;
+    if (parsed.risk_reward_ratio !== undefined) {
+      parsed.risk_reward_ratio = parseRewardRatio(parsed.risk_reward_ratio) ?? undefined;
     }
     if (parsed.hard_block_triggered && !parsed.invalidation_triggered) {
       parsed.invalidation_triggered = true;
@@ -748,6 +751,16 @@ export async function runAnalysis(
         for (const gate of gates) gate.pass = gate.pass === true || gate.passed === true;
         parsed.gates_total = gates.length;
         parsed.gates_passed = gates.filter(g => g.pass).length;
+      }
+      if (safetyDowngraded || isNonActionableScanResult(parsed)) {
+        parsed.risk_reward_ratio = undefined;
+      } else {
+        const rr =
+          parseRewardRatio(parsed.risk_reward_ratio) ??
+          parseRewardRatio((parsed as any).risk_to_reward) ??
+          parseRewardRatio((parsed as any).execution?.risk_to_reward) ??
+          (parsed.pending_order_type ? derivePendingRewardRatio(parsed) : null);
+        if (rr !== null) parsed.risk_reward_ratio = rr;
       }
       if (!safetyDowngraded && !parsed.pending_order_type && typeof parsed.entry === "number" &&
           typeof parsed.stop_loss === "number" && typeof (parsed.tp2 ?? parsed.take_profit) === "number") {
