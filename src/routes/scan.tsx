@@ -1372,6 +1372,7 @@ export function ScanResultView({
   const latestEntry = sample ? null : latestEntryLine({ bias: data.trade_bias, pending: !!pendingType,
     scannedAt, entry: data.entry, stop: data.stop_loss, tp2: data.tp2 ?? data.take_profit });
   const safetyReason = data.invalidation_reason?.startsWith("Safety check:") ? data.invalidation_reason : null;
+  const riskAssessment = resolveRiskAssessmentText(data?.risk_assessment);
   // Code-computed clocks (never AI text): detected timeframe wins over the selected one.
   const detectedTf = (data as any)?.detected_timeframe ?? timeframe;
   const [pendingExpired, setPendingExpired] = useState(false);
@@ -1462,9 +1463,9 @@ export function ScanResultView({
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-2">
+      <div className={cn("grid gap-2", riskAssessment ? "grid-cols-2" : "grid-cols-1")}>
         <StatCard label="Risk : Reward" preserveEmpty value={resultRewardRatio(resolveDisplayRewardRatio(data))} />
-        <StatCard label="Risk assessment" preserveEmpty value={resolveRiskAssessmentText(data?.risk_assessment)} />
+        {riskAssessment && <StatCard label="Risk assessment" value={riskAssessment} />}
       </div>
 
       {hasLevels ? (

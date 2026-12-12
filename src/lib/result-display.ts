@@ -1,7 +1,6 @@
 import { isActionableBias } from "@/lib/scan-shared";
 
 /** Presentation-only guards; never mutate scan data or sizing inputs. */
-export const MISSING_RISK_ASSESSMENT_LABEL = "Not provided by analysis";
 
 export function hasResultValue(value: unknown): boolean {
   if (value == null) return false;
@@ -124,7 +123,9 @@ export function resolveDisplayRewardRatio(data: Record<string, any> | null | und
   );
 }
 
-/** Returns verbatim risk assessment when present, otherwise a transparent missing label. */
-export function resolveRiskAssessmentText(value: unknown): string {
-  return hasResultValue(value) ? String(value).trim() : MISSING_RISK_ASSESSMENT_LABEL;
+/** Returns valid assessment text when supplied, otherwise null so UI hides the card. */
+export function resolveRiskAssessmentText(value: unknown): string | null {
+  if (typeof value !== "string" || !hasResultValue(value)) return null;
+  const trimmed = value.trim();
+  return /^(-|n\/a)$/i.test(trimmed) ? null : trimmed;
 }

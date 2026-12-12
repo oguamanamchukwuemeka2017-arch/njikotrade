@@ -87,7 +87,7 @@ vi.mock("@/components/DynamicScanFields", () => ({
 import { ScanResultView } from "@/routes/scan";
 
 describe("ScanResultView risk cards", () => {
-  it("renders nested string execution.risk_to_reward and keeps Risk assessment visible with fallback", () => {
+  it("renders nested string execution.risk_to_reward and hides Risk assessment when missing", () => {
     const html = renderToStaticMarkup(
       React.createElement(ScanResultView, {
         tradeId: "t-1",
@@ -109,8 +109,35 @@ describe("ScanResultView risk cards", () => {
 
     expect(html).toContain("Risk : Reward");
     expect(html).toContain("1:2.20");
-    expect(html).toContain("Risk assessment");
-    expect(html).toContain("Not provided by analysis");
+    expect(html).not.toContain("Risk assessment");
+    expect(html).not.toContain("Not provided by analysis");
+  });
+
+  it("hides Risk assessment when null, empty, or whitespace-only while preserving Risk : Reward", () => {
+    for (const emptyAssessment of [null, "", "   \t\n  "]) {
+      const html = renderToStaticMarkup(
+        React.createElement(ScanResultView, {
+          tradeId: "t-empty",
+          pair: "EURUSD",
+          timeframe: "H1",
+          isPropFirm: false,
+          data: {
+            score: 78,
+            confidence_pct: 78,
+            trade_bias: "BUY",
+            entry: 1.085,
+            stop_loss: 1.08,
+            take_profit: 1.0955,
+            risk_reward_ratio: 2.1,
+            risk_assessment: emptyAssessment,
+          } as any,
+        }),
+      );
+      expect(html).toContain("Risk : Reward");
+      expect(html).toContain("1:2.10");
+      expect(html).not.toContain("Risk assessment");
+      expect(html).not.toContain("Not provided by analysis");
+    }
   });
 
   it("preserves valid risk_reward_ratio when risk_to_reward is null and renders assessment verbatim", () => {
@@ -159,7 +186,8 @@ describe("ScanResultView risk cards", () => {
       }),
     );
     expect(pendingHtml).toContain("1:2.50");
-    expect(pendingHtml).toContain("Not provided by analysis");
+    expect(pendingHtml).not.toContain("Risk assessment");
+    expect(pendingHtml).not.toContain("Not provided by analysis");
 
     const waitHtml = renderToStaticMarkup(
       React.createElement(ScanResultView, {
@@ -183,7 +211,7 @@ describe("ScanResultView risk cards", () => {
     expect(waitHtml).toContain("Risk : Reward");
     expect(waitHtml).toContain(">—<");
     expect(waitHtml).not.toContain("1:2.50");
-    expect(waitHtml).toContain("Risk assessment");
-    expect(waitHtml).toContain("Not provided by analysis");
+    expect(waitHtml).not.toContain("Risk assessment");
+    expect(waitHtml).not.toContain("Not provided by analysis");
   });
 });

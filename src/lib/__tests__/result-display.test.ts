@@ -1,6 +1,5 @@
 import { describe, expect, test } from "vitest";
 import {
-  MISSING_RISK_ASSESSMENT_LABEL,
   derivePendingRewardRatio,
   parseRewardRatio,
   resolveDisplayRewardRatio,
@@ -138,9 +137,9 @@ describe("resolveRiskAssessmentText", () => {
     expect(resolveRiskAssessmentText(assessment)).toBe(assessment);
   });
 
-  test("falls back to Not provided by analysis when missing or sentinel", () => {
-    for (const empty of [null, undefined, "", "   ", "—", "null", "undefined"]) {
-      expect(resolveRiskAssessmentText(empty)).toBe(MISSING_RISK_ASSESSMENT_LABEL);
+  test("returns null when missing, empty, whitespace-only, or invalid", () => {
+    for (const empty of [null, undefined, "", "   ", "\n\t", "—", "-", "N/A", "null", "undefined", "0", 0, 123, {}]) {
+      expect(resolveRiskAssessmentText(empty)).toBeNull();
     }
   });
 });
