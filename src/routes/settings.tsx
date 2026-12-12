@@ -79,7 +79,7 @@ function ReferralSection() {
   );
 }
 
-/** Free auto-reminders: watches created at the check-back time and 5 min before a pending order expires. */
+/** Master preference for user-activated Check Back & Setup Expiry push reminders. */
 function AutoRemindersRow() {
   const session = useSession();
   const { data: profile } = useMyProfile();
@@ -102,9 +102,9 @@ function AutoRemindersRow() {
   };
   return (
     <Row
-      label="Auto scan reminders"
-      hint="Free alerts at the check-back time and before pending orders expire"
-      right={<Switch checked={on} disabled={saving || !profile} onCheckedChange={toggle} aria-label="Toggle auto scan reminders" />}
+      label="Scan reminder notifications"
+      hint="Allow Check Back and Setup Expiry reminders when you tap Notify me on a scan"
+      right={<Switch checked={on} disabled={saving || !profile} onCheckedChange={toggle} aria-label="Toggle scan reminder notifications" />}
     />
   );
 }

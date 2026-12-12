@@ -140,5 +140,15 @@ export const markPendingTriggered = createServerFn({ method: "POST" })
       .eq("id", data.trade_id)
       .eq("user_id", context.userId);
     if (error) throw error;
+    try {
+      const { cancelAutomaticRemindersForTrade } = await import("@/lib/scan-reminders.server");
+      await cancelAutomaticRemindersForTrade({
+        tradeId: data.trade_id,
+        userId: context.userId,
+        types: ["setup_expiry"],
+      });
+    } catch {
+      // Reminder cleanup must not fail trigger verification.
+    }
     return { ok: true as const, verified };
   });

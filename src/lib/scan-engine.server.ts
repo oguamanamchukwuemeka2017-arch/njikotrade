@@ -37,6 +37,7 @@ import {
   parseRewardRatio,
 } from "@/lib/result-display";
 import { repairScanSafety, safetyKeepsFullCharge } from "@/lib/scan-safety";
+import { buildReminderSourceSnapshot } from "@/lib/scan-reminders.server";
 
 
 export type AnalyzeResult = {
@@ -165,7 +166,7 @@ export type AnalyzeResult = {
   previous_actions?: { action: string; at: string }[];
 };
 
-export type EngineCtx = { supabase: any; userId: string };
+export type EngineCtx = { supabase: any; userId: string; scanJobId?: string | null };
 
 /**
  * Binary-options grading instruction. These platforms (Quotex, IQ Option,
@@ -1010,7 +1011,13 @@ export async function runAnalysis(
           scan_mode: "management",
           scanned_at: scannedAt,
           scan_duration_ms: Date.now() - scanStarted,
-          scan_audit: { account_type, active_model: parsed.active_model ?? null, prompt_version: promptVersion },
+          scan_audit: {
+            account_type,
+            active_model: parsed.active_model ?? null,
+            prompt_version: promptVersion,
+            scan_job_id: ctx.scanJobId ?? null,
+            reminder_sources: buildReminderSourceSnapshot(parsed, "trade_management"),
+          },
           position_key: positionKey,
           open_position: { ...position, positions } as any,
           detected_position: (positions as any),
@@ -1025,8 +1032,6 @@ export async function runAnalysis(
           management_reasoning: parsed.management_reasoning ?? null,
           management_invalidation: parsed.invalidation_level ?? null,
           management_next_check: parsed.next_check_trigger ?? null,
-          // Nudge the trader to re-check this live position in 4 hours.
-          recheck_at: new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString(),
           image_url: data.image_path ?? null,
         })
         .select("id")
@@ -1198,6 +1203,8 @@ export async function runAnalysis(
           tp1: parsed.tp1 ?? null, tp2: parsed.tp2 ?? parsed.take_profit ?? parsed.pending_take_profit ?? null,
           safety_check_reason: safetyReason, safety_original_reason: originalSafetyReason,
           retry_used: safetyRetryUsed, safety_downgraded: safetyDowngraded,
+          scan_job_id: ctx.scanJobId ?? null,
+          reminder_sources: buildReminderSourceSnapshot(parsed, isBinary ? "binary" : "entry"),
         },
         shared: false,
         entry: typeof parsed.entry === "number" ? parsed.entry : null,
@@ -1406,7 +1413,10 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
     const buf = Buffer.from(await file.arrayBuffer());
     const mime = input.image_mime || file.type || "image/jpeg";
 
-    const out = await runAnalysis({ ...input, image_mime: mime, image_base64: buf.toString("base64") }, ctx);
+    const out = await runAnalysis(
+      { ...input, image_mime: mime, image_base64: buf.toString("base64") },
+      { ...ctx, scanJobId: jobId },
+    );
     await finish("done", out.result as any, out.trade_id, null);
     return { status: "done" as const, result: out.result, trade_id: out.trade_id, scanned_at: out.scanned_at };
   } catch (err: any) {

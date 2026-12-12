@@ -41,21 +41,33 @@ async function sendToSubscription(row: SubscriptionRow, payload: PushPayload) {
   return { ok: res.ok, status: res.status };
 }
 
+function isPermanentPushStatus(status: number): boolean {
+  return status === 400 || status === 401 || status === 403 || status === 404 || status === 410 || status === 413;
+}
+
 /**
  * Fan-out a notification to every device a user registered.
  * Dead endpoints (404/410) are pruned so we stop retrying them.
  */
 export async function sendPushToUser(userId: string, payload: PushPayload) {
+  // Validate VAPID config before checking subscriptions so callers can
+  // classify configuration absence distinctly if needed.
+  vapid();
+
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   const { data: subs } = await supabaseAdmin
     .from("push_subscriptions")
     .select("id, endpoint, p256dh, auth")
     .eq("user_id", userId);
 
-  if (!subs?.length) return { sent: 0, failed: 0 };
+  if (!subs?.length) {
+    return { sent: 0, failed: 0, permanentFailed: 0, transientFailed: 0 };
+  }
 
   let sent = 0;
   let failed = 0;
+  let permanentFailed = 0;
+  let transientFailed = 0;
   const dead: string[] = [];
 
   await Promise.all(
@@ -67,10 +79,15 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
         } else {
           failed += 1;
           if (res.status === 404 || res.status === 410) dead.push(row.id);
-          else console.warn(`[push] endpoint responded ${res.status}`);
+          if (isPermanentPushStatus(res.status)) permanentFailed += 1;
+          else transientFailed += 1;
+          if (res.status !== 404 && res.status !== 410) {
+            console.warn(`[push] endpoint responded ${res.status}`);
+          }
         }
       } catch (err) {
         failed += 1;
+        transientFailed += 1;
         console.warn("[push] send failed", err instanceof Error ? err.message : err);
       }
     }),
@@ -80,5 +97,5 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
     await supabaseAdmin.from("push_subscriptions").delete().in("id", dead);
   }
 
-  return { sent, failed };
+  return { sent, failed, permanentFailed, transientFailed };
 }

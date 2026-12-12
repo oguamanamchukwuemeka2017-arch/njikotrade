@@ -354,6 +354,7 @@ export type Database = {
           created_at: string
           id: string
           read_at: string | null
+          scan_alert_id: string | null
           title: string
           trade_id: string | null
           type: string
@@ -366,6 +367,7 @@ export type Database = {
           created_at?: string
           id?: string
           read_at?: string | null
+          scan_alert_id?: string | null
           title: string
           trade_id?: string | null
           type: string
@@ -378,6 +380,7 @@ export type Database = {
           created_at?: string
           id?: string
           read_at?: string | null
+          scan_alert_id?: string | null
           title?: string
           trade_id?: string | null
           type?: string
@@ -385,6 +388,13 @@ export type Database = {
           user_id?: string
         }
         Relationships: [
+          {
+            foreignKeyName: "notifications_scan_alert_id_fkey"
+            columns: ["scan_alert_id"]
+            isOneToOne: false
+            referencedRelation: "scan_alerts"
+            referencedColumns: ["id"]
+          },
           {
             foreignKeyName: "notifications_trade_id_fkey"
             columns: ["trade_id"]
@@ -843,13 +853,22 @@ export type Database = {
       }
       scan_alerts: {
         Row: {
+          cancelled_reason: string | null
           created_at: string
           dismissed: boolean
           id: string
+          last_error: string | null
+          next_retry_at: string | null
           note: string | null
           notified_at: string | null
           pair: string
+          processing_at: string | null
+          push_sent_at: string | null
           remind_at: string
+          reminder_type: string
+          retry_count: number
+          scan_job_id: string | null
+          status: string
           timeframe: string | null
           trade_id: string | null
           updated_at: string
@@ -857,13 +876,22 @@ export type Database = {
           zone_label: string
         }
         Insert: {
+          cancelled_reason?: string | null
           created_at?: string
           dismissed?: boolean
           id?: string
+          last_error?: string | null
+          next_retry_at?: string | null
           note?: string | null
           notified_at?: string | null
           pair: string
+          processing_at?: string | null
+          push_sent_at?: string | null
           remind_at?: string
+          reminder_type?: string
+          retry_count?: number
+          scan_job_id?: string | null
+          status?: string
           timeframe?: string | null
           trade_id?: string | null
           updated_at?: string
@@ -871,13 +899,22 @@ export type Database = {
           zone_label: string
         }
         Update: {
+          cancelled_reason?: string | null
           created_at?: string
           dismissed?: boolean
           id?: string
+          last_error?: string | null
+          next_retry_at?: string | null
           note?: string | null
           notified_at?: string | null
           pair?: string
+          processing_at?: string | null
+          push_sent_at?: string | null
           remind_at?: string
+          reminder_type?: string
+          retry_count?: number
+          scan_job_id?: string | null
+          status?: string
           timeframe?: string | null
           trade_id?: string | null
           updated_at?: string

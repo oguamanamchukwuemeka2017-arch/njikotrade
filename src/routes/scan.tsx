@@ -26,7 +26,7 @@ import {
 } from "lucide-react";
 import { TutorialHint } from "@/components/TutorialHint";
 import { AppShell } from "@/components/AppShell";
-import { ActiveWatches } from "@/components/ActiveWatches";
+import { ActiveWatches, activeWatchesQueryKey } from "@/components/ActiveWatches";
 import { WhatsAppChannelCard } from "@/components/CommunityLinks";
 import { ScanProgress } from "@/components/ScanProgress";
 import { Button } from "@/components/ui/button";
@@ -57,6 +57,9 @@ import { prepareChartImage } from "@/lib/image-prep";
 import { latestEntryLine } from "@/lib/latest-entry";
 import { binaryClock, checkBackAt, hasOtcFlag, pendingValidUntil } from "@/lib/scan-timers";
 import { BinaryClockCard, CheckBackCard, OtcFeedBanner, PendingValidUntilCard } from "@/components/ScanTimingCards";
+import { parseCheckBackReminder, parseDynamicScanReminders, parseSetupExpiryReminder } from "@/lib/dynamic-scan-reminders";
+import { resolveScanReminderState, useScanReminderController } from "@/lib/scan-reminder-client";
+import { getSavedScanForView } from "@/lib/scan-reminders.functions";
 import {
   hasResultValue,
   resultValue,
@@ -82,6 +85,10 @@ import {
 } from "@/lib/scan-shared";
 
 export const Route = createFileRoute("/scan")({
+  validateSearch: (search: Record<string, unknown>): { trade?: string; job?: string } => ({
+    trade: typeof search.trade === "string" && search.trade.trim() ? search.trade.trim() : undefined,
+    job: typeof search.job === "string" && search.job.trim() ? search.job.trim() : undefined,
+  }),
   head: () => ({
     meta: [
       { title: "AI Trade Review · NjikoTrade" },
@@ -129,6 +136,8 @@ const emptyPos = (): PosForm => ({
 
 function Scan() {
   const session = useSession();
+  const { trade: urlTradeId, job: urlJobId } = Route.useSearch();
+  const navigate = Route.useNavigate();
   const { data: profile } = useMyProfile();
   const [market, setMarket] = useState("Auto-Detect");
   const [type, setType] = useState<"Single" | "Scalp" | "Swing" | "Position" | "Binary">("Single");
@@ -158,7 +167,12 @@ function Scan() {
   const [preview, setPreview] = useState<string | null>(null);
   const [reading, setReading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<{ id: string; data: AnalyzeResult; scannedAt?: string } | null>(null);
+  const [result, setResult] = useState<{
+    id: string;
+    scanJobId?: string | null;
+    data: AnalyzeResult;
+    scannedAt?: string;
+  } | null>(null);
   const [demoOpen, setDemoOpen] = useState(false);
   const [tipDismissed, setTipDismissed] = useState(true);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -167,6 +181,8 @@ function Scan() {
   const enqueueFn = useServerFn(enqueueScan);
   const runJobFn = useServerFn(runScanJob);
   const jobStatusFn = useServerFn(getScanJob);
+  const savedScanFn = useServerFn(getSavedScanForView);
+  const dismissedUrlTradeRef = useRef<string | null>(null);
   const [queued, setQueued] = useState(false);
   const priorCallFn = useServerFn(getPriorCallForPair);
   const recordOutcomeFn = useServerFn(recordPriorOutcome);
@@ -221,6 +237,51 @@ function Scan() {
     if (typeof window === "undefined") return;
     setTipDismissed(window.localStorage.getItem("njiko_scan_tip_dismissed") === "1");
   }, []);
+
+  // Restore a saved scan when reloading /scan?trade=...&job=... or opening from Active Watches.
+  useEffect(() => {
+    if (!urlTradeId) {
+      dismissedUrlTradeRef.current = null;
+      return;
+    }
+    if (!session || dismissedUrlTradeRef.current === urlTradeId) return;
+    if (
+      result &&
+      result.id === urlTradeId &&
+      (urlJobId ?? null) === (result.scanJobId ?? null)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void savedScanFn({
+      data: { trade_id: urlTradeId, scan_job_id: urlJobId ?? null },
+    })
+      .then((saved) => {
+        if (cancelled || !saved) return;
+        setPair(saved.pair);
+        if (saved.timeframe) setTimeframe(saved.timeframe);
+        if (
+          saved.trade_type === "Single" ||
+          saved.trade_type === "Scalp" ||
+          saved.trade_type === "Swing" ||
+          saved.trade_type === "Position" ||
+          saved.trade_type === "Binary"
+        ) {
+          setType(saved.trade_type);
+        }
+        setScanMode(saved.scan_mode === "management" ? "management" : "entry");
+        setResult({
+          id: saved.trade_id,
+          scanJobId: saved.scan_job_id ?? null,
+          data: saved.result as AnalyzeResult,
+          scannedAt: saved.scanned_at ?? undefined,
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [session, urlTradeId, urlJobId, result, savedScanFn]);
 
   // One-time sample scan for first-time users.
   useEffect(() => {
@@ -287,9 +348,10 @@ function Scan() {
 
       // No stored chart (upload failed) → run inline as a fallback.
       if (!imagePath) {
-        return analyzeFn({
+        const inlineRes = await analyzeFn({
           data: { ...common, image_base64: fileData.base64, image_path: null },
         });
+        return { ...inlineRes, scan_job_id: null as string | null };
       }
 
       // Queued path: grading runs behind a concurrency limit, and the result
@@ -312,16 +374,22 @@ function Scan() {
         }
         if (state?.status === "done") {
           setQueued(false);
-          return { trade_id: state.trade_id as string, result: state.result as AnalyzeResult, scanned_at: state.scanned_at ?? undefined };
+          return {
+            trade_id: state.trade_id as string,
+            scan_job_id: job_id,
+            result: state.result as AnalyzeResult,
+            scanned_at: state.scanned_at ?? undefined,
+          };
         }
         if (state?.status === "error") {
           setQueued(false);
           // The stored chart is gone (expired sweep) but we still hold the
           // bytes in memory — re-run inline rather than failing the user.
           if (state.error_code === "chart_unavailable") {
-            return analyzeFn({
+            const inlineRes = await analyzeFn({
               data: { ...common, image_base64: fileData.base64, image_path: null },
             });
+            return { ...inlineRes, scan_job_id: null as string | null };
           }
           throw new Error(state.error_code || "analysis_failed");
         }
@@ -337,75 +405,22 @@ function Scan() {
   // One scan in flight at a time.
   const scanInFlight = useRef(false);
 
-  // Free in-app watches (no credits): auto-created at the computed check-back
-  // time, and 5 minutes before a pending order expires. Default ON — the
-  // Settings switch flips profiles.auto_scan_reminders.
-  const autoScheduleReminders = async (res: { trade_id: string; result: any; scanned_at?: string }) => {
-    try {
-      if ((profile as any)?.auto_scan_reminders === false) return;
-      const uid = session?.user.id;
-      if (!uid || !res.scanned_at) return;
-      const data = res.result as any;
-      const tf = data?.detected_timeframe ?? timeframe;
-      const pairLabel = pair.trim().toUpperCase();
-      const rows: {
-        user_id: string; trade_id: string; pair: string; timeframe: string | null;
-        zone_label: string; note: string; remind_at: string;
-      }[] = [];
-      const pendingType =
-        showPendingResult(data?.trade_bias) && hasResultValue(data?.pending_order_type)
-          ? String(data.pending_order_type)
-          : null;
-      if (pendingType) {
-        const until = pendingValidUntil({ scannedAt: res.scanned_at, timeframe: tf, orderType: pendingType });
-        if (until && until.getTime() - 5 * 60_000 > Date.now()) {
-          rows.push({
-            user_id: uid,
-            trade_id: res.trade_id,
-            pair: pairLabel,
-            timeframe: tf,
-            zone_label: `${pendingType} expiry`,
-            note: "Pending order expires in 5 minutes — cancel it if unfilled and scan again.",
-            remind_at: new Date(until.getTime() - 5 * 60_000).toISOString(),
-          });
-        }
-      } else {
-        const bias = String(data?.trade_bias ?? "");
-        const isMgmt = data?.mode === "trade_management";
-        const marketLive = isActionableBias(bias) && typeof data?.entry === "number" && !isMgmt;
-        if (!marketLive) {
-          const at = checkBackAt({
-            scannedAt: res.scanned_at,
-            timeframe: tf,
-            kind: /CONDITIONAL/i.test(bias) || isMgmt ? "manage" : "wait",
-          });
-          if (at && at.getTime() > Date.now()) {
-            rows.push({
-              user_id: uid,
-              trade_id: res.trade_id,
-              pair: pairLabel,
-              timeframe: tf,
-              zone_label: "Check-back reminder",
-              note: "Time to re-check this setup — run a fresh scan.",
-              remind_at: at.toISOString(),
-            });
-          }
-        }
-      }
-      if (rows.length) await supabase.from("scan_alerts").insert(rows);
-    } catch {
-      /* reminders are best-effort and free — never block the result */
-    }
-  };
-
   const runScan = async () => {
     if (scanInFlight.current) return;
     scanInFlight.current = true;
     try {
       const res = await analyze.mutateAsync();
-      setResult({ id: res.trade_id, data: res.result, scannedAt: res.scanned_at });
-      void autoScheduleReminders(res);
+      const scanJobId = (res as { scan_job_id?: string | null }).scan_job_id ?? null;
+      setResult({ id: res.trade_id, scanJobId, data: res.result, scannedAt: res.scanned_at });
+      void navigate({
+        replace: true,
+        search: {
+          trade: res.trade_id,
+          ...(scanJobId ? { job: scanJobId } : {}),
+        },
+      });
       qc.invalidateQueries({ queryKey: ["profile", "me"] });
+      qc.invalidateQueries({ queryKey: activeWatchesQueryKey });
     } catch (e: any) {
       const msg = String(e?.message || "");
       if (msg.includes("subscription_required")) {
@@ -509,7 +524,9 @@ function Scan() {
   };
 
   const reset = () => {
+    dismissedUrlTradeRef.current = urlTradeId ?? result?.id ?? null;
     setResult(null);
+    void navigate({ replace: true, search: {} });
     setFileData(null);
     if (preview) URL.revokeObjectURL(preview);
     setPreview(null);
@@ -568,17 +585,23 @@ function Scan() {
             pair={pair.toUpperCase()}
             timeframe={timeframe}
             tradeId={result.id}
+            scanJobId={result.scanJobId ?? null}
             scannedAt={result.scannedAt}
+            userTimeZone={(profile as any)?.timezone ?? null}
+            autoScanReminders={(profile as any)?.auto_scan_reminders !== false}
             hasPaidEntitlement={entitlement.hasPaidEntitlement}
             onUpgrade={() => setPaywallOpen(true)}
           />
         ) : isBinaryResult ? (
           <BinaryResultView
             tradeId={result.id}
+            scanJobId={result.scanJobId ?? null}
             data={result.data as any}
             pair={pair.toUpperCase()}
             timeframe={timeframe}
             scannedAt={result.scannedAt}
+            userTimeZone={(profile as any)?.timezone ?? null}
+            autoScanReminders={(profile as any)?.auto_scan_reminders !== false}
             balance={Number(profile?.current_balance ?? profile?.account_size ?? 0)}
             hasPaidEntitlement={entitlement.hasPaidEntitlement}
             onUpgrade={() => setPaywallOpen(true)}
@@ -586,8 +609,11 @@ function Scan() {
         ) : (
         <ScanResultView
           tradeId={result.id}
+          scanJobId={result.scanJobId ?? null}
           data={result.data}
           scannedAt={result.scannedAt}
+          userTimeZone={(profile as any)?.timezone ?? null}
+          autoScanReminders={(profile as any)?.auto_scan_reminders !== false}
           isPropFirm={profile?.account_type === "prop_firm"}
           pair={pair.toUpperCase()}
           timeframe={timeframe}
@@ -1274,22 +1300,28 @@ function FreeScanResultSection({
 
 export function ScanResultView({
   tradeId,
+  scanJobId = null,
   data,
   isPropFirm,
   pair,
   timeframe,
   sample = false,
   scannedAt,
+  userTimeZone = null,
+  autoScanReminders = true,
   hasPaidEntitlement = false,
   onUpgrade,
 }: {
   tradeId: string;
+  scanJobId?: string | null;
   data: AnalyzeResult;
   isPropFirm: boolean;
   pair: string;
   timeframe?: string | null;
   sample?: boolean;
   scannedAt?: string;
+  userTimeZone?: string | null;
+  autoScanReminders?: boolean;
   hasPaidEntitlement?: boolean;
   onUpgrade?: () => void;
 }) {
@@ -1384,6 +1416,69 @@ export function ScanResultView({
   const checkBack = !sample && !pendingType && !marketLive && scannedAt
     ? checkBackAt({ scannedAt, timeframe: detectedTf, kind: isConditional ? "manage" : "wait" })
     : null;
+  const extractedReminders =
+    !sample && scannedAt
+      ? parseDynamicScanReminders(data as any, { scannedAt, userTimeZone })
+      : null;
+  const parsedCheckBack = extractedReminders?.check_back ?? null;
+  const parsedSetupExpiry = extractedReminders?.setup_expiry ?? null;
+  const checkBackQualitative =
+    [
+      typeof data?.next_scan_suggestion === "string" ? data.next_scan_suggestion : null,
+      typeof (data as any)?.next_check_trigger === "string"
+        ? (data as any).next_check_trigger
+        : null,
+      typeof (data as any)?.alerts?.next_check === "string"
+        ? (data as any).alerts.next_check
+        : null,
+    ].find((s) => typeof s === "string" && s.trim().length > 0) ?? null;
+  const invalidationBlocked = Boolean(
+    data?.invalidation_triggered || (data as any)?.hard_block_triggered,
+  );
+  const reminderCtrl = useScanReminderController({
+    tradeId,
+    scanJobId,
+    enabled: !sample && Boolean(tradeId) && tradeId !== "sample",
+  });
+  const checkBackControl = resolveScanReminderState({
+    serverRow: reminderCtrl.getRow("check_back"),
+    parsedReminder: parsedCheckBack,
+    invalidationBlocked,
+    invalidationReason:
+      data?.invalidation_reason || "Setup invalidated — check-back reminder unavailable.",
+    sample,
+    masterEnabled: autoScanReminders,
+    permission: reminderCtrl.permission,
+    busy: reminderCtrl.isBusy("check_back"),
+    localDenied: reminderCtrl.localDenied,
+    localError: reminderCtrl.getError("check_back"),
+  });
+  const isNonActionableForExpiry =
+    isConditional ||
+    !showPendingResult(data?.trade_bias) ||
+    /^(?:neutral\b|no trade\b)/i.test(String(data?.trade_bias ?? "").trim());
+  const allowSetupExpiryCard = Boolean(
+    !sample &&
+      ((hasPendingLevels && pendingType && (pendingUntil || parsedSetupExpiry)) ||
+        (parsedSetupExpiry && !isNonActionableForExpiry)),
+  );
+  const setupExpiryControl = resolveScanReminderState({
+    serverRow: reminderCtrl.getRow("setup_expiry"),
+    parsedReminder: parsedSetupExpiry,
+    invalidationBlocked: invalidationBlocked || pendingExpired || isNonActionableForExpiry,
+    invalidationReason: pendingExpired
+      ? "Setup has expired — reassess the chart before acting."
+      : invalidationBlocked
+        ? data?.invalidation_reason || "Setup invalidated — reminder unavailable."
+        : "Setup expiry reminders apply only to valid pending setups.",
+    sample,
+    masterEnabled: autoScanReminders,
+    permission: reminderCtrl.permission,
+    busy: reminderCtrl.isBusy("setup_expiry"),
+    localDenied: reminderCtrl.localDenied,
+    localError: reminderCtrl.getError("setup_expiry"),
+  });
+  const showCheckBackCard = !sample && Boolean(parsedCheckBack || checkBack || checkBackQualitative);
   const watchZones: string[] = (() => {
     const raw = (data as any)?.key_levels_watch;
     const list = Array.isArray(raw)
@@ -1400,7 +1495,17 @@ export function ScanResultView({
   return (
     <div className="mt-4 space-y-4">
       {safetyReason && <p className="text-xs leading-relaxed text-destructive">{safetyReason}</p>}
-      {checkBack && <CheckBackCard at={checkBack} />}
+      {showCheckBackCard && (
+        <CheckBackCard
+          at={checkBack}
+          parsedReminder={parsedCheckBack}
+          qualitativeNote={checkBackQualitative}
+          reminderControl={checkBackControl}
+          showControls={!sample}
+          onActivate={() => reminderCtrl.activate("check_back")}
+          onCancel={() => reminderCtrl.cancel("check_back")}
+        />
+      )}
       <div className="rounded-2xl border border-border/60 bg-card p-5 text-center">
         <BigScoreRing value={score} />
         <div className="mt-3 flex items-center justify-center gap-2">
@@ -1530,8 +1635,16 @@ export function ScanResultView({
 
       {hasLevels && !hasZone && tps.length <= 1 && latestEntry && <p className="text-[11px] leading-relaxed text-muted-foreground">{latestEntry}</p>}
 
-      {hasPendingLevels && pendingType && pendingUntil && (
-        <PendingValidUntilCard until={pendingUntil} onExpiredChange={setPendingExpired} />
+      {allowSetupExpiryCard && (
+        <PendingValidUntilCard
+          until={pendingUntil}
+          parsedReminder={parsedSetupExpiry}
+          onExpiredChange={setPendingExpired}
+          reminderControl={setupExpiryControl}
+          showControls={!sample}
+          onActivate={() => reminderCtrl.activate("setup_expiry")}
+          onCancel={() => reminderCtrl.cancel("setup_expiry")}
+        />
       )}
       {hasPendingLevels && pendingType && (
         <div className={cn("rounded-2xl border border-warning/50 bg-warning/5 p-4", pendingExpired && "opacity-50 grayscale")}>
@@ -1739,7 +1852,7 @@ export function ScanResultView({
         </div>
       )}
 
-      {data?.next_scan_suggestion && !checkBack && (
+      {data?.next_scan_suggestion && !showCheckBackCard && (
         <div className="rounded-2xl border border-border/60 bg-card p-4">
           <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
             When to check again
@@ -1894,19 +2007,25 @@ function CopyStat({ label, value }: { label: string; value: string }) {
  */
 function BinaryResultView({
   tradeId,
+  scanJobId = null,
   data,
   pair,
   timeframe,
   scannedAt,
+  userTimeZone = null,
+  autoScanReminders = true,
   balance,
   hasPaidEntitlement = false,
   onUpgrade,
 }: {
   tradeId: string;
+  scanJobId?: string | null;
   data: any;
   pair: string;
   timeframe?: string | null;
   scannedAt?: string;
+  userTimeZone?: string | null;
+  autoScanReminders?: boolean;
   balance?: number;
   hasPaidEntitlement?: boolean;
   onUpgrade?: () => void;
@@ -1940,11 +2059,38 @@ function BinaryResultView({
     ? binaryClock({ scannedAt, timeframe: data?.detected_timeframe ?? timeframe })
     : null;
   const otc = hasOtcFlag(data?.flags);
+  const parsedBinaryExpiry = scannedAt
+    ? parseSetupExpiryReminder(data as any, { scannedAt, userTimeZone })
+    : null;
+  const binaryReminderCtrl = useScanReminderController({
+    tradeId,
+    scanJobId,
+    enabled: Boolean(tradeId) && tradeId !== "sample" && Boolean(parsedBinaryExpiry && dir),
+  });
+  const binaryExpiryControl = resolveScanReminderState({
+    serverRow: binaryReminderCtrl.getRow("setup_expiry"),
+    parsedReminder: parsedBinaryExpiry,
+    invalidationBlocked: Boolean(data?.invalidation_triggered || data?.hard_block_triggered),
+    masterEnabled: autoScanReminders,
+    permission: binaryReminderCtrl.permission,
+    busy: binaryReminderCtrl.isBusy("setup_expiry"),
+    localDenied: binaryReminderCtrl.localDenied,
+    localError: binaryReminderCtrl.getError("setup_expiry"),
+  });
 
   return (
     <div className="mt-4 space-y-4">
       {otc && <OtcFeedBanner />}
       {clock && dir && <BinaryClockCard placeAt={clock.placeAt} expiresAt={clock.expiresAt} />}
+      {parsedBinaryExpiry && dir && (
+        <PendingValidUntilCard
+          parsedReminder={parsedBinaryExpiry}
+          reminderControl={binaryExpiryControl}
+          showControls
+          onActivate={() => binaryReminderCtrl.activate("setup_expiry")}
+          onCancel={() => binaryReminderCtrl.cancel("setup_expiry")}
+        />
+      )}
       <div className="rounded-2xl border border-border/60 bg-card p-6 text-center">
         <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
           {pair} · {timeframe} · Binary
@@ -2273,7 +2419,10 @@ function ManagementResultView({
   pair,
   timeframe,
   tradeId,
+  scanJobId = null,
   scannedAt,
+  userTimeZone = null,
+  autoScanReminders = true,
   hasPaidEntitlement = false,
   onUpgrade,
 }: {
@@ -2281,7 +2430,10 @@ function ManagementResultView({
   pair: string;
   timeframe?: string | null;
   tradeId: string;
+  scanJobId?: string | null;
   scannedAt?: string;
+  userTimeZone?: string | null;
+  autoScanReminders?: boolean;
   hasPaidEntitlement?: boolean;
   onUpgrade?: () => void;
 }) {
@@ -2311,13 +2463,46 @@ function ManagementResultView({
     const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[,;]/) : [];
     return list.map((z: any) => String(z).trim()).filter(Boolean).slice(0, 3);
   })();
-  // Management checks re-check on the CONDITIONAL/manage interval table.
+  // Management checks re-check on the CONDITIONAL/manage interval table visually,
+  // while dynamic notification activation strictly uses AI-parsed timestamps.
   const checkBack = scannedAt
     ? checkBackAt({ scannedAt, timeframe: data?.detected_timeframe ?? timeframe, kind: "manage" })
     : null;
+  const parsedMgmtCheckBack = scannedAt
+    ? parseCheckBackReminder(data as any, { scannedAt, userTimeZone })
+    : null;
+  const mgmtQualitative =
+    typeof data?.next_check_trigger === "string" && data.next_check_trigger.trim()
+      ? data.next_check_trigger.trim()
+      : null;
+  const mgmtReminderCtrl = useScanReminderController({
+    tradeId,
+    scanJobId,
+    enabled: Boolean(tradeId) && tradeId !== "sample",
+  });
+  const mgmtCheckBackControl = resolveScanReminderState({
+    serverRow: mgmtReminderCtrl.getRow("check_back"),
+    parsedReminder: parsedMgmtCheckBack,
+    invalidationBlocked: Boolean(data?.invalidation_triggered || data?.hard_block_triggered),
+    masterEnabled: autoScanReminders,
+    permission: mgmtReminderCtrl.permission,
+    busy: mgmtReminderCtrl.isBusy("check_back"),
+    localDenied: mgmtReminderCtrl.localDenied,
+    localError: mgmtReminderCtrl.getError("check_back"),
+  });
   return (
     <div className="mt-4 space-y-4">
-      {checkBack && <CheckBackCard at={checkBack} />}
+      {(parsedMgmtCheckBack || checkBack || mgmtQualitative) && (
+        <CheckBackCard
+          at={checkBack}
+          parsedReminder={parsedMgmtCheckBack}
+          qualitativeNote={mgmtQualitative}
+          reminderControl={mgmtCheckBackControl}
+          showControls
+          onActivate={() => mgmtReminderCtrl.activate("check_back")}
+          onCancel={() => mgmtReminderCtrl.cancel("check_back")}
+        />
+      )}
       <FreeScanResultSection
         data={data}
         hasPaidEntitlement={hasPaidEntitlement}

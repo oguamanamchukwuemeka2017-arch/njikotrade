@@ -126,6 +126,17 @@ export const settleTrade = createServerFn({ method: "POST" })
     });
     if (error) return { ok: false as const, reason: error.message };
 
+    try {
+      const { cancelAutomaticRemindersForTrade } = await import("@/lib/scan-reminders.server");
+      await cancelAutomaticRemindersForTrade({
+        tradeId: data.tradeId,
+        userId: context.userId,
+        types: ["check_back", "setup_expiry"],
+      });
+    } catch {
+      // Reminder cleanup must not fail settlement.
+    }
+
     // Tell everyone holding this setup how it closed.
     void notifyHolders(data.tradeId, trade.pair, data.result, context.userId).catch(() => undefined);
 
