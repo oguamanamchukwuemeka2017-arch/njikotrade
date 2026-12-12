@@ -113,3 +113,97 @@ export function isVerifiedPerformanceTrade(trade: {
     trade.verification_method === "admin_review"
   );
 }
+
+export type TradeOutcomeBadgeKey =
+  | "STILL_OPEN"
+  | "IN_TRADE"
+  | "WIN"
+  | "LOSS"
+  | "BE"
+  | "VOID";
+
+export type TradeOutcomeDisplay = {
+  badgeKey: TradeOutcomeBadgeKey;
+  badgeLabel: "STILL OPEN" | "RUNNING" | "WIN" | "LOSS" | "BREAK-EVEN" | "VOID";
+  isFinal: boolean;
+  executionState: ExecutionState;
+  isUserReported: boolean;
+  isVerified: boolean;
+};
+
+const OUTCOME_BADGE_LABELS: Record<
+  TradeOutcomeBadgeKey,
+  TradeOutcomeDisplay["badgeLabel"]
+> = {
+  STILL_OPEN: "STILL OPEN",
+  IN_TRADE: "RUNNING",
+  WIN: "WIN",
+  LOSS: "LOSS",
+  BE: "BREAK-EVEN",
+  VOID: "VOID",
+};
+
+/**
+ * Resolves the exact badge and provenance metadata for one individual trade/post.
+ * Keeps `User-reported` outcomes visually distinct from `Verified` outcomes.
+ */
+export function resolveTradeOutcomeDisplay(trade: {
+  status?: string | null;
+  execution_state?: string | null;
+  user_outcome?: string | null;
+  outcome_provenance?: string | null;
+  verification_method?: string | null;
+  settled_at?: string | null;
+  settlement_verified?: boolean | null;
+}): TradeOutcomeDisplay {
+  const statusUpper = String(trade.status ?? "").toUpperCase();
+  const userOutcomeUpper = String(trade.user_outcome ?? "").toUpperCase();
+  const resolvedFinal = (FINAL_USER_OUTCOMES as readonly string[]).includes(userOutcomeUpper)
+    ? (userOutcomeUpper as FinalUserOutcome)
+    : (FINAL_USER_OUTCOMES as readonly string[]).includes(statusUpper)
+      ? (statusUpper as FinalUserOutcome)
+      : null;
+
+  const isFinal = Boolean(trade.settled_at || resolvedFinal);
+  if (isFinal && resolvedFinal) {
+    const provenance = trade.outcome_provenance ?? null;
+    const method = trade.verification_method ?? null;
+    const isExplicitUserReported =
+      provenance === "user_reported" ||
+      method === "user_reported" ||
+      method === "self_reported";
+    const isVerified =
+      !isExplicitUserReported &&
+      Boolean(trade.settlement_verified) &&
+      (provenance === "screenshot_verified" ||
+        provenance === "admin_reviewed" ||
+        method === "screenshot" ||
+        method === "admin_review" ||
+        resolvedFinal === "WIN");
+    const isUserReported =
+      !isVerified && (isExplicitUserReported || Boolean(trade.user_outcome));
+
+    return {
+      badgeKey: resolvedFinal,
+      badgeLabel: OUTCOME_BADGE_LABELS[resolvedFinal],
+      isFinal: true,
+      executionState: resolvedFinal === "VOID" && trade.execution_state !== "IN_TRADE" ? "OPEN" : "IN_TRADE",
+      isUserReported,
+      isVerified,
+    };
+  }
+
+  const executionState: ExecutionState =
+    trade.execution_state === "IN_TRADE" ? "IN_TRADE" : "OPEN";
+  const badgeKey: TradeOutcomeBadgeKey =
+    executionState === "IN_TRADE" ? "IN_TRADE" : "STILL_OPEN";
+
+  return {
+    badgeKey,
+    badgeLabel: OUTCOME_BADGE_LABELS[badgeKey],
+    isFinal: false,
+    executionState,
+    isUserReported: false,
+    isVerified: false,
+  };
+}

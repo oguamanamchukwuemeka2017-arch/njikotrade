@@ -241,14 +241,22 @@ export function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
     WIN: "bg-success/15 text-success border-success/40",
     LOSS: "bg-destructive/15 text-destructive border-destructive/40",
-    OPEN: "bg-primary/15 text-primary border-primary/40",
+    IN_TRADE: "bg-primary/15 text-primary border-primary/40",
+    STILL_OPEN: "bg-secondary text-secondary-foreground border-border/60",
+    OPEN: "bg-secondary text-secondary-foreground border-border/60",
     PENDING: "bg-warning/15 text-warning border-warning/40",
     BE: "bg-muted text-muted-foreground border-border",
     VOID: "bg-warning/15 text-warning border-warning/40",
   };
+  const labelMap: Record<string, string> = {
+    BE: "BREAK-EVEN",
+    IN_TRADE: "RUNNING",
+    STILL_OPEN: "STILL OPEN",
+    OPEN: "STILL OPEN",
+  };
   return (
     <span className={cn("rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-wider", map[status] ?? map.PENDING)}>
-      {status === "BE" ? "BREAKEVEN" : status}
+      {labelMap[status] ?? status}
     </span>
   );
 }

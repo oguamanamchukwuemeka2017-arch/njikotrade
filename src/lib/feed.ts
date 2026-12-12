@@ -6,7 +6,7 @@ import { expiresAt } from "@/lib/expiry";
 
 /** Shared column list so feed and profile cards get identical trade shapes. */
 export const FEED_TRADE_COLUMNS =
-  "id,user_id,market,pair,timeframe,entry,sl,tp,status,score,unlock_cost,likes_count,comments_count,trade_type,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at";
+  "id,user_id,market,pair,timeframe,entry,sl,tp,status,score,unlock_cost,likes_count,comments_count,trade_type,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at,execution_state,execution_updated_at,user_outcome,outcome_provenance,outcome_reported_at,verification_method,settlement_note";
 
 export type FeedTrade = {
   id: string;
@@ -46,6 +46,13 @@ export type FeedTrade = {
   entry_window_minutes?: number | null;
   resolution_deadline_at?: string | null;
   unresolved?: boolean | null;
+  execution_state?: string | null;
+  execution_updated_at?: string | null;
+  user_outcome?: string | null;
+  outcome_provenance?: string | null;
+  outcome_reported_at?: string | null;
+  verification_method?: string | null;
+  settlement_note?: string | null;
 };
 
 export type Creator = {

@@ -26,6 +26,7 @@ import { renderSignalCard } from "@/lib/signal-card";
 import { computeLotSize } from "@/lib/lot-size";
 import { latestEntryLine } from "@/lib/latest-entry";
 import { hasResultValue, resultValue, resultRewardRatio, showPendingResult } from "@/lib/result-display";
+import { resolveTradeOutcomeDisplay } from "@/lib/trade-outcomes";
 import { useAdNetworks, usePostAdUnlockStatus, useClaimPostAdUnlock, playRewardedAd } from "@/lib/ads";
 
 async function downloadTrade(trade: FeedTrade, handle?: string, lot?: number | null) {
@@ -114,7 +115,8 @@ export function TradeCard({
     setShareOpen(false);
     setCommentsOpen(true);
   };
-  const isSettled = !!trade.settled_at;
+  const outcomeDisplay = resolveTradeOutcomeDisplay(trade);
+  const isSettled = outcomeDisplay.isFinal;
   // Pending setups (resting Buy/Sell Limit/Stop orders) carry their levels in
   // the pending_* columns until the order actually triggers (or if settled directly).
   const usesPendingLevels = showPendingResult(trade.direction) && !!trade.pending_order_type && trade.entry == null;
@@ -306,27 +308,29 @@ export function TradeCard({
             </div>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
           {isManual && (
             <span className="inline-flex items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-[9px] font-black uppercase tracking-wider text-accent-foreground">
               <PenLine className="h-3 w-3" />
               Creator call
             </span>
           )}
-          {trade.settled_at && trade.status === "WIN" && trade.settlement_verified && (
+          {outcomeDisplay.isVerified && outcomeDisplay.badgeKey === "WIN" && (
             <span className="rounded-full border border-success/40 bg-success/10 px-1.5 py-0.5 text-[9px] font-bold uppercase text-success">
               Verified
             </span>
           )}
-          {/* An unreported result stays on the record permanently — it never
-              quietly disappears from the creator's stats. */}
-          {trade.unresolved && !trade.settled_at ? (
+          {outcomeDisplay.isUserReported && (
+            <span className="rounded-full border border-border/70 bg-muted/70 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-muted-foreground">
+              User-reported
+            </span>
+          )}
+          {trade.unresolved && !outcomeDisplay.isFinal && (
             <span className="rounded-full border border-warning/50 bg-warning/10 px-1.5 py-0.5 text-[9px] font-bold uppercase text-warning">
               Unresolved
             </span>
-          ) : (
-            <StatusBadge status={trade.status} />
           )}
+          <StatusBadge status={outcomeDisplay.badgeKey} />
         </div>
       </header>
 
@@ -582,8 +586,14 @@ export function TradeCard({
         {!!session && isMine && isShared && <UnpublishPostButton tradeId={trade.id} />}
       </footer>
 
+      {outcomeDisplay.isFinal && outcomeDisplay.isUserReported && trade.settlement_note && (
+        <p className="mt-2 rounded-lg border border-border/60 bg-background/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+          <span className="font-semibold text-foreground">Creator note:</span> {trade.settlement_note}
+        </p>
+      )}
+
       {/* Settlement is creator-only: never render these controls for other users. */}
-      {!!session && isMine && !trade.settled_at && <SettleTradeControls trade={trade} />}
+      {!!session && isMine && !outcomeDisplay.isFinal && <SettleTradeControls trade={trade} />}
 
       <CommentsSheet
         tradeId={trade.id}
