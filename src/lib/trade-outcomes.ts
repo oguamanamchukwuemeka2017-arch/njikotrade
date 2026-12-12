@@ -1,0 +1,115 @@
+export const EXECUTION_STATES = ["OPEN", "IN_TRADE"] as const;
+export type ExecutionState = (typeof EXECUTION_STATES)[number];
+
+export const FINAL_USER_OUTCOMES = ["WIN", "LOSS", "BE", "VOID"] as const;
+export type FinalUserOutcome = (typeof FINAL_USER_OUTCOMES)[number];
+
+export const OUTCOME_REPORT_ACTIONS = ["OPEN", "IN_TRADE", "WIN", "LOSS", "BE", "VOID"] as const;
+export type OutcomeReportAction = (typeof OUTCOME_REPORT_ACTIONS)[number];
+
+export const OUTCOME_PROVENANCES = [
+  "user_reported",
+  "screenshot_verified",
+  "admin_reviewed",
+] as const;
+export type OutcomeProvenance = (typeof OUTCOME_PROVENANCES)[number];
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_PROOF_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(png|jpg|jpeg|webp)$/i;
+
+export function isFinalUserOutcome(action: OutcomeReportAction): action is FinalUserOutcome {
+  return (FINAL_USER_OUTCOMES as readonly string[]).includes(action);
+}
+
+/**
+ * Validates that a proof screenshot object path belongs strictly to the exact
+ * user and trade (`<userId>/proofs/<tradeId>/<filename>.<ext>`) with no traversal.
+ */
+export function isValidTradeProofObjectPath(
+  userId: string,
+  tradeId: string,
+  proofPath: string | null | undefined,
+): boolean {
+  if (!proofPath) return false;
+  const trimmed = proofPath.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("\\") || trimmed.startsWith("/")) {
+    return false;
+  }
+  if (!UUID_RE.test(userId) || !UUID_RE.test(tradeId)) {
+    return false;
+  }
+  const prefix = `${userId}/proofs/${tradeId}/`;
+  if (!trimmed.startsWith(prefix)) return false;
+  const filePart = trimmed.slice(prefix.length);
+  return !filePart.includes("/") && SAFE_PROOF_FILE_RE.test(filePart);
+}
+
+/**
+ * Validates the legacy `<userId>/<filename>.<ext>` path shape produced by `uploadChartImage`
+ * for the existing screenshot-verified settlement flow.
+ */
+export function isValidLegacyUploadObjectPath(
+  userId: string,
+  proofPath: string | null | undefined,
+): boolean {
+  if (!proofPath) return false;
+  const trimmed = proofPath.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("\\") || trimmed.startsWith("/")) {
+    return false;
+  }
+  if (!UUID_RE.test(userId)) {
+    return false;
+  }
+  const prefix = `${userId}/`;
+  if (!trimmed.startsWith(prefix)) return false;
+  const filePart = trimmed.slice(prefix.length);
+  return !filePart.includes("/") && SAFE_PROOF_FILE_RE.test(filePart);
+}
+
+/**
+ * Builds the canonical private object key scoped to one user and one trade.
+ */
+export function buildTradeProofObjectPath(
+  userId: string,
+  tradeId: string,
+  fileName: string,
+): string {
+  const cleanUser = userId.trim();
+  const cleanTrade = tradeId.trim();
+  const cleanFile = fileName.trim();
+  const candidate = `${cleanUser}/proofs/${cleanTrade}/${cleanFile}`;
+  if (!isValidTradeProofObjectPath(cleanUser, cleanTrade, candidate)) {
+    throw new Error("Invalid proof object path components");
+  }
+  return candidate;
+}
+
+/**
+ * Mirrors SQL `public.is_trade_verified_for_stats` so client/server TypeScript and Postgres
+ * apply identical verified-performance eligibility rules.
+ */
+export function isVerifiedPerformanceTrade(trade: {
+  settled_at?: string | null;
+  settlement_verified?: boolean | null;
+  outcome_provenance?: string | null;
+  verification_method?: string | null;
+  status?: string | null;
+}): boolean {
+  if (!trade.settled_at) return false;
+  if (!trade.status || !["WIN", "LOSS", "BE"].includes(trade.status)) return false;
+  if (!trade.settlement_verified) return false;
+  if (trade.outcome_provenance === "user_reported") return false;
+  if (
+    trade.verification_method === "self_reported" ||
+    trade.verification_method === "user_reported"
+  ) {
+    return false;
+  }
+  return (
+    trade.outcome_provenance === "screenshot_verified" ||
+    trade.outcome_provenance === "admin_reviewed" ||
+    trade.verification_method === "screenshot" ||
+    trade.verification_method === "admin_review"
+  );
+}

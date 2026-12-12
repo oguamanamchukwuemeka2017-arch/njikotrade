@@ -1325,6 +1325,8 @@ export type Database = {
           direction: string
           entry: number | null
           entry_window_minutes: number | null
+          execution_state: string | null
+          execution_updated_at: string | null
           flags: Json | null
           followed_plan: boolean | null
           gates: Json | null
@@ -1343,6 +1345,9 @@ export type Database = {
           market: string
           note: string | null
           open_position: Json | null
+          outcome_provenance: string | null
+          outcome_reported_at: string | null
+          outcome_reported_by: string | null
           overall_rationale: string | null
           pair: string
           pending_entry: number | null
@@ -1386,6 +1391,7 @@ export type Database = {
           unresolved: boolean
           unresolved_at: string | null
           user_id: string
+          user_outcome: string | null
           verification_method: string | null
         }
         Insert: {
@@ -1398,6 +1404,8 @@ export type Database = {
           direction?: string
           entry?: number | null
           entry_window_minutes?: number | null
+          execution_state?: string | null
+          execution_updated_at?: string | null
           flags?: Json | null
           followed_plan?: boolean | null
           gates?: Json | null
@@ -1416,6 +1424,9 @@ export type Database = {
           market: string
           note?: string | null
           open_position?: Json | null
+          outcome_provenance?: string | null
+          outcome_reported_at?: string | null
+          outcome_reported_by?: string | null
           overall_rationale?: string | null
           pair: string
           pending_entry?: number | null
@@ -1459,6 +1470,7 @@ export type Database = {
           unresolved?: boolean
           unresolved_at?: string | null
           user_id: string
+          user_outcome?: string | null
           verification_method?: string | null
         }
         Update: {
@@ -1471,6 +1483,8 @@ export type Database = {
           direction?: string
           entry?: number | null
           entry_window_minutes?: number | null
+          execution_state?: string | null
+          execution_updated_at?: string | null
           flags?: Json | null
           followed_plan?: boolean | null
           gates?: Json | null
@@ -1489,6 +1503,9 @@ export type Database = {
           market?: string
           note?: string | null
           open_position?: Json | null
+          outcome_provenance?: string | null
+          outcome_reported_at?: string | null
+          outcome_reported_by?: string | null
           overall_rationale?: string | null
           pair?: string
           pending_entry?: number | null
@@ -1532,6 +1549,7 @@ export type Database = {
           unresolved?: boolean
           unresolved_at?: string | null
           user_id?: string
+          user_outcome?: string | null
           verification_method?: string | null
         }
         Relationships: []
@@ -1972,6 +1990,16 @@ export type Database = {
         Args: { _amount_ngn: number; _details: string }
         Returns: string
       }
+      report_trade_outcome: {
+        Args: {
+          _action: string
+          _note?: string
+          _proof_path?: string
+          _trade_id: string
+          _user_id: string
+        }
+        Returns: Json
+      }
       reset_subscription_credits: { Args: never; Returns: undefined }
       restore_ad_scan: { Args: { _user_id: string }; Returns: undefined }
       restore_free_scan: { Args: { _user_id: string }; Returns: undefined }
@@ -1995,6 +2023,17 @@ export type Database = {
           _proof_path?: string
           _result: string
           _trade_id: string
+          _verified?: boolean
+        }
+        Returns: undefined
+      }
+      settle_trade_verified: {
+        Args: {
+          _note?: string
+          _proof_path?: string
+          _result: string
+          _trade_id: string
+          _user_id: string
           _verified?: boolean
         }
         Returns: undefined
