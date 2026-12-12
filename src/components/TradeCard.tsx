@@ -81,6 +81,7 @@ export function TradeCard({
   showDownload,
   isFollowing,
   isShared,
+  highlighted,
 }: {
   trade: FeedTrade;
   creator?: Creator;
@@ -88,6 +89,7 @@ export function TradeCard({
   showDownload?: boolean;
   isFollowing?: boolean;
   isShared?: boolean;
+  highlighted?: boolean;
 }) {
   const session = useSession();
   const navigate = useNavigate();
@@ -270,9 +272,12 @@ export function TradeCard({
 
   return (
     <article
+      id={`trade-${trade.id}`}
+      data-trade-id={trade.id}
       className={cn(
         "rounded-2xl border border-border/60 bg-card p-4 shadow-[var(--shadow-card)]",
         expired && "opacity-70",
+        highlighted && "ring-2 ring-primary/70 ring-offset-2 ring-offset-background",
       )}
     >
       <header className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">

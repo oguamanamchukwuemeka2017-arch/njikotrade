@@ -238,3 +238,32 @@ export function useCreatorSearch(term: string) {
     },
   });
 }
+
+/** Fetches a single shared trade post (and its creator) for exact-post deep links. */
+export function useFeedTradeById(tradeId: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ["feed", "trade", tradeId],
+    enabled: Boolean(tradeId && enabled),
+    staleTime: 30_000,
+    queryFn: async (): Promise<{ trade: FeedTrade | null; creator: Creator | null }> => {
+      const { data, error } = await supabase
+        .from("trades")
+        .select(FEED_TRADE_COLUMNS)
+        .eq("id", tradeId!)
+        .eq("shared", true)
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return { trade: null, creator: null };
+      const trade = data as FeedTrade;
+      const { data: profile } = await supabase
+        .from("profiles_public")
+        .select("id,handle,display_name,avatar_url,followers_count,win_rate")
+        .eq("id", trade.user_id)
+        .maybeSingle();
+      return {
+        trade,
+        creator: (profile as unknown as Creator | null) ?? null,
+      };
+    },
+  });
+}

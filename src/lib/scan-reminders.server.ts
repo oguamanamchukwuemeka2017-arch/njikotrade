@@ -233,7 +233,9 @@ export type ReminderStore = {
     nextRetryAt: string | null;
     lastError: string;
     permanent?: boolean;
+    notifiedAt?: string | null;
   }) => Promise<boolean>;
+  loadUserAutoScanReminders?: (userIds: string[]) => Promise<Record<string, boolean>>;
   insertNotification: (row: {
     user_id: string;
     type: string;
@@ -574,18 +576,23 @@ export function createSupabaseReminderStore(client: any): ReminderStore {
       nextRetryAt,
       lastError,
       permanent,
+      notifiedAt,
     }) {
+      const patch: Record<string, any> = {
+        status: "failed",
+        dismissed: permanent === true,
+        retry_count: retryCount,
+        next_retry_at: permanent === true ? null : nextRetryAt,
+        last_error: lastError,
+        processing_at: null,
+        updated_at: nowIso,
+      };
+      if (notifiedAt !== undefined) {
+        patch.notified_at = notifiedAt;
+      }
       const { data, error } = await client
         .from("scan_alerts")
-        .update({
-          status: "failed",
-          dismissed: permanent === true,
-          retry_count: retryCount,
-          next_retry_at: permanent === true ? null : nextRetryAt,
-          last_error: lastError,
-          processing_at: null,
-          updated_at: nowIso,
-        })
+        .update(patch)
         .eq("id", id)
         .eq("status", "processing")
         .eq("processing_at", expectedProcessingAt)
@@ -593,6 +600,20 @@ export function createSupabaseReminderStore(client: any): ReminderStore {
         .maybeSingle();
       if (error) throw error;
       return Boolean(data?.id);
+    },
+
+    async loadUserAutoScanReminders(userIds) {
+      if (!userIds.length) return {};
+      const { data, error } = await client
+        .from("profiles")
+        .select("id, auto_scan_reminders")
+        .in("id", userIds);
+      if (error) throw error;
+      const map: Record<string, boolean> = {};
+      for (const p of (data ?? []) as { id: string; auto_scan_reminders?: boolean | null }[]) {
+        map[p.id] = p.auto_scan_reminders !== false;
+      }
+      return map;
     },
 
     async insertNotification(row) {
@@ -707,6 +728,7 @@ export async function activateScanReminderWithStore(
   }
 
   let job: StoredScanJobRecord | null = null;
+  let effectiveJobForResult: StoredScanJobRecord | null = null;
   const effectiveScanJobId = input.scanJobId ?? null;
   if (effectiveScanJobId) {
     job = await store.loadScanJobById(effectiveScanJobId);
@@ -719,8 +741,24 @@ export async function activateScanReminderWithStore(
     if (job.trade_id && job.trade_id !== trade.id) {
       return { ok: false, code: "scan_mismatch", reason: "Scan job does not belong to this trade." };
     }
-    if (job.status !== "done" || !job.result || typeof job.result !== "object") {
-      return { ok: false, code: "scan_incomplete", reason: "Scan analysis is not completed yet." };
+    if (job.status === "done" && job.result && typeof job.result === "object") {
+      effectiveJobForResult = job;
+    } else {
+      const auditJobId =
+        trade.scan_audit && typeof trade.scan_audit === "object"
+          ? (trade.scan_audit as Record<string, any>).scan_job_id
+          : null;
+      const reminderSources =
+        trade.scan_audit && typeof trade.scan_audit === "object"
+          ? (trade.scan_audit as Record<string, any>).reminder_sources
+          : null;
+      const jobMatchesTrade = auditJobId === effectiveScanJobId || job.trade_id === trade.id;
+      const tradeHasCompletedAnalysis =
+        Boolean(trade.scanned_at) &&
+        Boolean(reminderSources && typeof reminderSources === "object");
+      if (!jobMatchesTrade || !tradeHasCompletedAnalysis) {
+        return { ok: false, code: "scan_incomplete", reason: "Scan analysis is not completed yet." };
+      }
     }
   }
 
@@ -731,7 +769,7 @@ export async function activateScanReminderWithStore(
     return { ok: false, code: "trade_closed", reason: "This trade is already settled or closed." };
   }
 
-  const storedResult = reconstructStoredScanResult(trade, job);
+  const storedResult = reconstructStoredScanResult(trade, effectiveJobForResult);
   if (
     !storedResult ||
     trade.invalidation_triggered === true ||
@@ -776,7 +814,7 @@ export async function activateScanReminderWithStore(
     }
   }
 
-  const scannedAt = job?.finished_at ?? trade.scanned_at ?? trade.created_at;
+  const scannedAt = effectiveJobForResult?.finished_at ?? trade.scanned_at ?? trade.created_at;
   if (!scannedAt) {
     return { ok: false, code: "no_explicit_time", reason: "Scan completion timestamp missing." };
   }
@@ -1063,6 +1101,16 @@ export async function dispatchDueScanAlertsWithStore(
     ),
   );
   const tradesById = await store.loadTradeStates(autoTradeIds);
+  const autoUserIds = Array.from(
+    new Set(
+      claimedRows
+        .filter((r) => r.reminder_type !== "manual")
+        .map((r) => r.user_id),
+    ),
+  );
+  const prefsByUserId = store.loadUserAutoScanReminders
+    ? await store.loadUserAutoScanReminders(autoUserIds)
+    : {};
 
   let delivered = 0;
   let sentRows = 0;
@@ -1072,6 +1120,16 @@ export async function dispatchDueScanAlertsWithStore(
   for (const alert of claimedRows) {
     const lease = alert.processing_at ?? nowIso;
     if (alert.reminder_type !== "manual") {
+      if (prefsByUserId[alert.user_id] === false) {
+        const cancelled = await store.markCancelled({
+          id: alert.id,
+          expectedProcessingAt: lease,
+          nowIso: new Date().toISOString(),
+          cancelledReason: "notifications_disabled",
+        });
+        if (cancelled) cancelledRows += 1;
+        continue;
+      }
       const trade = alert.trade_id ? tradesById[alert.trade_id] : undefined;
       const closure = !trade
         ? { closed: true, reason: "trade_missing" }
@@ -1126,8 +1184,26 @@ export async function dispatchDueScanAlertsWithStore(
                 ? "retry_limit_exceeded"
                 : "transient_push_failure",
             permanent: terminal,
+            ...(terminal ? { notifiedAt: failTimeIso } : {}),
           });
-          if (updated) failedRows += 1;
+          if (updated) {
+            failedRows += 1;
+            if (terminal) {
+              try {
+                await store.insertNotification({
+                  user_id: alert.user_id,
+                  type: copy.type,
+                  trade_id: alert.trade_id,
+                  scan_alert_id: alert.id,
+                  title: copy.title,
+                  body: copy.body,
+                  url: "/scan",
+                });
+              } catch (notifErr) {
+                console.warn("[push] in-app fallback notification insert failed", notifErr);
+              }
+            }
+          }
           continue;
         }
 
@@ -1184,17 +1260,34 @@ export async function dispatchDueScanAlertsWithStore(
         const prevRetries = alert.retry_count ?? 0;
         const nextRetryCount = prevRetries + 1;
         const terminal = permanentStatus || nextRetryCount >= MAX_REMINDER_RETRIES;
-        await store
+        const failTimeIso = new Date().toISOString();
+        const marked = await store
           .markFailed({
             id: alert.id,
             expectedProcessingAt: lease,
-            nowIso: new Date().toISOString(),
+            nowIso: failTimeIso,
             retryCount: nextRetryCount,
             nextRetryAt: terminal ? null : computeNextRetryIso(nextRetryCount, nowMs),
             lastError: msg.slice(0, 200) || "push_exception",
             permanent: terminal,
+            ...(terminal ? { notifiedAt: failTimeIso } : {}),
           })
-          .catch(() => undefined);
+          .catch(() => false);
+        if (marked && terminal) {
+          try {
+            await store.insertNotification({
+              user_id: alert.user_id,
+              type: copy.type,
+              trade_id: alert.trade_id,
+              scan_alert_id: alert.id,
+              title: copy.title,
+              body: copy.body,
+              url: "/scan",
+            });
+          } catch (notifErr) {
+            console.warn("[push] in-app fallback notification insert failed", notifErr);
+          }
+        }
         failedRows += 1;
       }
     }

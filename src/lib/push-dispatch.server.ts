@@ -11,6 +11,9 @@ export type AlertDispatchSummary = {
 export type PushDispatchDeps = {
   expectedSecret?: () => string | undefined;
   dispatchDueScanAlerts?: (opts?: { limit?: number }) => Promise<AlertDispatchSummary>;
+  dispatchDueCommunityOutcomeReminders?: (opts?: {
+    limit?: number;
+  }) => Promise<AlertDispatchSummary>;
   campaignForNow?: () => any;
   runEngagementCampaign?: (kind: any) => Promise<unknown>;
   createDefaultRecoveryDeps?: () => any;
@@ -87,6 +90,31 @@ export async function handlePushDispatchRequest(
 
   const delivered = alertDispatch.delivered;
 
+  const shouldRunCommunityReminders =
+    Boolean(deps.dispatchDueCommunityOutcomeReminders) || !deps.dispatchDueScanAlerts;
+  let communityDispatch: AlertDispatchSummary | null = null;
+  if (shouldRunCommunityReminders) {
+    try {
+      const communityFn =
+        deps.dispatchDueCommunityOutcomeReminders ??
+        (await import("@/lib/community-outcome-reminders.server"))
+          .dispatchDueCommunityOutcomeReminders;
+      communityDispatch = await communityFn({ limit: 100 });
+    } catch (err) {
+      logger.error(
+        JSON.stringify({
+          event: "community_reminder_dispatch_failed",
+          scope,
+          error: err instanceof Error ? err.message.slice(0, 120) : "dispatch_failed",
+        }),
+      );
+      communityDispatch = null;
+    }
+  }
+
+  const totalClaimed = alertDispatch.claimed + (communityDispatch?.claimed ?? 0);
+  const totalDelivered = delivered + (communityDispatch?.delivered ?? 0);
+
   if (scope === "reminders") {
     logger.info(
       JSON.stringify({
@@ -97,13 +125,15 @@ export async function handlePushDispatchRequest(
         sentRows: alertDispatch.sentRows,
         cancelledRows: alertDispatch.cancelledRows,
         failedRows: alertDispatch.failedRows,
+        ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
       }),
     );
     return Response.json({
       scope: "reminders",
-      processed: alertDispatch.claimed,
-      delivered,
+      processed: totalClaimed,
+      delivered: totalDelivered,
       alerts: alertDispatch,
+      ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
     });
   }
 
@@ -149,14 +179,16 @@ export async function handlePushDispatchRequest(
       sentRows: alertDispatch.sentRows,
       cancelledRows: alertDispatch.cancelledRows,
       failedRows: alertDispatch.failedRows,
+      ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
     }),
   );
 
   return Response.json({
     scope: "all",
-    processed: alertDispatch.claimed,
-    delivered,
+    processed: totalClaimed,
+    delivered: totalDelivered,
     alerts: alertDispatch,
+    ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
     engagement,
     paymentReconcile,
   });

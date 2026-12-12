@@ -1,17 +1,26 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Search, Sparkles, TrendingUp, Loader2 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { TradeCard } from "@/components/TradeCard";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { AI_NAME, avatarFor } from "@/lib/mock";
-import { useFeed, useTopTraders, useFollowing, useCreatorSearch } from "@/lib/feed";
+import { useFeed, useFeedTradeById, useTopTraders, useFollowing, useCreatorSearch } from "@/lib/feed";
 import { useFollowMutation } from "@/lib/follow";
 import { CreatorLink } from "@/components/CreatorLink";
 import { cn } from "@/lib/utils";
 
+const FEED_TRADE_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 export const Route = createFileRoute("/")({
+  validateSearch: (search: Record<string, unknown>): { trade?: string } => ({
+    trade:
+      typeof search.trade === "string" && FEED_TRADE_UUID_RE.test(search.trade.trim())
+        ? search.trade.trim()
+        : undefined,
+  }),
   head: () => ({
     meta: [
       { title: "Feed · NjikoTrade" },
@@ -40,27 +49,43 @@ function marketMatches(tradeMarket: string, chip: string) {
 }
 
 function Feed() {
+  const { trade: targetTradeId } = Route.useSearch();
   const [sort, setSort] = useState("Latest");
   const [scope, setScope] = useState("All");
   const [market, setMarket] = useState("All");
   const [search, setSearch] = useState("");
   const { trades, creators, unlockedIds, isLoading, isError, refetch } = useFeed();
+  const hasTargetInFeed = Boolean(targetTradeId && trades.some((t) => t.id === targetTradeId));
+  const focusedQ = useFeedTradeById(targetTradeId, Boolean(targetTradeId && !hasTargetInFeed));
   const topTraders = useTopTraders(6);
   const followingQ = useFollowing();
   const following = followingQ.data ?? new Set<string>();
   const followMut = useFollowMutation();
   const creatorResults = useCreatorSearch(search);
 
+  const mergedCreators = useMemo(() => {
+    const fc = focusedQ.data?.creator;
+    if (!fc || creators.has(fc.id)) return creators;
+    const next = new Map(creators);
+    next.set(fc.id, fc);
+    return next;
+  }, [creators, focusedQ.data?.creator]);
+
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase().replace(/^@/, "");
-    const filtered = trades.filter((t) => {
+    const baseTrades =
+      focusedQ.data?.trade && !trades.some((t) => t.id === focusedQ.data!.trade!.id)
+        ? [focusedQ.data.trade, ...trades]
+        : trades;
+    const filtered = baseTrades.filter((t) => {
+      if (targetTradeId && t.id === targetTradeId) return true;
       if (!marketMatches(t.market, market)) return false;
       if (scope === "Following" && !following.has(t.user_id)) return false;
       if (scope === "Unlocked" && !unlockedIds.has(t.id)) return false;
       if (["Single", "Scalp", "Swing", "Position"].includes(scope) && t.trade_type?.toLowerCase() !== scope.toLowerCase())
         return false;
       if (q) {
-        const creator = creators.get(t.user_id);
+        const creator = mergedCreators.get(t.user_id);
         const haystack = [
           t.pair,
           t.pair.replace(/[^a-z0-9]/gi, ""),
@@ -85,10 +110,22 @@ function Feed() {
           new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
       );
     } else if (sort === "Top Traders") {
-      sorted.sort((a, b) => (creators.get(b.user_id)?.win_rate ?? 0) - (creators.get(a.user_id)?.win_rate ?? 0));
+      sorted.sort(
+        (a, b) =>
+          (mergedCreators.get(b.user_id)?.win_rate ?? 0) -
+          (mergedCreators.get(a.user_id)?.win_rate ?? 0),
+      );
     }
     return sorted;
-  }, [trades, creators, search, market, scope, sort, following, unlockedIds]);
+  }, [trades, focusedQ.data?.trade, mergedCreators, search, market, scope, sort, following, unlockedIds, targetTradeId]);
+
+  useEffect(() => {
+    if (!targetTradeId || typeof document === "undefined") return;
+    const el = document.getElementById(`trade-${targetTradeId}`);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [targetTradeId, visible.length]);
 
   return (
     <AppShell>
@@ -291,10 +328,11 @@ function Feed() {
             <TradeCard
               key={t.id}
               trade={t}
-              creator={creators.get(t.user_id)}
+              creator={mergedCreators.get(t.user_id)}
               isUnlocked={unlockedIds.has(t.id)}
               isFollowing={following.has(t.user_id)}
               isShared
+              highlighted={t.id === targetTradeId}
             />
           ))
         )}

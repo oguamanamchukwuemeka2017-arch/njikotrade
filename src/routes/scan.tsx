@@ -66,7 +66,9 @@ import {
   resultNumber,
   resultRewardRatio,
   resolveDisplayRewardRatio,
+  resolveDisplayScore,
   resolveRiskAssessmentText,
+  sanitizeSafetyUserMessage,
   showPendingResult,
 } from "@/lib/result-display";
 import { uploadChartImage } from "@/lib/chart-storage";
@@ -1340,7 +1342,7 @@ export function ScanResultView({
     onError: (e: any) => setShareErr(e?.message || "Failed to share"),
   });
 
-  const score = Math.max(0, Math.min(100, Math.round(Number(data?.score ?? 0))));
+  const score = resolveDisplayScore(data);
   const gates = data?.gates || {};
   // Only real gate rows count — v24 nests a numeric `gates_passed` inside the
   // gates object, which used to be counted as an extra (always-failing) gate.
@@ -1390,10 +1392,7 @@ export function ScanResultView({
     typeof data?.take_profit === "number";
   const refunded = Number(data?.refunded_credits ?? 0);
   const isWait = !isActionableBias(data?.trade_bias);
-  const noEntryReason =
-    typeof (data as any)?.no_entry_reason === "string" && (data as any).no_entry_reason.trim()
-      ? ((data as any).no_entry_reason as string).trim()
-      : null;
+  const noEntryReason = sanitizeSafetyUserMessage((data as any)?.no_entry_reason);
   const pendingType = showPendingResult(data?.trade_bias) &&
     typeof data?.pending_order_type === "string" && hasResultValue(data.pending_order_type)
       ? data.pending_order_type.trim() : null;
@@ -1403,7 +1402,8 @@ export function ScanResultView({
     data?.pending_take_profit, data?.pending_lot_size].some(hasResultValue);
   const latestEntry = sample ? null : latestEntryLine({ bias: data.trade_bias, pending: !!pendingType,
     scannedAt, entry: data.entry, stop: data.stop_loss, tp2: data.tp2 ?? data.take_profit });
-  const safetyReason = data.invalidation_reason?.startsWith("Safety check:") ? data.invalidation_reason : null;
+  const isSafetyHold = typeof data?.invalidation_reason === "string" && data.invalidation_reason.startsWith("Safety check:");
+  const sanitizedInvalidationReason = sanitizeSafetyUserMessage(data?.invalidation_reason);
   const riskAssessment = resolveRiskAssessmentText(data?.risk_assessment);
   // Code-computed clocks (never AI text): detected timeframe wins over the selected one.
   const detectedTf = (data as any)?.detected_timeframe ?? timeframe;
@@ -1445,7 +1445,7 @@ export function ScanResultView({
     parsedReminder: parsedCheckBack,
     invalidationBlocked,
     invalidationReason:
-      data?.invalidation_reason || "Setup invalidated — check-back reminder unavailable.",
+      sanitizedInvalidationReason || "Setup invalidated — check-back reminder unavailable.",
     sample,
     masterEnabled: autoScanReminders,
     permission: reminderCtrl.permission,
@@ -1469,7 +1469,7 @@ export function ScanResultView({
     invalidationReason: pendingExpired
       ? "Setup has expired — reassess the chart before acting."
       : invalidationBlocked
-        ? data?.invalidation_reason || "Setup invalidated — reminder unavailable."
+        ? sanitizedInvalidationReason || "Setup invalidated — reminder unavailable."
         : "Setup expiry reminders apply only to valid pending setups.",
     sample,
     masterEnabled: autoScanReminders,
@@ -1494,7 +1494,6 @@ export function ScanResultView({
 
   return (
     <div className="mt-4 space-y-4">
-      {safetyReason && <p className="text-xs leading-relaxed text-destructive">{safetyReason}</p>}
       {showCheckBackCard && (
         <CheckBackCard
           at={checkBack}
@@ -1531,8 +1530,8 @@ export function ScanResultView({
         <div className="flex items-start gap-2 rounded-2xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
-            <div className="font-bold">Invalidation triggered</div>
-            <div className="mt-0.5 opacity-90">{data.invalidation_reason || "Setup invalidated."}</div>
+            <div className="font-bold">{isSafetyHold ? "Safety hold triggered" : "Invalidation triggered"}</div>
+            <div className="mt-0.5 opacity-90">{sanitizedInvalidationReason || "Setup invalidated."}</div>
           </div>
         </div>
       )}
@@ -1818,7 +1817,9 @@ export function ScanResultView({
                   <div className="min-w-0">
                     <div className="text-sm font-semibold capitalize">{k.replace(/_/g, " ")}</div>
                     {v?.detail && (
-                      <div className="mt-0.5 text-xs text-muted-foreground">{v.detail}</div>
+                      <div className="mt-0.5 text-xs text-muted-foreground">
+                        {sanitizeSafetyUserMessage(v.detail) ?? v.detail}
+                      </div>
                     )}
                   </div>
                 </div>

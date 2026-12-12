@@ -2,6 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useSession } from "@/lib/session";
 
+export { parseNotificationDestination, type ParsedNotificationDestination } from "@/lib/notification-links";
+
 export type AppNotification = {
   id: string;
   type: string;
@@ -10,7 +12,64 @@ export type AppNotification = {
   url: string;
   read_at: string | null;
   created_at: string;
+  scan_alert_id?: string | null;
+  community_reminder_id?: string | null;
 };
+
+const REMINDER_NOTIFICATION_TYPES = new Set([
+  "check_back",
+  "setup_expiry",
+  "scan_alert",
+  "community_outcome_reminder",
+]);
+
+export function isReminderNotificationType(type: string | null | undefined): boolean {
+  return REMINDER_NOTIFICATION_TYPES.has(String(type ?? "").trim());
+}
+
+/**
+ * Identifies newly delivered, unread reminder notifications on refetch while
+ * preventing duplicate chimes across reloads, polling, or watch-timer overlap.
+ */
+export function collectFreshReminderNotifications(
+  notifications: AppNotification[],
+  seenIds: Set<string>,
+  isInitialSnapshot: boolean,
+  claimKey: (key: string) => boolean,
+  prefs?: {
+    autoScanReminders?: boolean;
+    communityOutcomeReminders?: boolean;
+  },
+): AppNotification[] {
+  const fresh: AppNotification[] = [];
+  for (const n of notifications) {
+    const alreadySeen = seenIds.has(n.id);
+    seenIds.add(n.id);
+    if (isInitialSnapshot || alreadySeen || n.read_at != null) continue;
+    if (!isReminderNotificationType(n.type)) continue;
+    if (
+      (n.type === "check_back" || n.type === "setup_expiry") &&
+      prefs?.autoScanReminders === false
+    ) {
+      continue;
+    }
+    if (
+      n.type === "community_outcome_reminder" &&
+      prefs?.communityOutcomeReminders === false
+    ) {
+      continue;
+    }
+    const keys = [
+      `notif:${n.id}`,
+      ...(n.scan_alert_id ? [`watch:${n.scan_alert_id}`] : []),
+      ...(n.community_reminder_id ? [`comm:${n.community_reminder_id}`] : []),
+    ];
+    if (keys.every((k) => claimKey(k))) {
+      fresh.push(n);
+    }
+  }
+  return fresh;
+}
 
 export function useNotifications() {
   const session = useSession();
@@ -18,12 +77,12 @@ export function useNotifications() {
   return useQuery({
     queryKey: ["notifications", userId],
     enabled: !!userId,
-    refetchInterval: 30_000,
-    staleTime: 15_000,
+    refetchInterval: 15_000,
+    staleTime: 10_000,
     queryFn: async (): Promise<AppNotification[]> => {
       const { data, error } = await supabase
         .from("notifications")
-        .select("id,type,title,body,url,read_at,created_at")
+        .select("id,type,title,body,url,read_at,created_at,scan_alert_id,community_reminder_id")
         .order("created_at", { ascending: false })
         .limit(30);
       if (error) throw error;

@@ -109,6 +109,36 @@ function AutoRemindersRow() {
   );
 }
 
+/** Creator opt-in/out preference for automated Community trade outcome reminders. */
+function CommunityOutcomeRemindersRow() {
+  const session = useSession();
+  const { data: profile } = useMyProfile();
+  const qc = useQueryClient();
+  const [saving, setSaving] = useState(false);
+  const on = (profile as any)?.community_outcome_reminders !== false;
+  const toggle = async (v: boolean) => {
+    if (!session?.user.id) return;
+    setSaving(true);
+    const { error } = await supabase
+      .from("profiles")
+      .update({ community_outcome_reminders: v } as any)
+      .eq("id", session.user.id);
+    setSaving(false);
+    if (error) {
+      toast.error("Couldn't save that setting");
+      return;
+    }
+    qc.invalidateQueries({ queryKey: ["profile", "me"] });
+  };
+  return (
+    <Row
+      label="Trade outcome reminders"
+      hint="Remind you on your shared Community posts while a trade outcome is still open"
+      right={<Switch checked={on} disabled={saving || !profile} onCheckedChange={toggle} aria-label="Toggle trade outcome reminders" />}
+    />
+  );
+}
+
 /** Real device push toggle — subscribes this browser/phone to Web Push. */
 function PushRow() {
   const session = useSession();
@@ -210,6 +240,7 @@ function SettingsPage() {
         />
         <PushRow />
         <AutoRemindersRow />
+        <CommunityOutcomeRemindersRow />
         <Row label="Language" hint="English" soon />
       </Section>
 

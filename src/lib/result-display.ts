@@ -129,3 +129,53 @@ export function resolveRiskAssessmentText(value: unknown): string | null {
   const trimmed = value.trim();
   return /^(-|n\/a)$/i.test(trimmed) ? null : trimmed;
 }
+
+const INTERNAL_SAFETY_MARKER_RE =
+  /^Safety check:|\b(?:entry|SL|TP2)\s*=\s*null\b|\bworst\s+fill=|\bstop\s+distance=/i;
+
+/**
+ * Presentation-only sanitizer that replaces internal safety diagnostics (such
+ * as `entry=null`, `SL=null`, `TP2=null`) with plain-language user explanations
+ * while leaving genuine non-technical market explanations untouched.
+ */
+export function sanitizeSafetyUserMessage(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!INTERNAL_SAFETY_MARKER_RE.test(trimmed)) return trimmed;
+
+  if (/prices\s+missing\/invalid/i.test(trimmed)) {
+    return "Entry, stop loss, and target levels were incomplete, so no active order was issued. Wait for a confirmed setup.";
+  }
+  if (/geometry:/i.test(trimmed)) {
+    return "Proposed entry, stop loss, and target levels did not align directionally, so no active order was issued.";
+  }
+  if (/stop\s+distance=/i.test(trimmed)) {
+    const minMatch = trimmed.match(/minimum=([0-9.]+)\s*points?/i);
+    return minMatch
+      ? `Stop distance was tighter than the required ${minMatch[1]}-point minimum, so no active order was issued.`
+      : "Stop distance was tighter than the required minimum, so no active order was issued.";
+  }
+  if (/\bR:R=/i.test(trimmed)) {
+    const rrMatch = trimmed.match(/minimum=([0-9.]+)/i);
+    return rrMatch
+      ? `Reward-to-risk ratio fell below the required 1:${rrMatch[1]} minimum, so no active order was issued.`
+      : "Reward-to-risk ratio fell below the required minimum, so no active order was issued.";
+  }
+  return "Setup did not meet automated risk-safety requirements, so no active order was issued.";
+}
+
+/** Uses valid confidence_pct when present so the score ring never contradicts confidence. */
+export function resolveDisplayScore(
+  data: { score?: unknown; confidence_pct?: unknown } | null | undefined,
+): number {
+  const conf = Number(data?.confidence_pct);
+  if (data?.confidence_pct != null && Number.isFinite(conf)) {
+    return Math.max(0, Math.min(100, Math.round(conf)));
+  }
+  const rawScore = Number(data?.score ?? 0);
+  if (Number.isFinite(rawScore)) {
+    return Math.max(0, Math.min(100, Math.round(rawScore)));
+  }
+  return 0;
+}

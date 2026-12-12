@@ -1,13 +1,19 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import { Bell, Home, LineChart, Trophy, Wallet, PlayCircle, User, Zap, Settings } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { toast } from "sonner";
 import { ActiveWatches, useActiveWatches, useWatchDueChime } from "@/components/ActiveWatches";
 import { cn } from "@/lib/utils";
-import { primeAlertSound } from "@/lib/alert-sound";
+import { claimChimeKey, playWatchChime, primeAlertSound, vibrateAlert } from "@/lib/alert-sound";
 import { useMyProfile } from "@/lib/session";
 import { PushPrompt } from "@/components/PushPrompt";
 import { OnboardingTour } from "@/components/OnboardingTour";
-import { useNotifications, useMarkNotificationsRead } from "@/lib/notifications";
+import {
+  collectFreshReminderNotifications,
+  useNotifications,
+  useMarkNotificationsRead,
+} from "@/lib/notifications";
+import { parseNotificationDestination } from "@/lib/notification-links";
 import { useSignupBonusClaim } from "@/lib/bonus";
 import { useReferralAttach } from "@/lib/referral";
 import { FreeTrialPill, FreeTrialBanner } from "@/components/FreeTrialBanner";
@@ -71,6 +77,8 @@ export function AppShell({
   const watchCount = watches.length + unread;
   const [notifOpen, setNotifOpen] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const notifSnapshotReadyRef = useRef(false);
   useEffect(() => {
     if (!notifOpen) return;
     const onDoc = (e: MouseEvent) => {
@@ -80,13 +88,42 @@ export function AppShell({
     return () => document.removeEventListener("mousedown", onDoc);
   }, [notifOpen]);
 
-  // Browsers block programmatic audio until a user gesture; prime once.
+  // Chime + toast once when a new unread reminder notification arrives while active.
+  useEffect(() => {
+    if (!notifications.length) return;
+    const isInitial = !notifSnapshotReadyRef.current;
+    const fresh = collectFreshReminderNotifications(
+      notifications,
+      seenNotifIdsRef.current,
+      isInitial,
+      claimChimeKey,
+      {
+        autoScanReminders: (profile as any)?.auto_scan_reminders !== false,
+        communityOutcomeReminders:
+          (profile as any)?.community_outcome_reminders !== false &&
+          (profile as any)?.auto_scan_reminders !== false,
+      },
+    );
+    notifSnapshotReadyRef.current = true;
+    if (!fresh.length) return;
+    void playWatchChime();
+    vibrateAlert();
+    const first = fresh[0];
+    toast(
+      fresh.length > 1 ? `${fresh.length} new reminders` : first.title,
+      { description: first.body, duration: 10_000 },
+    );
+  }, [notifications, profile]);
+
+  // Browsers block programmatic audio until a user gesture; keep resume alive after background wake.
   useEffect(() => {
     const prime = () => primeAlertSound();
-    document.addEventListener("pointerdown", prime, { once: true });
-    document.addEventListener("keydown", prime, { once: true });
+    document.addEventListener("pointerdown", prime, { passive: true });
+    document.addEventListener("touchstart", prime, { passive: true });
+    document.addEventListener("keydown", prime, { passive: true });
     return () => {
       document.removeEventListener("pointerdown", prime);
+      document.removeEventListener("touchstart", prime);
       document.removeEventListener("keydown", prime);
     };
   }, []);
@@ -151,17 +188,22 @@ export function AppShell({
                     </div>
                     {notifications.length > 0 && (
                       <div className="max-h-64 divide-y divide-border/60 overflow-y-auto">
-                        {notifications.map((n) => (
-                          <Link
-                            key={n.id}
-                            to={n.url === "/" ? "/" : "/"}
-                            onClick={() => setNotifOpen(false)}
-                            className={cn("block px-4 py-2.5", !n.read_at && "bg-primary/5")}
-                          >
-                            <div className="truncate text-[12px] font-semibold">{n.title}</div>
-                            <div className="truncate text-[11px] text-muted-foreground">{n.body}</div>
-                          </Link>
-                        ))}
+                        {notifications.map((n) => {
+                          const dest = parseNotificationDestination(n.url);
+                          return (
+                            <Link
+                              key={n.id}
+                              to={dest.to as any}
+                              search={dest.search as any}
+                              hash={dest.hash}
+                              onClick={() => setNotifOpen(false)}
+                              className={cn("block px-4 py-2.5", !n.read_at && "bg-primary/5")}
+                            >
+                              <div className="truncate text-[12px] font-semibold">{n.title}</div>
+                              <div className="truncate text-[11px] text-muted-foreground">{n.body}</div>
+                            </Link>
+                          );
+                        })}
                       </div>
                     )}
                     <ActiveWatches compact className="rounded-none border-0" />

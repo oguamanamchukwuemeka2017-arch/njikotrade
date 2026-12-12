@@ -170,6 +170,83 @@ export type Database = {
         }
         Relationships: []
       }
+      community_outcome_reminders: {
+        Row: {
+          cancelled_reason: string | null
+          created_at: string
+          cycle_number: number
+          dismissed: boolean
+          id: string
+          last_error: string | null
+          next_retry_at: string | null
+          notified_at: string | null
+          pair: string
+          processing_at: string | null
+          push_sent_at: string | null
+          remind_at: string
+          reminder_stage: string
+          retry_count: number
+          status: string
+          timeframe: string | null
+          trade_id: string
+          trade_type: string
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          cancelled_reason?: string | null
+          created_at?: string
+          cycle_number?: number
+          dismissed?: boolean
+          id?: string
+          last_error?: string | null
+          next_retry_at?: string | null
+          notified_at?: string | null
+          pair: string
+          processing_at?: string | null
+          push_sent_at?: string | null
+          remind_at: string
+          reminder_stage?: string
+          retry_count?: number
+          status?: string
+          timeframe?: string | null
+          trade_id: string
+          trade_type?: string
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          cancelled_reason?: string | null
+          created_at?: string
+          cycle_number?: number
+          dismissed?: boolean
+          id?: string
+          last_error?: string | null
+          next_retry_at?: string | null
+          notified_at?: string | null
+          pair?: string
+          processing_at?: string | null
+          push_sent_at?: string | null
+          remind_at?: string
+          reminder_stage?: string
+          retry_count?: number
+          status?: string
+          timeframe?: string | null
+          trade_id?: string
+          trade_type?: string
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "community_outcome_reminders_trade_id_fkey"
+            columns: ["trade_id"]
+            isOneToOne: false
+            referencedRelation: "trades"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       credit_transactions: {
         Row: {
           amount: number
@@ -351,6 +428,7 @@ export type Database = {
         Row: {
           actor_id: string | null
           body: string
+          community_reminder_id: string | null
           created_at: string
           id: string
           read_at: string | null
@@ -364,6 +442,7 @@ export type Database = {
         Insert: {
           actor_id?: string | null
           body: string
+          community_reminder_id?: string | null
           created_at?: string
           id?: string
           read_at?: string | null
@@ -377,6 +456,7 @@ export type Database = {
         Update: {
           actor_id?: string | null
           body?: string
+          community_reminder_id?: string | null
           created_at?: string
           id?: string
           read_at?: string | null
@@ -388,6 +468,13 @@ export type Database = {
           user_id?: string
         }
         Relationships: [
+          {
+            foreignKeyName: "notifications_community_reminder_id_fkey"
+            columns: ["community_reminder_id"]
+            isOneToOne: false
+            referencedRelation: "community_outcome_reminders"
+            referencedColumns: ["id"]
+          },
           {
             foreignKeyName: "notifications_scan_alert_id_fkey"
             columns: ["scan_alert_id"]
@@ -597,6 +684,7 @@ export type Database = {
           auto_scan_reminders: boolean
           avatar_url: string | null
           cash_ngn: number
+          community_outcome_reminders: boolean
           consistency_rule_cap_pct: number | null
           created_at: string
           creator_access_granted: boolean
@@ -660,6 +748,7 @@ export type Database = {
           auto_scan_reminders?: boolean
           avatar_url?: string | null
           cash_ngn?: number
+          community_outcome_reminders?: boolean
           consistency_rule_cap_pct?: number | null
           created_at?: string
           creator_access_granted?: boolean
@@ -723,6 +812,7 @@ export type Database = {
           auto_scan_reminders?: boolean
           avatar_url?: string | null
           cash_ngn?: number
+          community_outcome_reminders?: boolean
           consistency_rule_cap_pct?: number | null
           created_at?: string
           creator_access_granted?: boolean
@@ -1886,6 +1976,7 @@ export type Database = {
           auto_scan_reminders: boolean
           avatar_url: string | null
           cash_ngn: number
+          community_outcome_reminders: boolean
           consistency_rule_cap_pct: number | null
           created_at: string
           creator_access_granted: boolean

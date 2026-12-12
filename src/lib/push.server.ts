@@ -41,13 +41,86 @@ async function sendToSubscription(row: SubscriptionRow, payload: PushPayload) {
   return { ok: res.ok, status: res.status };
 }
 
+function isEndpointGoneStatus(status: number): boolean {
+  return status === 404 || status === 410;
+}
+
+function isAuthConfigPushStatus(status: number): boolean {
+  return status === 401 || status === 403;
+}
+
 function isPermanentPushStatus(status: number): boolean {
-  return status === 400 || status === 401 || status === 403 || status === 404 || status === 410 || status === 413;
+  return isEndpointGoneStatus(status) || isAuthConfigPushStatus(status) || status === 400 || status === 413;
+}
+
+export type PushSendSummary = {
+  sent: number;
+  failed: number;
+  permanentFailed: number;
+  transientFailed: number;
+  authFailed: number;
+  gonePruned: number;
+};
+
+/**
+ * Fans a payload to stored push subscriptions, pruning only endpoint-specific
+ * gone/unsubscribed endpoints (404/410) and leaving 400/401/403 intact.
+ */
+export async function dispatchPushSubscriptions(
+  subs: SubscriptionRow[],
+  payload: PushPayload,
+  sendFn: (row: SubscriptionRow, payload: PushPayload) => Promise<{ ok: boolean; status: number }>,
+  pruneDeadIds?: (ids: string[]) => Promise<void>,
+): Promise<PushSendSummary> {
+  if (!subs.length) {
+    return { sent: 0, failed: 0, permanentFailed: 0, transientFailed: 0, authFailed: 0, gonePruned: 0 };
+  }
+
+  let sent = 0;
+  let failed = 0;
+  let permanentFailed = 0;
+  let transientFailed = 0;
+  let authFailed = 0;
+  const dead: string[] = [];
+
+  await Promise.all(
+    subs.map(async (row) => {
+      try {
+        const res = await sendFn(row, payload);
+        if (res.ok) {
+          sent += 1;
+        } else {
+          failed += 1;
+          if (isEndpointGoneStatus(res.status)) dead.push(row.id);
+          if (isAuthConfigPushStatus(res.status)) authFailed += 1;
+          if (isPermanentPushStatus(res.status)) permanentFailed += 1;
+          else transientFailed += 1;
+          if (!isEndpointGoneStatus(res.status)) {
+            console.warn(
+              isAuthConfigPushStatus(res.status)
+                ? `[push] push auth/VAPID rejected (${res.status}) — subscription preserved`
+                : `[push] endpoint responded ${res.status}`,
+            );
+          }
+        }
+      } catch (err) {
+        failed += 1;
+        transientFailed += 1;
+        console.warn("[push] send failed", err instanceof Error ? err.message : err);
+      }
+    }),
+  );
+
+  if (dead.length && pruneDeadIds) {
+    await pruneDeadIds(dead);
+  }
+
+  return { sent, failed, permanentFailed, transientFailed, authFailed, gonePruned: dead.length };
 }
 
 /**
  * Fan-out a notification to every device a user registered.
- * Dead endpoints (404/410) are pruned so we stop retrying them.
+ * Only definitively expired/unsubscribed endpoints (404/410) are pruned.
  */
 export async function sendPushToUser(userId: string, payload: PushPayload) {
   // Validate VAPID config before checking subscriptions so callers can
@@ -60,42 +133,12 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
     .select("id, endpoint, p256dh, auth")
     .eq("user_id", userId);
 
-  if (!subs?.length) {
-    return { sent: 0, failed: 0, permanentFailed: 0, transientFailed: 0 };
-  }
-
-  let sent = 0;
-  let failed = 0;
-  let permanentFailed = 0;
-  let transientFailed = 0;
-  const dead: string[] = [];
-
-  await Promise.all(
-    (subs as SubscriptionRow[]).map(async (row) => {
-      try {
-        const res = await sendToSubscription(row, payload);
-        if (res.ok) {
-          sent += 1;
-        } else {
-          failed += 1;
-          if (res.status === 404 || res.status === 410) dead.push(row.id);
-          if (isPermanentPushStatus(res.status)) permanentFailed += 1;
-          else transientFailed += 1;
-          if (res.status !== 404 && res.status !== 410) {
-            console.warn(`[push] endpoint responded ${res.status}`);
-          }
-        }
-      } catch (err) {
-        failed += 1;
-        transientFailed += 1;
-        console.warn("[push] send failed", err instanceof Error ? err.message : err);
-      }
-    }),
+  return dispatchPushSubscriptions(
+    (subs ?? []) as SubscriptionRow[],
+    payload,
+    sendToSubscription,
+    async (dead) => {
+      await supabaseAdmin.from("push_subscriptions").delete().in("id", dead);
+    },
   );
-
-  if (dead.length) {
-    await supabaseAdmin.from("push_subscriptions").delete().in("id", dead);
-  }
-
-  return { sent, failed, permanentFailed, transientFailed };
 }

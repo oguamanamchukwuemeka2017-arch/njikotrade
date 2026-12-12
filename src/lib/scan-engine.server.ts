@@ -1370,6 +1370,82 @@ export async function runAnalysis(
  * The chart image is pulled from storage so large base64 payloads never sit in
  * the job row or travel through the request that started the scan.
  */
+export type ScanJobCompletionParams = {
+  jobId: string;
+  userId: string;
+  status: "done" | "error" | "queued";
+  result: any;
+  tradeId: string | null;
+  errorCode: string | null;
+  rpcFinish: () => Promise<{ error?: { message?: string } | null }>;
+  adminFallbackUpdate: (patch: {
+    status: "done" | "error" | "queued";
+    result?: any;
+    trade_id?: string | null;
+    error_code: string | null;
+    finished_at: string | null;
+    started_at?: null;
+  }) => Promise<{ error?: { message?: string } | null }>;
+  logger?: Pick<Console, "error" | "warn">;
+};
+
+/**
+ * Persists scan_jobs completion with explicit RPC error checking and an
+ * ownership-scoped admin fallback so a transient RPC failure after `trades`
+ * persistence cannot strand a completed job in `running`.
+ */
+export async function persistScanJobCompletion(params: ScanJobCompletionParams): Promise<boolean> {
+  const logger = params.logger ?? console;
+  let rpcErrMsg: string | null = null;
+  try {
+    const res = await params.rpcFinish();
+    if (!res?.error) return true;
+    rpcErrMsg = res.error.message || "finish_scan_job_rpc_error";
+  } catch (err) {
+    rpcErrMsg = err instanceof Error ? err.message : "finish_scan_job_exception";
+  }
+
+  logger.warn("[scan_jobs] finish_scan_job failed; trying scoped fallback", {
+    jobId: params.jobId,
+    status: params.status,
+    error: rpcErrMsg,
+  });
+
+  const patch: {
+    status: "done" | "error" | "queued";
+    result?: any;
+    trade_id?: string | null;
+    error_code: string | null;
+    finished_at: string | null;
+    started_at?: null;
+  } = {
+    status: params.status,
+    error_code: params.errorCode,
+    finished_at: params.status === "queued" ? null : new Date().toISOString(),
+  };
+  if (params.result != null) patch.result = params.result;
+  if (params.tradeId != null) patch.trade_id = params.tradeId;
+  if (params.status === "queued") patch.started_at = null;
+
+  try {
+    const fb = await params.adminFallbackUpdate(patch);
+    if (!fb?.error) return true;
+    logger.error("[scan_jobs] fallback completion update failed", {
+      jobId: params.jobId,
+      status: params.status,
+      error: fb.error.message || "fallback_update_error",
+    });
+    return false;
+  } catch (err) {
+    logger.error("[scan_jobs] fallback completion threw", {
+      jobId: params.jobId,
+      status: params.status,
+      error: err instanceof Error ? err.message : "fallback_exception",
+    });
+    return false;
+  }
+}
+
 export async function processScanJob(jobId: string, ctx: EngineCtx) {
   const { data: job, error: jobErr } = await ctx.supabase
     .from("scan_jobs")
@@ -1394,12 +1470,29 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
   if (claimed !== true) return { status: "queued" as const };
 
   const finish = async (status: "done" | "error", result: any, tradeId: string | null, code: string | null) => {
-    await ctx.supabase.rpc("finish_scan_job", {
-      _job_id: jobId,
-      _status: status,
-      _result: result,
-      _trade_id: tradeId,
-      _error_code: code,
+    await persistScanJobCompletion({
+      jobId,
+      userId: ctx.userId,
+      status,
+      result,
+      tradeId,
+      errorCode: code,
+      rpcFinish: async () =>
+        await ctx.supabase.rpc("finish_scan_job", {
+          _job_id: jobId,
+          _status: status,
+          _result: result,
+          _trade_id: tradeId,
+          _error_code: code,
+        }),
+      adminFallbackUpdate: async (patch) => {
+        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+        return await supabaseAdmin
+          .from("scan_jobs")
+          .update(patch)
+          .eq("id", jobId)
+          .eq("user_id", ctx.userId);
+      },
     });
   };
 

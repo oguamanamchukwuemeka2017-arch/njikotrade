@@ -9,7 +9,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { cancelScanReminder } from "@/lib/scan-reminders.functions";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/utils";
-import { playWatchChime, vibrateAlert } from "@/lib/alert-sound";
+import { claimChimeKey, playWatchChime, vibrateAlert } from "@/lib/alert-sound";
 
 export const activeWatchesQueryKey = ["scan-alerts", "active"] as const;
 
@@ -85,7 +85,6 @@ export function useActiveWatches() {
  */
 export function useWatchDueChime() {
   const { data: watches = [] } = useActiveWatches();
-  const chimedRef = useRef<Set<string>>(new Set());
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -96,10 +95,9 @@ export function useWatchDueChime() {
   useEffect(() => {
     const now = Date.now();
     const due = watches.filter((w) => new Date(w.remind_at).getTime() <= now);
-    const fresh = due.filter((w) => !chimedRef.current.has(w.id));
+    const fresh = due.filter((w) => claimChimeKey(`watch:${w.id}`));
     if (!fresh.length) return;
-    fresh.forEach((w) => chimedRef.current.add(w.id));
-    playWatchChime();
+    void playWatchChime();
     vibrateAlert();
     const first = fresh[0];
     toast(

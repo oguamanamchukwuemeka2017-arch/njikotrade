@@ -1,12 +1,27 @@
 /**
  * Distinct two-tone chime for watch reminders, generated with WebAudio
  * (no asset download, works offline). Browsers require a user gesture
- * before audio can play, so we prime the context on first interaction.
+ * before audio can play, so we prime/resume the context cleanly.
  */
 let ctx: AudioContext | null = null;
 let primed = false;
 
 const MUTE_KEY = "njiko.alertSound.muted";
+const chimedKeys = new Set<string>();
+
+export function claimChimeKey(key: string): boolean {
+  if (!key || chimedKeys.has(key)) return false;
+  chimedKeys.add(key);
+  return true;
+}
+
+export function hasChimedKey(key: string): boolean {
+  return chimedKeys.has(key);
+}
+
+export function resetChimeKeysForTests() {
+  chimedKeys.clear();
+}
 
 export function isAlertSoundMuted() {
   if (typeof window === "undefined") return false;
@@ -28,11 +43,16 @@ function getCtx(): AudioContext | null {
 
 /** Call from any user gesture so later programmatic chimes are allowed. */
 export function primeAlertSound() {
-  if (primed) return;
   const c = getCtx();
   if (!c) return;
   primed = true;
-  if (c.state === "suspended") void c.resume();
+  if (c.state === "suspended") {
+    void c.resume().catch(() => undefined);
+  }
+}
+
+export function isAlertSoundPrimed() {
+  return primed;
 }
 
 function tone(c: AudioContext, freq: number, start: number, duration: number, gainPeak: number) {
@@ -48,16 +68,27 @@ function tone(c: AudioContext, freq: number, start: number, duration: number, ga
   osc.stop(start + duration + 0.05);
 }
 
-/** Rising 3-note "ping-ping-pong" — distinct from generic OS notifications. */
-export function playWatchChime() {
-  if (isAlertSoundMuted()) return;
+/**
+ * Awaits mobile AudioContext resume before scheduling tones so waking from
+ * background/suspended Safari/Chrome plays reliably without silence.
+ */
+export async function playWatchChime(): Promise<boolean> {
+  if (isAlertSoundMuted()) return false;
   const c = getCtx();
-  if (!c) return;
-  if (c.state === "suspended") void c.resume();
-  const t = c.currentTime + 0.02;
-  tone(c, 880, t, 0.16, 0.25);
-  tone(c, 1174.66, t + 0.16, 0.16, 0.25);
-  tone(c, 1567.98, t + 0.32, 0.42, 0.22);
+  if (!c) return false;
+  try {
+    if (c.state === "suspended") {
+      await c.resume();
+    }
+    if (c.state !== "running") return false;
+    const t = c.currentTime + 0.02;
+    tone(c, 880, t, 0.16, 0.25);
+    tone(c, 1174.66, t + 0.16, 0.16, 0.25);
+    tone(c, 1567.98, t + 0.32, 0.42, 0.22);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Short haptic buzz where supported, paired with the chime. */
