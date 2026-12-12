@@ -14,7 +14,11 @@ import {
   ReminderActionControl,
   SetupExpiryCard,
 } from "@/components/ScanTimingCards";
-import { parseDynamicScanReminders } from "@/lib/dynamic-scan-reminders";
+import {
+  formatReminderLocalTime,
+  parseDynamicScanReminders,
+  resolveAuthoritativeSetupExpiry,
+} from "@/lib/dynamic-scan-reminders";
 import {
   resolveScanReminderState,
   selectScanReminderForKind,
@@ -151,6 +155,111 @@ describe("Stage 2 Reminder UI: Check Back & Setup Expiry cards", () => {
     expect(html).toContain("Notify me for setup_expiry");
     expect(html).toContain("never triggers an automatic scan or trade");
     expect(html).toContain("reassess before acting");
+  });
+
+  it("enables Setup Expiry Notify me on Lean Sell + SELL LIMIT using Option 3A deterministic pendingValidUntil clock", () => {
+    const futureScanIso = new Date(Date.now() - 2 * 60_000).toISOString();
+    const expectedUntil = resolveAuthoritativeSetupExpiry({
+      isBinary: false,
+      scannedAt: futureScanIso,
+      timeframe: "H1",
+      orderType: "SELL LIMIT",
+      userTimeZone: "Africa/Lagos",
+    })!;
+    const expectedClock = formatReminderLocalTime(expectedUntil.remindAt, "Africa/Lagos")!;
+
+    const html = renderToStaticMarkup(
+      React.createElement(ScanResultView, {
+        pair: "XAUUSD",
+        timeframe: "H1",
+        tradeId: "t-lean-sell-ui",
+        scanJobId: "job-lean-sell-ui",
+        scannedAt: futureScanIso,
+        userTimeZone: "Africa/Lagos",
+        autoScanReminders: true,
+        isPropFirm: false,
+        sample: false,
+        onUpgrade: vi.fn(),
+        data: {
+          trade_bias: "Lean Sell",
+          score: 65,
+          confidence_pct: 65,
+          risk_reward_ratio: 2.4,
+          binary_direction: "Sell",
+          pending_order_type: "SELL LIMIT",
+          pending_entry: 3731,
+          pending_stop_loss: 3745,
+          pending_take_profit: 3697,
+          next_scan_suggestion: "Check in 120 minutes",
+          execution: { expiry_suggestion: "Valid for 310 minutes" },
+        } as any,
+      }),
+    );
+
+    expect(html).toContain("SELL LIMIT");
+    expect(html).toContain(`Valid until ${expectedClock}`);
+    expect(html).toContain("Notify me for check_back");
+    expect(html).toContain("Notify me for setup_expiry");
+    expect(html).not.toContain("Setup expiry reminders apply only to valid pending");
+  });
+
+  it("enables Check Back Notify me on missing_prices_only holds with explicit future schedule and hides misleading fallback clocks when absent", () => {
+    const futureScanIso = new Date(Date.now() - 60_000).toISOString();
+    const withScheduleHtml = renderToStaticMarkup(
+      React.createElement(ScanResultView, {
+        pair: "XAUUSD",
+        timeframe: "H1",
+        tradeId: "t-missing-cb",
+        scanJobId: "job-missing-cb",
+        scannedAt: futureScanIso,
+        userTimeZone: "Africa/Lagos",
+        autoScanReminders: true,
+        isPropFirm: false,
+        sample: false,
+        onUpgrade: vi.fn(),
+        data: {
+          trade_bias: "WAIT",
+          score: 55,
+          confidence_pct: 45,
+          invalidation_triggered: true,
+          invalidation_reason: "Safety check: prices missing/invalid: entry=null, SL=null, TP2=null",
+          hard_block_triggered: true,
+          reminder_safety_hold: "missing_prices_only",
+          next_scan_suggestion: "Check in 60 minutes",
+        } as any,
+      }),
+    );
+    expect(withScheduleHtml).toContain("Notify me for check_back");
+    expect(withScheduleHtml).not.toContain("Notify me for setup_expiry");
+
+    const withoutScheduleHtml = renderToStaticMarkup(
+      React.createElement(ScanResultView, {
+        pair: "XAUUSD",
+        timeframe: "H1",
+        tradeId: "t-missing-nocb",
+        scanJobId: "job-missing-nocb",
+        scannedAt: futureScanIso,
+        userTimeZone: "Africa/Lagos",
+        autoScanReminders: true,
+        isPropFirm: false,
+        sample: false,
+        onUpgrade: vi.fn(),
+        data: {
+          trade_bias: "WAIT",
+          score: 55,
+          confidence_pct: 45,
+          invalidation_triggered: true,
+          invalidation_reason: "Safety check: prices missing/invalid: entry=null, SL=null, TP2=null",
+          hard_block_triggered: true,
+          reminder_safety_hold: "missing_prices_only",
+          next_scan_suggestion: null,
+        } as any,
+      }),
+    );
+    expect(withoutScheduleHtml).toContain("Check back");
+    expect(withoutScheduleHtml).toContain("Unavailable");
+    expect(withoutScheduleHtml).not.toContain("Check back at ");
+    expect(withoutScheduleHtml).not.toContain("Notify me for check_back");
   });
 
   it("shows qualitative Check Back guidance and disables notification activation when no explicit time exists", () => {
@@ -457,11 +566,16 @@ describe("Stage 2 Reminder UI: Check Back & Setup Expiry cards", () => {
       },
     ];
     const html = renderToStaticMarkup(
-      React.createElement(ActiveWatchesList, { watches, onCancel: vi.fn() }),
+      React.createElement(ActiveWatchesList, {
+        watches,
+        timeZone: "Africa/Lagos",
+        onCancel: vi.fn(),
+      }),
     );
     expect(html).toContain("Check Back");
     expect(html).toContain("Setup Expiry");
     expect(html).toContain("Manual Watch");
+    expect(html).toContain("(Africa/Lagos)");
     expect(html).toContain("XAUUSD · M15");
     expect(html).toContain("EURUSD · H1");
     expect(html).toContain("#job-11");

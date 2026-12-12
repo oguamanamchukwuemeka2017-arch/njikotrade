@@ -18,6 +18,7 @@ import { CreatorLink } from "@/components/CreatorLink";
 import { useLikeMutation } from "@/lib/social";
 import { ShareSheet } from "@/components/ShareSheet";
 import { useEntryWindow, pendingWindowMinutes } from "@/lib/expiry";
+import { formatReminderLocalTime, resolveIanaTimeZone } from "@/lib/dynamic-scan-reminders";
 import { pendingValidUntil } from "@/lib/scan-timers";
 import { MarkTriggeredControls } from "@/components/MarkTriggeredControls";
 import { SettleTradeControls } from "@/components/SettleTradeControls";
@@ -164,6 +165,8 @@ export function TradeCard({
   // Expired pending cards are historical record: viewable without paying.
   const unlocked = unlockedBase || pendingExpired;
   const profileQ = useMyProfile();
+  const userTimeZone = resolveIanaTimeZone((profileQ.data as any)?.timezone) ?? "Africa/Lagos";
+  const pendingClock = isPending && pendingUntil ? formatReminderLocalTime(pendingUntil, userTimeZone) : null;
   const dirRaw = (trade.direction || "").trim().toUpperCase();
   // Older rows saved before direction was persisted fall back to the level
   // geometry (TP beyond entry = BUY) so the card never renders a blank side.
@@ -431,9 +434,12 @@ export function TradeCard({
             )}
           </div>
         ) : (
-          <div className="mt-3 flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-[11px] font-bold text-success">
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-[11px] font-bold text-success">
             <Timer className="h-3.5 w-3.5" />
-            {isPending ? "Order valid" : "Entry open"} · <span className="tabular-nums">{entryWindow.longLabel}</span>
+            <span>
+              {isPending ? "Order valid" : "Entry open"} · <span className="tabular-nums">{entryWindow.longLabel}</span>
+              {pendingClock ? ` · until ${pendingClock}` : ""}
+            </span>
             <span className="ml-auto font-semibold text-muted-foreground capitalize">
               {chosenWindow ? `${chosenWindow} min` : isPending ? "pending" : trade.trade_type} window
             </span>

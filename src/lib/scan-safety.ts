@@ -61,9 +61,90 @@ function cleanText(value: any): any {
   return value;
 }
 
+/**
+ * Detects whether a missing-prices failure coexists with any structural safety
+ * defect (pre-existing AI hard block/invalidation, prop-firm hard block, bad
+ * partial geometry, sub-floor partial stop distance, or sub-minimum R:R).
+ */
+function hasCoexistingStructuralFailure(
+  raw: Record<string, any>,
+  pair: string,
+  config?: MinStopConfig,
+): boolean {
+  if (raw.hard_block_triggered === true || raw.invalidation_triggered === true) return true;
+
+  const flagText = JSON.stringify(raw.flags ?? "").toLowerCase();
+  if (/hard[_\s-]?block|prop[_\s-]?firm[_\s-]?(?:breach|violation|block)/i.test(flagText)) {
+    return true;
+  }
+
+  const pending = !!raw.pending_order_type;
+  const order = `${raw.pending_order_type ?? ""} ${raw.entry_order_type ?? ""} ${raw.trade_bias ?? ""}`.toUpperCase();
+  const hasSellHint = /SELL|SHORT|BEAR/.test(order);
+  const hasBuyHint = /BUY|LONG|BULL/.test(order);
+  const rawEntry = pending ? raw.pending_entry : raw.entry;
+  const rawStop = pending ? raw.pending_stop_loss : raw.stop_loss;
+  const rawTarget = pending ? raw.pending_take_profit : raw.tp2 ?? raw.take_profit;
+
+  // Reject explicitly non-positive numeric values supplied on execution keys.
+  for (const candidate of [rawEntry, rawStop, rawTarget, raw.entry_zone_low, raw.entry_zone_high, raw.tp1, raw.tp3]) {
+    if (candidate != null && candidate !== "" && price(candidate) == null) return true;
+  }
+
+  const entry = price(rawEntry);
+  const low = pending ? entry : price(raw.entry_zone_low) ?? entry;
+  const high = pending ? entry : price(raw.entry_zone_high) ?? entry;
+  const stop = price(rawStop);
+  const target = price(rawTarget);
+  if (low != null && high != null && low > high) return true;
+  if (entry != null && low != null && high != null && (entry < low || entry > high)) return true;
+
+  if (!hasSellHint && !hasBuyHint) return false;
+  const sell = hasSellHint && !hasBuyHint;
+  const fill = entry == null ? null : sell ? (low ?? entry) : (high ?? entry);
+
+  if (fill != null && stop != null) {
+    if (sell ? stop <= (high ?? fill) : stop >= (low ?? fill)) return true;
+    const floor = pair ? minStopFor(pair, config) : null;
+    const dist = sell ? stop - (high ?? fill) : (low ?? fill) - stop;
+    if (floor != null && dist + 1e-8 < floor) return true;
+  }
+  if (fill != null && target != null && (sell ? target >= fill : target <= fill)) return true;
+  if (fill != null && !pending) {
+    for (const tp of [raw.tp1, raw.tp3]) {
+      if (tp == null || tp === "") continue;
+      const n = price(tp);
+      if (n == null || (sell ? n >= fill : n <= fill)) return true;
+    }
+  }
+  const minRr = pending ? PENDING_MIN_RR : MIN_RR;
+  if (raw.risk_reward_ratio != null && Number.isFinite(Number(raw.risk_reward_ratio))) {
+    if (Number(raw.risk_reward_ratio) + 1e-8 < minRr) return true;
+  }
+  return false;
+}
+
 /** Cleans both canonical and nested aliases, so saved JSON cannot contradict WAIT. */
-export function cleanSafetyDowngrade<T extends Record<string, any>>(raw: T, issue: SafetyIssue): T {
+export function cleanSafetyDowngrade<T extends Record<string, any>>(
+  raw: T,
+  issue: SafetyIssue,
+  ctx?: { pair?: string; config?: MinStopConfig },
+): T {
+  const missingPricesOnly =
+    issue.kind === "prices" && !hasCoexistingStructuralFailure(raw, ctx?.pair ?? "", ctx?.config);
   const result: Record<string, any> = cleanText(structuredClone(raw));
+  const preservedNextScan = missingPricesOnly ? result.next_scan_suggestion ?? null : null;
+  const preservedNextTrigger = missingPricesOnly ? result.next_check_trigger ?? null : null;
+  const preservedAlerts =
+    missingPricesOnly && result.alerts && typeof result.alerts === "object"
+      ? {
+          next_check: result.alerts.next_check ?? null,
+          next_check_trigger: result.alerts.next_check_trigger ?? null,
+          next_check_schedule: Array.isArray(result.alerts.next_check_schedule)
+            ? result.alerts.next_check_schedule
+            : null,
+        }
+      : null;
   const reason = `Safety check: ${issue.reason}`;
   result.trade_bias = "WAIT";
   result.confidence_pct = Math.min(45, Math.max(0, Number(result.confidence_pct) || 0));
@@ -72,7 +153,12 @@ export function cleanSafetyDowngrade<T extends Record<string, any>>(raw: T, issu
   result.invalidation_reason = reason;
   result.hard_block_triggered = true;
   result.hard_block_reason = reason;
+  result.reminder_safety_hold = missingPricesOnly ? "missing_prices_only" : "hard_block";
   for (const key of ["entry", "stop_loss", "take_profit", "entry_zone_low", "entry_zone_high", "tp1", "tp2", "tp3", "pending_order_type", "pending_entry", "pending_stop_loss", "pending_take_profit", "pending_lot_size", "pending_note", "break_even_trigger", "conditional_entry", "next_scan_suggestion", "next_check_trigger", "alert_text", "ai_summary", "risk_reward_ratio", "execution_authorization", "direction_coherence"]) result[key] = null;
+  if (missingPricesOnly) {
+    result.next_scan_suggestion = preservedNextScan;
+    result.next_check_trigger = preservedNextTrigger;
+  }
   if (result.coach_notes && typeof result.coach_notes === "object" && !Array.isArray(result.coach_notes)) {
     for (const key of Object.keys(result.coach_notes)) if (/praise|execution|consistency|tp1/i.test(key)) delete result.coach_notes[key];
   }
@@ -89,6 +175,12 @@ export function cleanSafetyDowngrade<T extends Record<string, any>>(raw: T, issu
     }
   }
   if (result.alerts) for (const key of Object.keys(result.alerts)) result.alerts[key] = null;
+  if (preservedAlerts) {
+    result.alerts = {
+      ...(result.alerts && typeof result.alerts === "object" ? result.alerts : {}),
+      ...preservedAlerts,
+    };
+  }
   const gates = result.gates ?? {};
   const keys = Object.keys(gates).filter(k => gates[k] && typeof gates[k] === "object");
   const key = keys.find(k => /risk|execution|reward|stop|geometry/i.test(k)) ??
@@ -118,5 +210,5 @@ export async function repairScanSafety<T extends Record<string, any>>(
     return { result: candidate, retryUsed: true, downgraded: false, reason: null, originalReason: issue.reason };
   }
   const finalIssue = candidate ? checkScanSafety(candidate, pair, config) ?? issue : issue;
-  return { result: cleanSafetyDowngrade(original, finalIssue), retryUsed: true, downgraded: true, reason: finalIssue.reason, originalReason: issue.reason };
+  return { result: cleanSafetyDowngrade(original, finalIssue, { pair, config }), retryUsed: true, downgraded: true, reason: finalIssue.reason, originalReason: issue.reason };
 }

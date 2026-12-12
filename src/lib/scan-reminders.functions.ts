@@ -138,6 +138,9 @@ export const getSavedScanForView = createServerFn({ method: "POST" })
       gates_passed: trade.gates_passed,
       invalidation_triggered: Boolean(trade.invalidation_triggered),
       invalidation_reason: trade.invalidation_reason,
+      safety_downgraded: Boolean(audit.safety_downgraded),
+      reminder_safety_hold:
+        sources.reminder_safety_hold ?? audit.reminder_safety_hold ?? null,
       confidence_pct: trade.confidence_pct,
       trade_bias: trade.trade_bias,
       risk_reward_ratio: trade.risk_reward_ratio,

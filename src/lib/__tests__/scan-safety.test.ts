@@ -56,4 +56,76 @@ describe("scan safety", () => {
     expect(safetyKeepsFullCharge(true, false)).toBe(true);
     expect(safetyKeepsFullCharge(false, false)).toBe(false);
   });
+
+  it("classifies missing-prices-only holds separately to preserve safe Check Back schedules while keeping execution blocked", () => {
+    const missingOnly = cleanSafetyDowngrade(
+      {
+        trade_bias: "BUY",
+        confidence_pct: 60,
+        entry: null,
+        stop_loss: null,
+        take_profit: null,
+        next_scan_suggestion: "Check in 60 minutes.",
+        alert_text: "Enter now!",
+        alerts: {
+          alert_text: "Enter now!",
+          copy_paste_alert: "BUY NOW",
+          next_check: "60 minutes",
+          next_check_schedule: [{ time: "22:00 WAT", action: "Reassess structure cleanly." }],
+        },
+      },
+      { kind: "prices", reason: "prices missing/invalid: entry=null, SL=null, TP2=null" },
+      { pair: "XAUUSD", config: DEFAULT_MIN_STOP },
+    ) as Record<string, any>;
+
+    expect(missingOnly.trade_bias).toBe("WAIT");
+    expect(missingOnly.confidence_pct).toBe(45);
+    expect(missingOnly.entry).toBeNull();
+    expect(missingOnly.stop_loss).toBeNull();
+    expect(missingOnly.take_profit).toBeNull();
+    expect(missingOnly.execution_authorization).toBeNull();
+    expect(missingOnly.invalidation_triggered).toBe(true);
+    expect(missingOnly.hard_block_triggered).toBe(true);
+    expect(missingOnly.reminder_safety_hold).toBe("missing_prices_only");
+    expect(missingOnly.alert_text).toBeNull();
+    expect(missingOnly.alerts.alert_text).toBeNull();
+    expect(missingOnly.alerts.copy_paste_alert).toBeNull();
+    expect(missingOnly.next_scan_suggestion).toBe("Check in 60 minutes.");
+    expect(missingOnly.alerts.next_check_schedule).toEqual([
+      { time: "22:00 WAT", action: "Reassess structure cleanly." },
+    ]);
+
+    // Missing prices coexisting with wrong-side partial SL or pre-existing hard block MUST stay hard_block.
+    const coexistingGeom = cleanSafetyDowngrade(
+      {
+        trade_bias: "BUY",
+        entry: 3700,
+        stop_loss: 3710, // wrong side for BUY while tp2 missing
+        tp2: null,
+        next_scan_suggestion: "Check in 60 minutes.",
+        alerts: { next_check_schedule: [{ time: "22:00 WAT", action: "Reassess." }] },
+      },
+      { kind: "prices", reason: "prices missing/invalid: entry=3700, SL=3710, TP2=null" },
+      { pair: "XAUUSD", config: DEFAULT_MIN_STOP },
+    ) as Record<string, any>;
+    expect(coexistingGeom.reminder_safety_hold).toBe("hard_block");
+    expect(coexistingGeom.next_scan_suggestion).toBeNull();
+    expect(coexistingGeom.alerts.next_check_schedule).toBeNull();
+
+    const preBlocked = cleanSafetyDowngrade(
+      {
+        trade_bias: "BUY",
+        entry: null,
+        stop_loss: null,
+        tp2: null,
+        hard_block_triggered: true,
+        hard_block_reason: "News event hard block",
+        next_scan_suggestion: "Check in 60 minutes.",
+      },
+      { kind: "prices", reason: "prices missing/invalid: entry=null, SL=null, TP2=null" },
+      { pair: "XAUUSD", config: DEFAULT_MIN_STOP },
+    ) as Record<string, any>;
+    expect(preBlocked.reminder_safety_hold).toBe("hard_block");
+    expect(preBlocked.next_scan_suggestion).toBeNull();
+  });
 });

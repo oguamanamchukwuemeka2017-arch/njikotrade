@@ -20,12 +20,15 @@
  * bounded exponential backoff retries for transient failures.
  */
 import {
+  evaluateCheckBackEligibility,
+  evaluateSetupExpiryEligibility,
   formatReminderLocalTime,
   parseDynamicScanReminders,
+  resolveAuthoritativeSetupExpiry,
   type DynamicReminderKind,
   type ParsedScanReminder,
 } from "@/lib/dynamic-scan-reminders";
-import { hasResultValue, showPendingResult } from "@/lib/result-display";
+import { hasResultValue } from "@/lib/result-display";
 import { sendPushToUser } from "@/lib/push.server";
 
 export type ReminderType = "manual" | DynamicReminderKind;
@@ -76,6 +79,8 @@ export type TradeStateRow = {
   settled_at: string | null;
   invalidation_triggered: boolean | null;
   triggered_at: string | null;
+  invalidation_reason?: string | null;
+  scan_audit?: Record<string, any> | null;
 };
 
 export type StoredTradeRecord = TradeStateRow & {
@@ -87,6 +92,11 @@ export type StoredTradeRecord = TradeStateRow & {
   scan_mode: string | null;
   trade_bias: string | null;
   pending_order_type: string | null;
+  entry?: number | null;
+  pending_entry?: number | null;
+  pending_sl?: number | null;
+  pending_tp?: number | null;
+  invalidation_reason?: string | null;
   management_next_check: string | null;
   scan_audit: Record<string, any> | null;
 };
@@ -284,6 +294,9 @@ export function buildReminderSourceSnapshot(
     binary_direction: parsed.binary_direction ?? null,
     binary_expiry: parsed.binary_expiry ?? null,
     pending_order_type: parsed.pending_order_type ?? null,
+    pending_entry: parsed.pending_entry ?? null,
+    pending_stop_loss: parsed.pending_stop_loss ?? null,
+    pending_take_profit: parsed.pending_take_profit ?? null,
     pending_note: parsed.pending_note ?? null,
     pending_order: parsed.pending_order
       ? {
@@ -307,7 +320,11 @@ export function buildReminderSourceSnapshot(
         }
       : null,
     invalidation_triggered: Boolean(parsed.invalidation_triggered),
+    invalidation_reason: parsed.invalidation_reason ?? null,
     hard_block_triggered: Boolean(parsed.hard_block_triggered),
+    hard_block_reason: (parsed as any).hard_block_reason ?? null,
+    reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
+    execution_authorization: (parsed as any).execution_authorization ?? null,
   };
 }
 
@@ -328,7 +345,7 @@ export function createSupabaseReminderStore(client: any): ReminderStore {
       const { data, error } = await client
         .from("trades")
         .select(
-          "id, user_id, pair, timeframe, status, settled_at, invalidation_triggered, triggered_at, scanned_at, created_at, scan_mode, trade_bias, pending_order_type, management_next_check, scan_audit",
+          "id, user_id, pair, timeframe, status, settled_at, invalidation_triggered, invalidation_reason, triggered_at, scanned_at, created_at, scan_mode, trade_bias, entry, pending_order_type, pending_entry, pending_sl, pending_tp, management_next_check, scan_audit",
         )
         .eq("id", tradeId)
         .maybeSingle();
@@ -514,7 +531,7 @@ export function createSupabaseReminderStore(client: any): ReminderStore {
       if (!tradeIds.length) return {};
       const { data, error } = await client
         .from("trades")
-        .select("id, status, settled_at, invalidation_triggered, triggered_at")
+        .select("id, status, settled_at, invalidation_triggered, invalidation_reason, triggered_at, scan_audit")
         .in("id", tradeIds);
       if (error) throw error;
       const map: Record<string, TradeStateRow> = {};
@@ -640,7 +657,20 @@ function isTradeTerminalOrInvalidated(
   if (TERMINAL_TRADE_STATUSES.has(String(trade.status ?? "").trim().toUpperCase())) {
     return { closed: true, reason: "trade_closed" };
   }
-  if (trade.invalidation_triggered === true) return { closed: true, reason: "setup_invalidated" };
+  if (trade.invalidation_triggered === true) {
+    const checkBackHold = evaluateCheckBackEligibility({
+      result: trade.scan_audit?.reminder_sources ?? {
+        reminder_safety_hold: trade.scan_audit?.reminder_safety_hold ?? null,
+        invalidation_triggered: trade.invalidation_triggered,
+        invalidation_reason: trade.invalidation_reason,
+      },
+      tradeInvalidated: trade.invalidation_triggered,
+      tradeInvalidationReason: trade.invalidation_reason,
+    });
+    if (!(reminderType === "check_back" && checkBackHold.eligible)) {
+      return { closed: true, reason: "setup_invalidated" };
+    }
+  }
   if (reminderType === "setup_expiry" && trade.triggered_at != null) {
     return { closed: true, reason: "pending_triggered" };
   }
@@ -667,8 +697,9 @@ function buildReminderNote(
     };
   }
 
+  const expiryCheck = evaluateSetupExpiryEligibility({ result: parsed });
   const pendingType =
-    showPendingResult(parsed.trade_bias) && hasResultValue(parsed.pending_order_type)
+    expiryCheck.eligible && expiryCheck.kind === "pending" && hasResultValue(parsed.pending_order_type)
       ? String(parsed.pending_order_type).trim()
       : null;
   return {
@@ -691,6 +722,12 @@ function reconstructStoredScanResult(
     return {
       ...sources,
       invalidation_triggered: Boolean(trade.invalidation_triggered || sources.invalidation_triggered),
+      invalidation_reason: sources.invalidation_reason ?? trade.invalidation_reason ?? null,
+      reminder_safety_hold:
+        sources.reminder_safety_hold ?? trade.scan_audit?.reminder_safety_hold ?? null,
+      pending_entry: sources.pending_entry ?? trade.pending_entry,
+      pending_stop_loss: sources.pending_stop_loss ?? trade.pending_sl,
+      pending_take_profit: sources.pending_take_profit ?? trade.pending_tp,
       next_check_trigger: sources.next_check_trigger ?? trade.management_next_check ?? null,
     };
   }
@@ -699,8 +736,12 @@ function reconstructStoredScanResult(
     mode: trade.scan_mode === "management" ? "trade_management" : trade.scan_mode ?? "entry",
     trade_bias: trade.trade_bias,
     pending_order_type: trade.pending_order_type,
+    pending_entry: trade.pending_entry,
+    pending_stop_loss: trade.pending_sl,
+    pending_take_profit: trade.pending_tp,
     next_check_trigger: trade.management_next_check,
     invalidation_triggered: Boolean(trade.invalidation_triggered),
+    invalidation_reason: trade.invalidation_reason ?? null,
   };
 }
 
@@ -770,61 +811,74 @@ export async function activateScanReminderWithStore(
   }
 
   const storedResult = reconstructStoredScanResult(trade, effectiveJobForResult);
-  if (
-    !storedResult ||
-    trade.invalidation_triggered === true ||
-    storedResult.invalidation_triggered === true ||
-    storedResult.hard_block_triggered === true
-  ) {
-    return {
-      ok: false,
-      code: "setup_invalidated",
-      reason: "Setup was invalidated or blocked — reminder is unavailable.",
-    };
-  }
-
-  if (input.reminderType === "setup_expiry") {
-    if (trade.triggered_at != null) {
-      return {
-        ok: false,
-        code: "already_triggered",
-        reason: "Order has already triggered — setup expiry no longer applies.",
-      };
-    }
-    const isMgmt =
-      trade.scan_mode === "management" ||
-      storedResult.scan_mode === "trade_management" ||
-      storedResult.mode === "trade_management";
-    const isBinary =
-      storedResult.scan_mode === "binary" ||
-      storedResult.mode === "binary" ||
-      Boolean(storedResult.binary_direction);
-    const actionableForExpiry =
-      !isMgmt &&
-      (isBinary
-        ? storedResult.binary_direction === "UP" || storedResult.binary_direction === "DOWN"
-        : showPendingResult(storedResult.trade_bias) &&
-          !/^(?:neutral\b|no trade\b)/i.test(String(storedResult.trade_bias ?? "").trim()));
-    if (!actionableForExpiry) {
-      return {
-        ok: false,
-        code: "not_actionable",
-        reason: "Setup expiry reminders apply only to valid pending or binary setups.",
-      };
-    }
-  }
+  const safetyDowngraded =
+    trade.scan_audit && typeof trade.scan_audit === "object"
+      ? Boolean((trade.scan_audit as Record<string, any>).safety_downgraded)
+      : false;
 
   const scannedAt = effectiveJobForResult?.finished_at ?? trade.scanned_at ?? trade.created_at;
   if (!scannedAt) {
     return { ok: false, code: "no_explicit_time", reason: "Scan completion timestamp missing." };
   }
-
   const userTimeZone = await store.loadUserTimeZone(input.userId);
-  const extracted = parseDynamicScanReminders(storedResult, {
-    scannedAt,
-    userTimeZone,
-  });
-  const parsedReminder = extracted[input.reminderType];
+
+  let parsedReminder: ParsedScanReminder | null = null;
+  if (input.reminderType === "setup_expiry") {
+    const expiryEligibility = evaluateSetupExpiryEligibility({
+      result: storedResult,
+      tradeScanMode: trade.scan_mode,
+      tradeTriggeredAt: trade.triggered_at,
+      tradeInvalidated: trade.invalidation_triggered,
+      tradeInvalidationReason: trade.invalidation_reason,
+      tradePendingOrderType: trade.pending_order_type,
+      tradeBias: trade.trade_bias,
+      tradeEntry: trade.entry,
+      tradePendingEntry: trade.pending_entry,
+      tradePendingSl: trade.pending_sl,
+      tradePendingTp: trade.pending_tp,
+      safetyDowngraded,
+    });
+    if (!expiryEligibility.eligible) {
+      return {
+        ok: false,
+        code: expiryEligibility.code,
+        reason: expiryEligibility.reason,
+      };
+    }
+
+    const authoritativeTf =
+      (typeof storedResult?.detected_timeframe === "string" && storedResult.detected_timeframe.trim()
+        ? storedResult.detected_timeframe.trim()
+        : null) ?? trade.timeframe;
+    parsedReminder = resolveAuthoritativeSetupExpiry({
+      isBinary: expiryEligibility.kind === "binary",
+      scannedAt,
+      timeframe: authoritativeTf,
+      orderType: expiryEligibility.pendingOrderType,
+      userTimeZone,
+    });
+  } else {
+    const checkBackEligibility = evaluateCheckBackEligibility({
+      result: storedResult,
+      tradeInvalidated: trade.invalidation_triggered,
+      tradeInvalidationReason: trade.invalidation_reason,
+      safetyDowngraded,
+    });
+    if (!checkBackEligibility.eligible) {
+      return {
+        ok: false,
+        code: checkBackEligibility.code,
+        reason: checkBackEligibility.reason,
+      };
+    }
+
+    const extracted = parseDynamicScanReminders(storedResult, {
+      scannedAt,
+      userTimeZone,
+    });
+    parsedReminder = extracted.check_back;
+  }
+
   if (!parsedReminder) {
     return {
       ok: false,
@@ -870,13 +924,14 @@ export async function activateScanReminderWithStore(
     };
   }
 
-  const tfRaw = storedResult.detected_timeframe ?? trade.timeframe ?? null;
+  const safeStoredResult = storedResult ?? {};
+  const tfRaw = safeStoredResult.detected_timeframe ?? trade.timeframe ?? null;
   const timeframe = typeof tfRaw === "string" && tfRaw.trim() ? tfRaw.trim() : null;
   const { zoneLabel, note } = buildReminderNote(
     input.reminderType,
     parsedReminder,
     trade.pair,
-    storedResult,
+    safeStoredResult,
   );
 
   const inserted = await store.insertOptInReminder({

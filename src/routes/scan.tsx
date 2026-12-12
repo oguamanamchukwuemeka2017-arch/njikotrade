@@ -55,9 +55,15 @@ import {
 import { openTopUpSheet } from "@/lib/topup-sheet";
 import { prepareChartImage } from "@/lib/image-prep";
 import { latestEntryLine } from "@/lib/latest-entry";
-import { binaryClock, checkBackAt, hasOtcFlag, pendingValidUntil } from "@/lib/scan-timers";
+import { binaryClock, hasOtcFlag, pendingValidUntil } from "@/lib/scan-timers";
 import { BinaryClockCard, CheckBackCard, OtcFeedBanner, PendingValidUntilCard } from "@/components/ScanTimingCards";
-import { parseCheckBackReminder, parseDynamicScanReminders, parseSetupExpiryReminder } from "@/lib/dynamic-scan-reminders";
+import {
+  evaluateCheckBackEligibility,
+  evaluateSetupExpiryEligibility,
+  parseCheckBackReminder,
+  parseDynamicScanReminders,
+  resolveAuthoritativeSetupExpiry,
+} from "@/lib/dynamic-scan-reminders";
 import { resolveScanReminderState, useScanReminderController } from "@/lib/scan-reminder-client";
 import { getSavedScanForView } from "@/lib/scan-reminders.functions";
 import {
@@ -1413,15 +1419,11 @@ export function ScanResultView({
     : null;
   const isConditional = /CONDITIONAL/i.test(String(data?.trade_bias ?? ""));
   const marketLive = actionable && !pendingType;
-  const checkBack = !sample && !pendingType && !marketLive && scannedAt
-    ? checkBackAt({ scannedAt, timeframe: detectedTf, kind: isConditional ? "manage" : "wait" })
-    : null;
   const extractedReminders =
     !sample && scannedAt
       ? parseDynamicScanReminders(data as any, { scannedAt, userTimeZone })
       : null;
   const parsedCheckBack = extractedReminders?.check_back ?? null;
-  const parsedSetupExpiry = extractedReminders?.setup_expiry ?? null;
   const checkBackQualitative =
     [
       typeof data?.next_scan_suggestion === "string" ? data.next_scan_suggestion : null,
@@ -1435,6 +1437,13 @@ export function ScanResultView({
   const invalidationBlocked = Boolean(
     data?.invalidation_triggered || (data as any)?.hard_block_triggered,
   );
+  const checkBackEligibility = evaluateCheckBackEligibility({
+    result: data as any,
+    tradeInvalidated: Boolean(data?.invalidation_triggered),
+    tradeInvalidationReason: data?.invalidation_reason ?? null,
+    safetyDowngraded: Boolean((data as any)?.safety_downgraded),
+  });
+  const checkBackBlocked = !checkBackEligibility.eligible;
   const reminderCtrl = useScanReminderController({
     tradeId,
     scanJobId,
@@ -1443,7 +1452,7 @@ export function ScanResultView({
   const checkBackControl = resolveScanReminderState({
     serverRow: reminderCtrl.getRow("check_back"),
     parsedReminder: parsedCheckBack,
-    invalidationBlocked,
+    invalidationBlocked: checkBackBlocked,
     invalidationReason:
       sanitizedInvalidationReason || "Setup invalidated — check-back reminder unavailable.",
     sample,
@@ -1453,14 +1462,35 @@ export function ScanResultView({
     localDenied: reminderCtrl.localDenied,
     localError: reminderCtrl.getError("check_back"),
   });
-  const isNonActionableForExpiry =
-    isConditional ||
-    !showPendingResult(data?.trade_bias) ||
-    /^(?:neutral\b|no trade\b)/i.test(String(data?.trade_bias ?? "").trim());
+  const setupExpiryEligibility = evaluateSetupExpiryEligibility({
+    result: data as any,
+    tradeScanMode: (data as any)?.scan_mode ?? "entry",
+    tradeTriggeredAt: (data as any)?.triggered_at ?? null,
+    tradeInvalidated: Boolean(data?.invalidation_triggered),
+    tradeInvalidationReason: data?.invalidation_reason ?? null,
+    tradePendingOrderType: data?.pending_order_type ?? null,
+    tradeBias: data?.trade_bias ?? null,
+    tradeEntry: typeof data?.entry === "number" ? data.entry : null,
+    tradePendingEntry: (data as any)?.pending_entry,
+    tradePendingSl: (data as any)?.pending_stop_loss ?? (data as any)?.pending_sl,
+    tradePendingTp: (data as any)?.pending_take_profit ?? (data as any)?.pending_tp,
+    safetyDowngraded: Boolean((data as any)?.safety_downgraded),
+  });
+  const parsedSetupExpiry =
+    !sample && scannedAt && setupExpiryEligibility.eligible
+      ? resolveAuthoritativeSetupExpiry({
+          isBinary: setupExpiryEligibility.kind === "binary",
+          scannedAt,
+          timeframe: detectedTf,
+          orderType: setupExpiryEligibility.pendingOrderType,
+          userTimeZone,
+        })
+      : null;
+  const isNonActionableForExpiry = !setupExpiryEligibility.eligible;
   const allowSetupExpiryCard = Boolean(
     !sample &&
-      ((hasPendingLevels && pendingType && (pendingUntil || parsedSetupExpiry)) ||
-        (parsedSetupExpiry && !isNonActionableForExpiry)),
+      ((setupExpiryEligibility.eligible && (parsedSetupExpiry || pendingUntil)) ||
+        (hasPendingLevels && pendingType && pendingUntil)),
   );
   const setupExpiryControl = resolveScanReminderState({
     serverRow: reminderCtrl.getRow("setup_expiry"),
@@ -1470,7 +1500,9 @@ export function ScanResultView({
       ? "Setup has expired — reassess the chart before acting."
       : invalidationBlocked
         ? sanitizedInvalidationReason || "Setup invalidated — reminder unavailable."
-        : "Setup expiry reminders apply only to valid pending setups.",
+        : !setupExpiryEligibility.eligible
+          ? setupExpiryEligibility.reason
+          : "Setup expiry reminders apply only to valid pending or binary setups.",
     sample,
     masterEnabled: autoScanReminders,
     permission: reminderCtrl.permission,
@@ -1478,7 +1510,13 @@ export function ScanResultView({
     localDenied: reminderCtrl.localDenied,
     localError: reminderCtrl.getError("setup_expiry"),
   });
-  const showCheckBackCard = !sample && Boolean(parsedCheckBack || checkBack || checkBackQualitative);
+  const showCheckBackCard =
+    !sample &&
+    Boolean(
+      parsedCheckBack ||
+        checkBackQualitative ||
+        (!marketLive && !pendingType && (checkBackEligibility.eligible || isSafetyHold)),
+    );
   const watchZones: string[] = (() => {
     const raw = (data as any)?.key_levels_watch;
     const list = Array.isArray(raw)
@@ -1496,7 +1534,6 @@ export function ScanResultView({
     <div className="mt-4 space-y-4">
       {showCheckBackCard && (
         <CheckBackCard
-          at={checkBack}
           parsedReminder={parsedCheckBack}
           qualitativeNote={checkBackQualitative}
           reminderControl={checkBackControl}
@@ -1638,6 +1675,7 @@ export function ScanResultView({
         <PendingValidUntilCard
           until={pendingUntil}
           parsedReminder={parsedSetupExpiry}
+          userTimeZone={userTimeZone}
           onExpiredChange={setPendingExpired}
           reminderControl={setupExpiryControl}
           showControls={!sample}
@@ -2060,9 +2098,15 @@ function BinaryResultView({
     ? binaryClock({ scannedAt, timeframe: data?.detected_timeframe ?? timeframe })
     : null;
   const otc = hasOtcFlag(data?.flags);
-  const parsedBinaryExpiry = scannedAt
-    ? parseSetupExpiryReminder(data as any, { scannedAt, userTimeZone })
-    : null;
+  const parsedBinaryExpiry =
+    scannedAt && dir
+      ? resolveAuthoritativeSetupExpiry({
+          isBinary: true,
+          scannedAt,
+          timeframe: data?.detected_timeframe ?? timeframe,
+          userTimeZone,
+        })
+      : null;
   const binaryReminderCtrl = useScanReminderController({
     tradeId,
     scanJobId,
@@ -2086,6 +2130,7 @@ function BinaryResultView({
       {parsedBinaryExpiry && dir && (
         <PendingValidUntilCard
           parsedReminder={parsedBinaryExpiry}
+          userTimeZone={userTimeZone}
           reminderControl={binaryExpiryControl}
           showControls
           onActivate={() => binaryReminderCtrl.activate("setup_expiry")}
@@ -2464,11 +2509,7 @@ function ManagementResultView({
     const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[,;]/) : [];
     return list.map((z: any) => String(z).trim()).filter(Boolean).slice(0, 3);
   })();
-  // Management checks re-check on the CONDITIONAL/manage interval table visually,
-  // while dynamic notification activation strictly uses AI-parsed timestamps.
-  const checkBack = scannedAt
-    ? checkBackAt({ scannedAt, timeframe: data?.detected_timeframe ?? timeframe, kind: "manage" })
-    : null;
+  // Dynamic management Check Back reminders strictly use AI-parsed future schedules.
   const parsedMgmtCheckBack = scannedAt
     ? parseCheckBackReminder(data as any, { scannedAt, userTimeZone })
     : null;
@@ -2493,9 +2534,8 @@ function ManagementResultView({
   });
   return (
     <div className="mt-4 space-y-4">
-      {(parsedMgmtCheckBack || checkBack || mgmtQualitative) && (
+      {(parsedMgmtCheckBack || mgmtQualitative) && (
         <CheckBackCard
-          at={checkBack}
           parsedReminder={parsedMgmtCheckBack}
           qualitativeNote={mgmtQualitative}
           reminderControl={mgmtCheckBackControl}

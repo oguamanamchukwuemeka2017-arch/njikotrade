@@ -2,6 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  evaluateCheckBackEligibility,
+  evaluateSetupExpiryEligibility,
+  resolveAuthoritativeSetupExpiry,
+} from "@/lib/dynamic-scan-reminders";
+import {
   MAX_REMINDER_RETRIES,
   REMINDER_LEASE_MS,
   RETRY_BACKOFF_MS,
@@ -410,7 +415,7 @@ describe("Phase 6B-3 Stage 1: user-controlled scan reminders & delivery safety",
     if (!readDenied.ok) expect(readDenied.code).toBe("forbidden");
   });
 
-  it("activates check_back and setup_expiry independently using server-parsed timestamps", async () => {
+  it("activates check_back and setup_expiry independently using server-parsed check_back and authoritative setup_expiry", async () => {
     const { store, alerts } = createTestStore({
       trades: {
         "t-pend": {
@@ -421,6 +426,10 @@ describe("Phase 6B-3 Stage 1: user-controlled scan reminders & delivery safety",
           settled_at: null,
           invalidation_triggered: false,
           triggered_at: null,
+          pending_order_type: "BUY LIMIT",
+          pending_entry: 1.265,
+          pending_sl: 1.26,
+          pending_tp: 1.28,
           scanned_at: scanNow.toISOString(),
         },
       },
@@ -435,6 +444,9 @@ describe("Phase 6B-3 Stage 1: user-controlled scan reminders & delivery safety",
           result: {
             trade_bias: "PENDING · BUY LIMIT",
             pending_order_type: "BUY LIMIT",
+            pending_entry: 1.265,
+            pending_stop_loss: 1.26,
+            pending_take_profit: 1.28,
             alerts: { next_check: "Check in 20 minutes" },
             pending_order: { trigger_condition: "Cancel if unfilled within 2 hours" },
           },
@@ -461,7 +473,8 @@ describe("Phase 6B-3 Stage 1: user-controlled scan reminders & delivery safety",
     expect(se.ok).toBe(true);
     if (se.ok) {
       expect(se.created).toBe(true);
-      expect(se.reminder.remind_at).toBe("2026-12-12T07:00:00.000Z");
+      // Option 3A deterministic M15 BUY LIMIT window = +90 minutes (06:30Z).
+      expect(se.reminder.remind_at).toBe("2026-12-12T06:30:00.000Z");
     }
     expect(alerts).toHaveLength(2);
   });
@@ -545,6 +558,9 @@ describe("Phase 6B-3 Stage 1: user-controlled scan reminders & delivery safety",
         {
           trade_bias: "PENDING · SELL LIMIT",
           pending_order_type: "SELL LIMIT",
+          pending_entry: 1.085,
+          pending_stop_loss: 1.089,
+          pending_take_profit: 1.077,
           next_scan_suggestion: "Re-check in 25 minutes",
           execution: { expiry_suggestion: "Valid for 90 minutes" },
         },
@@ -1000,5 +1016,356 @@ describe("Phase 6B-3 Stage 1: user-controlled scan reminders & delivery safety",
     expect(functionsSrc).toContain("cancelScanReminder");
     expect(functionsSrc).toContain("getScanRemindersForTrade");
     expect(functionsSrc.match(/requireSupabaseAuth/g)?.length ?? 0).toBeGreaterThanOrEqual(4);
+  });
+
+  it("allows Setup Expiry on authorized LEAN SELL / SELL LIMIT entry scans even when normalization copied execution.direction to binary_direction", async () => {
+    const prodLikeNow = new Date("2026-12-12T22:55:00.000Z");
+    const prodScannedAt = "2026-12-12T22:50:31.382Z";
+    const prodSnapshot = buildReminderSourceSnapshot(
+      {
+        trade_bias: "Lean Sell",
+        pending_order_type: "SELL LIMIT",
+        binary_direction: "Sell",
+        binary_expiry: "Valid until 12 Dec 03:20 WAT (180 minutes).",
+        execution: { expiry_suggestion: "Valid until 12 Dec 03:20 WAT (180 minutes)." },
+        alerts: {
+          next_check_schedule: [{ time: "12 Dec 01:50 WAT", action: "Check for H1 rejection at 3731." }],
+        },
+        invalidation_triggered: false,
+        hard_block_triggered: false,
+      },
+      "entry",
+    );
+
+    expect(
+      evaluateSetupExpiryEligibility({
+        result: prodSnapshot,
+        tradeScanMode: "entry",
+        tradePendingOrderType: "SELL LIMIT",
+        tradeBias: "Lean Sell",
+        tradePendingEntry: 3731,
+        tradePendingSl: 3745,
+        tradePendingTp: 3697,
+      }),
+    ).toEqual({ eligible: true, kind: "pending", pendingOrderType: "SELL LIMIT" });
+
+    const { store, alerts } = createTestStore({
+      trades: {
+        "t-lean-sell": {
+          user_id: "u1",
+          pair: "XAUUSD",
+          timeframe: "H1",
+          status: "graded",
+          scan_mode: "entry",
+          trade_bias: "Lean Sell",
+          pending_order_type: "SELL LIMIT",
+          pending_entry: 3731,
+          pending_sl: 3745,
+          pending_tp: 3697,
+          scanned_at: prodScannedAt,
+          created_at: prodScannedAt,
+          scan_audit: {
+            scan_job_id: "job-lean-running",
+            reminder_sources: prodSnapshot,
+          },
+        },
+      },
+      jobs: {
+        "job-lean-running": {
+          id: "job-lean-running",
+          user_id: "u1",
+          trade_id: "t-lean-sell",
+          status: "running",
+          result: null,
+          finished_at: null,
+          created_at: prodScannedAt,
+        },
+      },
+    });
+
+    const res = await activateScanReminderWithStore(
+      store,
+      {
+        userId: "u1",
+        tradeId: "t-lean-sell",
+        scanJobId: "job-lean-running",
+        reminderType: "setup_expiry",
+      },
+      prodLikeNow,
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.created).toBe(true);
+      expect(res.reminder.zone_label).toBe("SELL LIMIT expiry");
+      // Option 3A: H1 LIMIT = +180m from 22:50:31.382Z = 01:50:31.382Z (not AI's inconsistent 03:20 WAT).
+      expect(res.reminder.remind_at).toBe("2026-12-13T01:50:31.382Z");
+    }
+    expect(alerts).toHaveLength(1);
+  });
+
+  it("schedules deterministic Option 3A setup_expiry without AI expiry text, supports binary clock, and preserves existing active alerts", async () => {
+    const scannedAtIso = "2026-12-12T15:00:01.696Z";
+    const { store, alerts } = createTestStore({
+      trades: {
+        "t-no-exp-text": {
+          user_id: "u1",
+          pair: "XAUUSD",
+          timeframe: "H1",
+          status: "graded",
+          scan_mode: "entry",
+          trade_bias: "Lean Sell",
+          pending_order_type: "SELL LIMIT",
+          pending_entry: 3731,
+          pending_sl: 3742,
+          pending_tp: 3705,
+          scanned_at: scannedAtIso,
+          created_at: scannedAtIso,
+          scan_audit: {
+            reminder_sources: buildReminderSourceSnapshot(
+              {
+                trade_bias: "Lean Sell",
+                pending_order_type: "SELL LIMIT",
+                pending_entry: 3731,
+                pending_stop_loss: 3742,
+                pending_take_profit: 3705,
+                execution: { expiry_suggestion: null },
+                next_scan_suggestion: "Check at next H1 close.",
+              },
+              "entry",
+            ),
+          },
+        },
+        "t-binary-up": {
+          user_id: "u1",
+          pair: "EURUSD",
+          timeframe: "M5",
+          status: "graded",
+          scan_mode: "binary",
+          trade_bias: "BUY",
+          scanned_at: "2026-12-12T15:02:10.000Z",
+          created_at: "2026-12-12T15:02:10.000Z",
+          scan_audit: {
+            reminder_sources: buildReminderSourceSnapshot(
+              { scan_mode: "binary", binary_direction: "UP" },
+              "binary",
+            ),
+          },
+        },
+      },
+      alerts: [
+        {
+          id: "existing-alert",
+          user_id: "u1",
+          trade_id: "t-historical",
+          scan_job_id: "job-hist",
+          pair: "XAUUSD",
+          timeframe: "H1",
+          zone_label: "SELL LIMIT expiry",
+          note: "Existing schedule",
+          remind_at: "2026-12-13T02:20:00.000Z",
+          processing_at: null,
+          notified_at: null,
+          dismissed: false,
+          reminder_type: "setup_expiry",
+          status: "pending",
+          updated_at: "2026-12-12T22:52:00.000Z",
+        },
+      ],
+    });
+
+    const noTextExpiry = await activateScanReminderWithStore(
+      store,
+      { userId: "u1", tradeId: "t-no-exp-text", reminderType: "setup_expiry" },
+      new Date("2026-12-12T15:05:00.000Z"),
+    );
+    expect(noTextExpiry.ok).toBe(true);
+    if (noTextExpiry.ok) {
+      expect(noTextExpiry.reminder.remind_at).toBe("2026-12-12T18:00:01.696Z");
+    }
+
+    // Check Back strictly requires explicit AI future schedule (no deterministic fallback).
+    const qualCb = await activateScanReminderWithStore(
+      store,
+      { userId: "u1", tradeId: "t-no-exp-text", reminderType: "check_back" },
+      new Date("2026-12-12T15:05:00.000Z"),
+    );
+    expect(qualCb.ok).toBe(false);
+    if (!qualCb.ok) expect(qualCb.code).toBe("no_explicit_time");
+
+    // Binary M5 scanned at 15:02:10Z -> placeAt 15:05:00Z + 10m = 15:15:00Z.
+    const binExpiry = await activateScanReminderWithStore(
+      store,
+      { userId: "u1", tradeId: "t-binary-up", reminderType: "setup_expiry" },
+      new Date("2026-12-12T15:03:00.000Z"),
+    );
+    expect(binExpiry.ok).toBe(true);
+    if (binExpiry.ok) {
+      expect(binExpiry.reminder.remind_at).toBe("2026-12-12T15:15:00.000Z");
+    }
+
+    expect(alerts.find((a) => a.id === "existing-alert")?.remind_at).toBe("2026-12-13T02:20:00.000Z");
+  });
+
+  it("allows Check Back activation & dispatch on missing_prices_only holds while keeping Setup Expiry & hard blocks blocked", async () => {
+    const scanAt = "2026-12-12T19:00:00.000Z";
+    const missingSnapshot = buildReminderSourceSnapshot(
+      {
+        trade_bias: "WAIT",
+        invalidation_triggered: true,
+        invalidation_reason: "Safety check: prices missing/invalid: entry=null, SL=null, TP2=null",
+        hard_block_triggered: true,
+        hard_block_reason: "Safety check: prices missing/invalid: entry=null, SL=null, TP2=null",
+        reminder_safety_hold: "missing_prices_only",
+        next_scan_suggestion: "Check in 30 minutes",
+      },
+      "entry",
+    );
+    const hardBlockSnapshot = buildReminderSourceSnapshot(
+      {
+        trade_bias: "WAIT",
+        invalidation_triggered: true,
+        invalidation_reason: "Safety check: geometry failure",
+        hard_block_triggered: true,
+        hard_block_reason: "Safety check: geometry failure",
+        reminder_safety_hold: "hard_block",
+        next_scan_suggestion: "Check in 30 minutes",
+      },
+      "entry",
+    );
+
+    const { store, pushCalls, notifications } = createTestStore({
+      trades: {
+        "t-missing-only": {
+          user_id: "u1",
+          pair: "XAUUSD",
+          timeframe: "H1",
+          status: "graded",
+          scan_mode: "entry",
+          trade_bias: "WAIT",
+          invalidation_triggered: true,
+          invalidation_reason: "Safety check: prices missing/invalid: entry=null, SL=null, TP2=null",
+          scanned_at: scanAt,
+          created_at: scanAt,
+          scan_audit: {
+            safety_downgraded: true,
+            reminder_safety_hold: "missing_prices_only",
+            reminder_sources: missingSnapshot,
+          },
+        },
+        "t-hard-block": {
+          user_id: "u1",
+          pair: "XAUUSD",
+          timeframe: "H1",
+          status: "graded",
+          scan_mode: "entry",
+          trade_bias: "WAIT",
+          invalidation_triggered: true,
+          invalidation_reason: "Safety check: geometry failure",
+          scanned_at: scanAt,
+          created_at: scanAt,
+          scan_audit: {
+            safety_downgraded: true,
+            reminder_safety_hold: "hard_block",
+            reminder_sources: hardBlockSnapshot,
+          },
+        },
+      },
+    });
+
+    expect(
+      evaluateCheckBackEligibility({
+        result: missingSnapshot,
+        tradeInvalidated: true,
+        tradeInvalidationReason: "Safety check: prices missing/invalid: entry=null, SL=null, TP2=null",
+        safetyDowngraded: true,
+      }),
+    ).toEqual({ eligible: true, isMissingPricesHold: true });
+
+    const missingCb = await activateScanReminderWithStore(
+      store,
+      { userId: "u1", tradeId: "t-missing-only", reminderType: "check_back" },
+      new Date("2026-12-12T19:05:00.000Z"),
+    );
+    expect(missingCb.ok).toBe(true);
+    if (missingCb.ok) {
+      expect(missingCb.reminder.remind_at).toBe("2026-12-12T19:30:00.000Z");
+    }
+
+    // Dispatching due check_back for missing_prices_only succeeds instead of cancelling as invalidated.
+    const dispatchRes = await dispatchDueScanAlertsWithStore(store, {
+      now: new Date("2026-12-12T19:31:00.000Z"),
+    });
+    expect(dispatchRes.sentRows).toBe(1);
+    expect(dispatchRes.cancelledRows).toBe(0);
+    expect(pushCalls).toHaveLength(1);
+    expect(notifications).toHaveLength(1);
+
+    // Setup expiry stays strictly blocked on missing_prices_only holds.
+    const missingSe = await activateScanReminderWithStore(
+      store,
+      { userId: "u1", tradeId: "t-missing-only", reminderType: "setup_expiry" },
+      new Date("2026-12-12T19:05:00.000Z"),
+    );
+    expect(missingSe.ok).toBe(false);
+    if (!missingSe.ok) expect(missingSe.code).toBe("setup_invalidated");
+
+    // Genuine hard safety block stays blocked even for check_back.
+    const hardCb = await activateScanReminderWithStore(
+      store,
+      { userId: "u1", tradeId: "t-hard-block", reminderType: "check_back" },
+      new Date("2026-12-12T19:05:00.000Z"),
+    );
+    expect(hardCb.ok).toBe(false);
+    if (!hardCb.ok) expect(hardCb.code).toBe("setup_invalidated");
+
+    // Binary clock helper agreement
+    expect(
+      resolveAuthoritativeSetupExpiry({
+        isBinary: true,
+        scannedAt: "2026-12-12T15:02:10.000Z",
+        timeframe: "M5",
+        userTimeZone: "Africa/Lagos",
+      })?.remindAtIso,
+    ).toBe("2026-12-12T15:15:00.000Z");
+  });
+
+  it("blocks Setup Expiry for live market orders, missing pending levels, withheld verdicts, and safety-downgraded scans", async () => {
+    expect(
+      evaluateSetupExpiryEligibility({
+        result: { trade_bias: "BUY", scan_mode: "entry", entry: 100, stop_loss: 90, take_profit: 120 },
+        tradeScanMode: "entry",
+        tradePendingOrderType: null,
+      }),
+    ).toMatchObject({ eligible: false, code: "not_actionable" });
+
+    expect(
+      evaluateSetupExpiryEligibility({
+        result: { trade_bias: "Lean Sell", pending_order_type: "SELL LIMIT", scan_mode: "entry" },
+        tradeScanMode: "entry",
+        tradePendingOrderType: "SELL LIMIT",
+        tradePendingEntry: null,
+        tradePendingSl: 3745,
+        tradePendingTp: 3697,
+      }),
+    ).toMatchObject({ eligible: false, code: "not_actionable" });
+
+    expect(
+      evaluateSetupExpiryEligibility({
+        result: { trade_bias: "WAIT", pending_order_type: "SELL LIMIT", pending_entry: 3731, pending_stop_loss: 3745, pending_take_profit: 3697 },
+      }),
+    ).toMatchObject({ eligible: false, code: "not_actionable" });
+
+    expect(
+      evaluateSetupExpiryEligibility({
+        result: { trade_bias: "Lean Sell", pending_order_type: "SELL LIMIT", pending_entry: 3731, pending_stop_loss: 3745, pending_take_profit: 3697, invalidation_triggered: true },
+      }),
+    ).toMatchObject({ eligible: false, code: "setup_invalidated" });
+
+    expect(
+      evaluateSetupExpiryEligibility({
+        result: { scan_mode: "binary", binary_direction: "UP", binary_expiry: "60 mins" },
+        tradeScanMode: "binary",
+      }),
+    ).toEqual({ eligible: true, kind: "binary", pendingOrderType: null });
   });
 });

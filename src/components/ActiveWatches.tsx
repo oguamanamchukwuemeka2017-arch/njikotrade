@@ -6,8 +6,9 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
+import { formatReminderLocalTime, resolveIanaTimeZone } from "@/lib/dynamic-scan-reminders";
 import { cancelScanReminder } from "@/lib/scan-reminders.functions";
-import { useSession } from "@/lib/session";
+import { useMyProfile, useSession } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import { claimChimeKey, playWatchChime, vibrateAlert } from "@/lib/alert-sound";
 
@@ -39,22 +40,16 @@ export function formatWatchWindow(remindAt: string) {
   const minutes = Math.ceil((due - Date.now()) / 60_000);
   if (minutes <= 0) return "Ready to re-check";
   if (minutes < 60) return `${minutes} min left`;
-  const hours = Math.ceil(minutes / 60);
-  return `${hours} hr left`;
+  const hours = Math.floor(minutes / 60);
+  const remMins = minutes % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m left` : `${hours}h left`;
 }
 
-export function formatWatchLocalClock(remindAt: string) {
+export function formatWatchLocalClock(remindAt: string, timeZone?: string | null) {
   const d = new Date(remindAt);
   if (!Number.isFinite(d.getTime())) return null;
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(d);
-  } catch {
-    return null;
-  }
+  const zone = resolveIanaTimeZone(timeZone) ?? "Africa/Lagos";
+  return formatReminderLocalTime(d, zone);
 }
 
 export function useActiveWatches() {
@@ -120,6 +115,7 @@ export function ActiveWatchesList({
   isLoading,
   onCancel,
   cancelling,
+  timeZone,
   className,
   compact = false,
 }: {
@@ -127,6 +123,7 @@ export function ActiveWatchesList({
   isLoading?: boolean;
   onCancel: (watch: ActiveWatch) => void;
   cancelling?: boolean;
+  timeZone?: string | null;
   className?: string;
   compact?: boolean;
 }) {
@@ -158,7 +155,7 @@ export function ActiveWatchesList({
         <div className={cn("divide-y divide-border/60", compact && "max-h-80 overflow-y-auto")}>
           {watches.map((watch) => {
             const ready = new Date(watch.remind_at).getTime() <= Date.now();
-            const clock = formatWatchLocalClock(watch.remind_at);
+            const clock = formatWatchLocalClock(watch.remind_at, timeZone);
             const typeLabel = reminderTypeLabel(watch.reminder_type);
             const TypeIcon =
               watch.reminder_type === "setup_expiry"
@@ -260,6 +257,7 @@ export function ActiveWatches({
   showEmpty?: boolean;
 }) {
   const session = useSession();
+  const profileQ = useMyProfile();
   const qc = useQueryClient();
   const cancelDynamicFn = useServerFn(cancelScanReminder);
   const { data: watches = [], isLoading } = useActiveWatches();
@@ -319,6 +317,7 @@ export function ActiveWatches({
       isLoading={isLoading}
       onCancel={(watch) => dismiss.mutate(watch)}
       cancelling={dismiss.isPending}
+      timeZone={(profileQ.data as any)?.timezone}
       className={className}
       compact={compact}
     />

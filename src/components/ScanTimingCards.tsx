@@ -13,6 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import {
   formatReminderLocalTime,
+  resolveIanaTimeZone,
   type ParsedScanReminder,
 } from "@/lib/dynamic-scan-reminders";
 import {
@@ -164,7 +165,7 @@ export function ReminderActionControl({
  * returned, plus an explicit user-controlled "Notify me" bell.
  */
 export function CheckBackCard({
-  at,
+  at: _at,
   parsedReminder,
   qualitativeNote,
   reminderControl,
@@ -183,10 +184,22 @@ export function CheckBackCard({
   className?: string;
 }) {
   const now = useNow(1000);
-  const targetAt = parsedReminder?.remindAt ?? at ?? null;
-  const formattedLocal = parsedReminder
-    ? formatReminderLocalTime(parsedReminder.remindAt, parsedReminder.timeZone)
-    : null;
+  const serverScheduledAt =
+    reminderControl?.alert &&
+    (reminderControl.state === "reminder_set" || reminderControl.state === "delivered") &&
+    reminderControl.alert.remind_at
+      ? new Date(reminderControl.alert.remind_at)
+      : null;
+  const targetAt =
+    serverScheduledAt && Number.isFinite(serverScheduledAt.getTime())
+      ? serverScheduledAt
+      : parsedReminder?.remindAt ?? null;
+  const formattedLocal =
+    targetAt && parsedReminder
+      ? formatReminderLocalTime(targetAt, parsedReminder.timeZone)
+      : targetAt
+        ? formatReminderLocalTime(targetAt, "Africa/Lagos")
+        : null;
   const trimmedNote = typeof qualitativeNote === "string" ? qualitativeNote.trim() : "";
 
   if (!targetAt && !trimmedNote && !showControls) return null;
@@ -199,16 +212,9 @@ export function CheckBackCard({
         <Clock3 className="h-3.5 w-3.5" /> Check back
       </div>
 
-      {parsedReminder ? (
+      {targetAt ? (
         <div className="mt-1 text-lg font-black tabular-nums">
-          Check back at {formattedLocal ?? `${formatWat(parsedReminder.remindAt)} WAT`}{" "}
-          <span className="text-sm font-semibold text-muted-foreground">
-            {remaining > 0 ? `(in ${minutesUntil(remaining)} min)` : "(due now — run a fresh scan)"}
-          </span>
-        </div>
-      ) : targetAt ? (
-        <div className="mt-1 text-lg font-black tabular-nums">
-          Check back at {formatWat(targetAt)} WAT{" "}
+          Check back at {formattedLocal ?? `${formatWat(targetAt)} WAT`}{" "}
           <span className="text-sm font-semibold text-muted-foreground">
             {remaining > 0 ? `(in ${minutesUntil(remaining)} min)` : "(due now — run a fresh scan)"}
           </span>
@@ -219,7 +225,7 @@ export function CheckBackCard({
         <p className="mt-1.5 text-xs leading-relaxed text-foreground/90">{trimmedNote}</p>
       )}
 
-      {parsedReminder && (
+      {targetAt && (
         <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
           Reminds you to revisit and reassess the chart — never triggers an automatic scan or trade.
         </p>
@@ -244,6 +250,7 @@ export function CheckBackCard({
 export function PendingValidUntilCard({
   until,
   parsedReminder,
+  userTimeZone,
   onExpiredChange,
   reminderControl,
   onActivate,
@@ -253,6 +260,7 @@ export function PendingValidUntilCard({
 }: {
   until?: Date | null;
   parsedReminder?: ParsedScanReminder | null;
+  userTimeZone?: string | null;
   onExpiredChange?: (expired: boolean) => void;
   reminderControl?: ReminderControlView;
   onActivate?: () => void;
@@ -261,7 +269,16 @@ export function PendingValidUntilCard({
   className?: string;
 }) {
   const now = useNow(1000);
-  const displayAt = parsedReminder?.remindAt ?? until ?? null;
+  const serverScheduledAt =
+    reminderControl?.alert &&
+    (reminderControl.state === "reminder_set" || reminderControl.state === "delivered") &&
+    reminderControl.alert.remind_at
+      ? new Date(reminderControl.alert.remind_at)
+      : null;
+  const displayAt =
+    serverScheduledAt && Number.isFinite(serverScheduledAt.getTime())
+      ? serverScheduledAt
+      : parsedReminder?.remindAt ?? until ?? null;
   const remaining = displayAt ? displayAt.getTime() - now : 0;
   const expired = displayAt ? remaining <= 0 : false;
 
@@ -271,11 +288,9 @@ export function PendingValidUntilCard({
 
   if (!displayAt && !showControls) return null;
 
-  const formattedLocal = parsedReminder
-    ? formatReminderLocalTime(parsedReminder.remindAt, parsedReminder.timeZone)
-    : displayAt
-      ? `${formatWat(displayAt)} WAT`
-      : null;
+  const targetZone =
+    parsedReminder?.timeZone ?? resolveIanaTimeZone(userTimeZone) ?? "Africa/Lagos";
+  const formattedLocal = displayAt ? formatReminderLocalTime(displayAt, targetZone) : null;
 
   if (expired) {
     return (

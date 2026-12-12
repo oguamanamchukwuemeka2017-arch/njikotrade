@@ -74,6 +74,9 @@ function makeReminderHarness(args: {
       scan_mode: "entry",
       trade_bias: "Lean Sell",
       pending_order_type: "SELL LIMIT",
+      pending_entry: 3738,
+      pending_sl: 3755,
+      pending_tp: 3695.5,
       management_next_check: null,
       scan_audit: null,
       status: "graded",
@@ -285,6 +288,9 @@ describe("Phase 8A: Scan Reminder Reliability Repair", () => {
       scan_mode: "entry",
       trade_bias: "Lean Sell",
       pending_order_type: "SELL LIMIT",
+      pending_entry: 3738,
+      pending_stop_loss: 3755,
+      pending_take_profit: 3695.5,
       alerts: {
         next_check_schedule: [
           { time: "12:00 WAT", action: "Check back at 12:00 WAT" },

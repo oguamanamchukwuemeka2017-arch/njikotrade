@@ -7,6 +7,8 @@
  * timeframe tables or invents durations when none are supplied.
  */
 
+import { binaryClock, pendingValidUntil } from "@/lib/scan-timers";
+
 export type DynamicReminderKind = "check_back" | "setup_expiry";
 
 export type ParsedScanReminder = {
@@ -553,4 +555,264 @@ export function formatReminderLocalTime(date: Date, timezone?: string | null): s
   const parts = getZonedParts(date, zone);
   if (!parts) return null;
   return `${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")} (${zone})`;
+}
+
+export type SetupExpiryEligibilityInput = {
+  result: Record<string, any> | null | undefined;
+  tradeScanMode?: string | null;
+  tradeTriggeredAt?: string | null;
+  tradeInvalidated?: boolean | null;
+  tradeInvalidationReason?: string | null;
+  tradePendingOrderType?: string | null;
+  tradeBias?: string | null;
+  tradeEntry?: number | null;
+  tradePendingEntry?: number | null;
+  tradePendingSl?: number | null;
+  tradePendingTp?: number | null;
+  safetyDowngraded?: boolean | null;
+};
+
+export type SetupExpiryEligibilityResult =
+  | { eligible: true; kind: "binary" | "pending"; pendingOrderType: string | null }
+  | {
+      eligible: false;
+      code: "setup_invalidated" | "already_triggered" | "not_actionable";
+      reason: string;
+    };
+
+export type CheckBackEligibilityInput = {
+  result: Record<string, any> | null | undefined;
+  tradeInvalidated?: boolean | null;
+  tradeInvalidationReason?: string | null;
+  safetyDowngraded?: boolean | null;
+};
+
+export type CheckBackEligibilityResult =
+  | { eligible: true; isMissingPricesHold: boolean }
+  | { eligible: false; code: "setup_invalidated"; reason: string };
+
+const VALID_PENDING_ORDER_RE = /^(BUY|SELL)\s+(LIMIT|STOP)$/i;
+const WITHHELD_VERDICT_RE = /^(?:WAIT|CONDITIONAL|NEUTRAL|NO\s+TRADE)$/i;
+
+function isFinitePositiveNum(value: unknown): boolean {
+  if (value === null || value === undefined || value === "") return false;
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) && n > 0;
+}
+
+/**
+ * Shared Check Back safety-hold evaluator: permits explicit AI check-back
+ * reminders on non-executable `missing_prices_only` WAIT holds while strictly
+ * preserving blocks for geometry/stop/R:R/AI hard-blocks and genuine invalidations.
+ */
+export function evaluateCheckBackEligibility(
+  input: CheckBackEligibilityInput,
+): CheckBackEligibilityResult {
+  const res = input.result;
+  if (!res || typeof res !== "object") {
+    return {
+      eligible: false,
+      code: "setup_invalidated",
+      reason: "Setup was invalidated or blocked — reminder is unavailable.",
+    };
+  }
+
+  const invalidationReason = String(
+    input.tradeInvalidationReason ?? res.invalidation_reason ?? "",
+  ).trim();
+  const blocked =
+    input.tradeInvalidated === true ||
+    res.invalidation_triggered === true ||
+    res.hard_block_triggered === true ||
+    input.safetyDowngraded === true ||
+    res.safety_downgraded === true ||
+    invalidationReason.startsWith("Safety check:");
+
+  if (!blocked) {
+    return { eligible: true, isMissingPricesHold: false };
+  }
+
+  const isMissingPricesHold =
+    res.reminder_safety_hold === "missing_prices_only" &&
+    /^Safety check:\s*prices\s+missing\/invalid/i.test(invalidationReason) &&
+    (res.hard_block_reason == null ||
+      /^Safety check:\s*prices\s+missing\/invalid/i.test(String(res.hard_block_reason)));
+
+  if (isMissingPricesHold) {
+    return { eligible: true, isMissingPricesHold: true };
+  }
+
+  return {
+    eligible: false,
+    code: "setup_invalidated",
+    reason: "Setup was invalidated or blocked — reminder is unavailable.",
+  };
+}
+
+/**
+ * Single authoritative Setup Expiry eligibility evaluator shared by Scan UI
+ * and reminder activation server actions. Ensures directional display labels
+ * (e.g. `Lean Sell`) never override valid pending-order data and `execution.direction`
+ * (`"Sell"`/`"Buy"`) never misclassifies an entry scan as Binary.
+ */
+export function evaluateSetupExpiryEligibility(
+  input: SetupExpiryEligibilityInput,
+): SetupExpiryEligibilityResult {
+  const res = input.result;
+  const invalidationReason = String(
+    input.tradeInvalidationReason ?? res?.invalidation_reason ?? "",
+  ).trim();
+
+  if (
+    !res ||
+    typeof res !== "object" ||
+    input.tradeInvalidated === true ||
+    res.invalidation_triggered === true ||
+    res.hard_block_triggered === true ||
+    input.safetyDowngraded === true ||
+    res.safety_downgraded === true ||
+    res.reminder_safety_hold === "missing_prices_only" ||
+    res.reminder_safety_hold === "hard_block" ||
+    invalidationReason.startsWith("Safety check:")
+  ) {
+    return {
+      eligible: false,
+      code: "setup_invalidated",
+      reason: "Setup was invalidated or blocked — reminder is unavailable.",
+    };
+  }
+
+  if (input.tradeTriggeredAt != null && String(input.tradeTriggeredAt).trim() !== "") {
+    return {
+      eligible: false,
+      code: "already_triggered",
+      reason: "Order has already triggered — setup expiry no longer applies.",
+    };
+  }
+
+  const scanMode = String(input.tradeScanMode ?? res.scan_mode ?? res.mode ?? "")
+    .trim()
+    .toLowerCase();
+  if (scanMode === "management" || scanMode === "trade_management") {
+    return {
+      eligible: false,
+      code: "not_actionable",
+      reason: "Setup expiry reminders apply only to valid pending or binary setups.",
+    };
+  }
+
+  const rawPendingType = String(
+    input.tradePendingOrderType ??
+      res.pending_order_type ??
+      res.pending_order?.order_type ??
+      res.pending_order?.type ??
+      "",
+  )
+    .trim()
+    .replace(/\s+/g, " ")
+    .toUpperCase();
+  const pendingOrderType = VALID_PENDING_ORDER_RE.test(rawPendingType) ? rawPendingType : null;
+
+  const rawBinaryDir = String(res.binary_direction ?? "").trim().toUpperCase();
+  const hasStrictBinaryDir = rawBinaryDir === "UP" || rawBinaryDir === "DOWN";
+  const isBinary =
+    !pendingOrderType &&
+    (scanMode === "binary" || (hasStrictBinaryDir && scanMode !== "entry"));
+
+  if (isBinary) {
+    if (hasStrictBinaryDir) {
+      return { eligible: true, kind: "binary", pendingOrderType: null };
+    }
+    return {
+      eligible: false,
+      code: "not_actionable",
+      reason: "Setup expiry reminders apply only to valid pending or binary setups.",
+    };
+  }
+
+  if (!pendingOrderType) {
+    return {
+      eligible: false,
+      code: "not_actionable",
+      reason: "Setup expiry reminders apply only to valid pending or binary setups.",
+    };
+  }
+
+  const bias = String(res.trade_bias ?? input.tradeBias ?? "").trim();
+  const authRaw = res.execution_authorization;
+  const authDenied =
+    authRaw === false ||
+    (typeof authRaw === "string" &&
+      /^(false|denied|withheld|blocked|no|none|wait)$/i.test(authRaw.trim()));
+  if (WITHHELD_VERDICT_RE.test(bias) || authDenied) {
+    return {
+      eligible: false,
+      code: "not_actionable",
+      reason: "Setup expiry reminders apply only to valid pending or binary setups.",
+    };
+  }
+
+  const pEntry =
+    input.tradePendingEntry ??
+    res.pending_entry ??
+    res.pending_order?.entry ??
+    res.pending_order?.trigger_price;
+  const pSl =
+    input.tradePendingSl ?? res.pending_stop_loss ?? res.pending_order?.stop_loss;
+  const pTp =
+    input.tradePendingTp ??
+    res.pending_take_profit ??
+    res.pending_order?.take_profit ??
+    res.pending_order?.tp2 ??
+    res.pending_order?.tp1;
+
+  if (!isFinitePositiveNum(pEntry) || !isFinitePositiveNum(pSl) || !isFinitePositiveNum(pTp)) {
+    return {
+      eligible: false,
+      code: "not_actionable",
+      reason: "Setup expiry reminders apply only to valid pending or binary setups.",
+    };
+  }
+
+  return { eligible: true, kind: "pending", pendingOrderType };
+}
+
+/**
+ * Option 3A authoritative Setup Expiry clock (`pendingValidUntil()` for pending
+ * orders, `binaryClock().expiresAt` for binary setups), formatted in the user's
+ * configured timezone so Scan Result, Reminder Scheduling, Community Feed, and
+ * Active Watches share one deterministic expiry timestamp.
+ */
+export function resolveAuthoritativeSetupExpiry(args: {
+  isBinary: boolean;
+  scannedAt: string | number | Date;
+  timeframe?: string | null;
+  orderType?: string | null;
+  userTimeZone?: string | null;
+}): ParsedScanReminder | null {
+  const scannedAtMs = parseScannedAtMs(args.scannedAt);
+  if (scannedAtMs === null) return null;
+
+  const target = args.isBinary
+    ? binaryClock({ scannedAt: scannedAtMs, timeframe: args.timeframe })?.expiresAt ?? null
+    : pendingValidUntil({
+        scannedAt: scannedAtMs,
+        timeframe: args.timeframe,
+        orderType: args.orderType,
+      });
+
+  if (!target || !Number.isFinite(target.getTime())) return null;
+  const timeZone = resolveIanaTimeZone(args.userTimeZone) ?? "Africa/Lagos";
+  const durationMinutes = Math.round(((target.getTime() - scannedAtMs) / 60_000) * 100) / 100;
+
+  return {
+    kind: "setup_expiry",
+    remindAt: target,
+    remindAtIso: target.toISOString(),
+    sourceField: args.isBinary ? "scan_timers.binaryClock" : "scan_timers.pendingValidUntil",
+    sourceText: args.isBinary ? "binaryClock" : "pendingValidUntil",
+    timeZone,
+    resolution: "duration",
+    durationMinutes,
+  };
 }

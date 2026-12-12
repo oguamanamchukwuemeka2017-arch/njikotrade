@@ -1203,6 +1203,7 @@ export async function runAnalysis(
           tp1: parsed.tp1 ?? null, tp2: parsed.tp2 ?? parsed.take_profit ?? parsed.pending_take_profit ?? null,
           safety_check_reason: safetyReason, safety_original_reason: originalSafetyReason,
           retry_used: safetyRetryUsed, safety_downgraded: safetyDowngraded,
+          reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
           scan_job_id: ctx.scanJobId ?? null,
           reminder_sources: buildReminderSourceSnapshot(parsed, isBinary ? "binary" : "entry"),
         },

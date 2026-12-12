@@ -55,6 +55,7 @@ vi.mock("@/components/SettleTradeControls", () => ({ SettleTradeControls: () => 
 vi.mock("@/components/UnpublishPostButton", () => ({ UnpublishPostButton: () => null }));
 
 import { TradeCard } from "@/components/TradeCard";
+import { formatReminderLocalTime, resolveAuthoritativeSetupExpiry } from "@/lib/dynamic-scan-reminders";
 import { isFeedExpired, type Creator, type FeedTrade } from "@/lib/feed";
 
 const CREATOR: Creator = {
@@ -231,5 +232,38 @@ describe("TradeCard and isFeedExpired timeframe expiry preservation", () => {
     expect(unlockedHtml).toContain("Entry window closed — do not enter");
     expect(unlockedHtml).toContain(" · entry window closed");
     expect(unlockedHtml).toContain("opacity-70");
+  });
+
+  test("unsettled pending SELL LIMIT renders Option 3A deterministic expiry clock matching resolveAuthoritativeSetupExpiry", () => {
+    const recentScan = new Date(Date.now() - 5 * 60_000).toISOString();
+    const trade = makeTrade({
+      entry: null,
+      sl: null,
+      tp: null,
+      timeframe: "H1",
+      trade_type: "Scalp",
+      direction: "short",
+      pending_order_type: "SELL LIMIT",
+      pending_entry: 3731,
+      pending_sl: 3745,
+      pending_tp: 3697,
+      status: "graded",
+      settled_at: null,
+      settlement_verified: false,
+      created_at: recentScan,
+      scanned_at: recentScan,
+    });
+    const authoritative = resolveAuthoritativeSetupExpiry({
+      isBinary: false,
+      scannedAt: recentScan,
+      timeframe: "H1",
+      orderType: "SELL LIMIT",
+      userTimeZone: "Africa/Lagos",
+    })!;
+    const expectedClock = formatReminderLocalTime(authoritative.remindAt, "Africa/Lagos")!;
+    const html = renderCard(trade, { isUnlocked: true });
+    expect(html).toContain("Order valid");
+    expect(html).toContain("pending window");
+    expect(html).toContain(`until ${expectedClock}`);
   });
 });
