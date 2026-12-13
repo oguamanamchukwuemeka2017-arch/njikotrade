@@ -21,7 +21,7 @@ export type PushDispatchDeps = {
   logger?: Pick<Console, "info" | "error">;
 };
 
-async function timingSafeSecretMatch(
+export async function timingSafeSecretMatch(
   expected: string | undefined,
   provided: string | null,
 ): Promise<boolean> {

@@ -9,6 +9,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { Button } from "@/components/ui/button";
 import { initSubscription } from "@/lib/payments.functions";
 import { PLAN_LIST, formatPlanPrice, getPlanSavings, type Currency, type PlanId } from "@/lib/payments/packs";
+import { describeSubscriptionState } from "@/lib/scan-entitlement";
 import { track } from "@/lib/track";
 import { cn } from "@/lib/utils";
 
@@ -58,12 +59,18 @@ export function PremiumSubscriptionCard({
   const { data: flags } = usePaymentFlags();
   const enabled = (["NGN", "USD", "USDT"] as const).filter((c) => c === "NGN" || (c === "USD" ? flags?.usd_enabled !== false : flags?.usdt_enabled !== false));
   useEffect(() => { if (flags && !enabled.includes(currency as never)) onCurrencyChange("NGN"); }, [flags, currency]); // eslint-disable-line react-hooks/exhaustive-deps
-  const active = activePlan && expiresAt && new Date(expiresAt) > new Date();
   const matchedActivePlan = PLAN_LIST.find((p) => p.name === activePlan);
-  const effectiveDailyLimit =
-    subscriptionDailyCredits && subscriptionDailyCredits > 0
-      ? subscriptionDailyCredits
-      : matchedActivePlan?.dailyCredits ?? 0;
+  const subState = describeSubscriptionState(
+    {
+      subscription_plan: activePlan ?? null,
+      subscription_expires_at: expiresAt ?? null,
+      subscription_credits: subscriptionCredits ?? 0,
+      subscription_daily_credits: subscriptionDailyCredits ?? 0,
+      subscription_next_refill_at: nextRefillAt ?? null,
+    },
+    matchedActivePlan?.dailyCredits ?? 0,
+  );
+  const effectiveDailyLimit = subState.dailyAllowance;
   const selectedSavings = getPlanSavings(plan, currency);
   const hasBlockingPending = currency === "NGN" && !!pendingPayment && (pendingPayment.status === "pending" || pendingPayment.status === "confirming");
 
@@ -116,27 +123,44 @@ export function PremiumSubscriptionCard({
           ))}
         </div>
       </div>
-      {active ? (
+      {subState.status === "active" ? (
         <div className="mt-2 rounded-xl border border-primary/40 bg-primary/10 p-3 text-[11px]">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-bold text-primary">{activePlan} active</span>
+            <span className="font-bold text-primary">{subState.planName} active</span>
             {effectiveDailyLimit > 0 && (
               <span className="font-bold tabular-nums text-foreground">
-                {(subscriptionCredits ?? 0).toLocaleString()} / {effectiveDailyLimit.toLocaleString()} CR today
+                {subState.remainingDailyCredits.toLocaleString()} / {effectiveDailyLimit.toLocaleString()} CR today
               </span>
             )}
           </div>
           <div className="mt-1 text-muted-foreground">
             {effectiveDailyLimit > 0
-              ? `Resets to ${effectiveDailyLimit.toLocaleString()} CR daily at 00:00 UTC`
-              : "Resets daily at 00:00 UTC"}
-            {nextRefillAt ? ` · next reset ${new Date(nextRefillAt).toLocaleDateString()}` : ""}
-            {expiresAt ? ` · ends ${new Date(expiresAt).toLocaleDateString()}` : ""}
+              ? `Resets to ${effectiveDailyLimit.toLocaleString()} CR daily at 00:00 UTC (01:00 WAT)`
+              : "Resets daily at 00:00 UTC (01:00 WAT)"}
+            {subState.hasNextRefillBeforeExpiry && subState.nextRefillLabel
+              ? ` · next refill ${subState.nextRefillLabel}`
+              : subState.endsBeforeNextRefill
+                ? " · final day before expiry"
+                : ""}
+            {subState.expiresLabel ? ` · expires ${subState.expiresLabel}` : ""}
+          </div>
+        </div>
+      ) : subState.status === "expired" ? (
+        <div className="mt-2 rounded-xl border border-border/60 bg-muted/40 p-3 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-foreground">
+              {subState.planName ? `${subState.planName} expired` : "Subscription expired"}
+            </span>
+            <span className="font-semibold tabular-nums text-muted-foreground">0 CR active</span>
+          </div>
+          <div className="mt-1 text-muted-foreground">
+            {subState.expiresLabel ? `Ended ${subState.expiresLabel}. ` : ""}
+            Daily refills stopped — your permanent Wallet CR remain unaffected.
           </div>
         </div>
       ) : (
         <div className="mt-0.5 text-[11px] text-muted-foreground">
-          Daily plan CR reset at 00:00 UTC and are spent before your permanent Wallet CR.
+          Daily plan CR reset at 00:00 UTC (01:00 WAT) and are spent before your permanent Wallet CR.
         </div>
       )}
 

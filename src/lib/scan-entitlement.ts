@@ -176,3 +176,128 @@ export function describeFreeScanProgress(args: {
     showPaywallAfterScan: true,
   };
 }
+
+export type SubscriptionDisplayState = {
+  status: "active" | "expired" | "none";
+  planName: string | null;
+  dailyAllowance: number;
+  remainingDailyCredits: number;
+  permanentWalletCredits: number;
+  totalAvailableCredits: number;
+  expiresAtIso: string | null;
+  expiresLabel: string | null;
+  nextRefillAtIso: string | null;
+  nextRefillLabel: string | null;
+  hasNextRefillBeforeExpiry: boolean;
+  endsBeforeNextRefill: boolean;
+};
+
+export function formatSubscriptionWatTime(isoOrDate: string | Date): string | null {
+  const d = typeof isoOrDate === "string" ? new Date(isoOrDate) : isoOrDate;
+  if (!Number.isFinite(d.getTime())) return null;
+  try {
+    const formatted = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Africa/Lagos",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(d);
+    return `${formatted} WAT`;
+  } catch {
+    return `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  }
+}
+
+export function describeSubscriptionState(
+  profile:
+    | (ProfileEntitlementFields & {
+        subscription_daily_credits?: number | null;
+        subscription_next_refill_at?: string | null;
+      })
+    | null
+    | undefined,
+  fallbackDailyAllowance = 0,
+  nowMs: number = Date.now(),
+): SubscriptionDisplayState {
+  const permanentWalletCredits = Math.max(0, Math.floor(Number(profile?.credits ?? 0)));
+  const planName =
+    typeof profile?.subscription_plan === "string" && profile.subscription_plan.trim()
+      ? profile.subscription_plan.trim()
+      : null;
+
+  const expMs = profile?.subscription_expires_at
+    ? new Date(profile.subscription_expires_at).getTime()
+    : null;
+  const hasValidExp = expMs != null && Number.isFinite(expMs);
+  const active = Boolean(planName && hasValidExp && (expMs as number) > nowMs);
+  const expired = !active && Boolean(hasValidExp && (expMs as number) <= nowMs);
+
+  const status: SubscriptionDisplayState["status"] = active
+    ? "active"
+    : expired
+      ? "expired"
+      : "none";
+
+  const recordedDaily = Math.max(
+    0,
+    Math.floor(Number(profile?.subscription_daily_credits ?? 0)),
+  );
+  const dailyAllowance = active
+    ? recordedDaily > 0
+      ? recordedDaily
+      : Math.max(0, Math.floor(fallbackDailyAllowance))
+    : 0;
+  const remainingDailyCredits = active
+    ? Math.max(0, Math.floor(Number(profile?.subscription_credits ?? 0)))
+    : 0;
+
+  const nextUtcMidnightMs = (() => {
+    const d = new Date(nowMs);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+  })();
+  const rawNextRefillMs = profile?.subscription_next_refill_at
+    ? new Date(profile.subscription_next_refill_at).getTime()
+    : null;
+  const nextRefillMs =
+    active && rawNextRefillMs != null && Number.isFinite(rawNextRefillMs) && rawNextRefillMs > nowMs
+      ? rawNextRefillMs
+      : active
+        ? nextUtcMidnightMs
+        : null;
+
+  const hasNextRefillBeforeExpiry = Boolean(
+    active && nextRefillMs != null && hasValidExp && nextRefillMs < (expMs as number),
+  );
+  const endsBeforeNextRefill = Boolean(
+    active && nextRefillMs != null && hasValidExp && nextRefillMs >= (expMs as number),
+  );
+
+  const expiresAtIso =
+    hasValidExp && profile?.subscription_expires_at
+      ? new Date(expMs as number).toISOString()
+      : null;
+  const expiresLabel = expiresAtIso ? formatSubscriptionWatTime(expiresAtIso) : null;
+
+  const nextRefillAtIso = hasNextRefillBeforeExpiry && nextRefillMs != null
+    ? new Date(nextRefillMs).toISOString()
+    : null;
+  const nextRefillLabel = nextRefillAtIso ? formatSubscriptionWatTime(nextRefillAtIso) : null;
+
+  return {
+    status,
+    planName,
+    dailyAllowance,
+    remainingDailyCredits,
+    permanentWalletCredits,
+    totalAvailableCredits: permanentWalletCredits + remainingDailyCredits,
+    expiresAtIso,
+    expiresLabel,
+    nextRefillAtIso,
+    nextRefillLabel,
+    hasNextRefillBeforeExpiry,
+    endsBeforeNextRefill,
+  };
+}

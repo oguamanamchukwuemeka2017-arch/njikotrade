@@ -29,6 +29,7 @@ import { Route as RefHandleRouteImport } from './routes/ref.$handle'
 import { Route as UHandleRouteImport } from './routes/u.$handle'
 import { Route as ApiPublicKorapayWebhookRouteImport } from './routes/api/public/korapay-webhook'
 import { Route as ApiPublicHooksCleanupScanImagesRouteImport } from './routes/api/public/hooks/cleanup-scan-images'
+import { Route as ApiPublicMaintenanceRunRouteImport } from './routes/api/public/maintenance/run'
 import { Route as ApiPublicPaymentsProviderRouteImport } from './routes/api/public/payments/$provider'
 import { Route as ApiPublicPaymentsBlockbeeRouteImport } from './routes/api/public/payments/blockbee'
 import { Route as ApiPublicPaymentsReconcileRouteImport } from './routes/api/public/payments/reconcile'
@@ -138,6 +139,11 @@ const ApiPublicHooksCleanupScanImagesRoute =
     path: '/api/public/hooks/cleanup-scan-images',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiPublicMaintenanceRunRoute = ApiPublicMaintenanceRunRouteImport.update({
+  id: '/api/public/maintenance/run',
+  path: '/api/public/maintenance/run',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiPublicPaymentsProviderRoute =
   ApiPublicPaymentsProviderRouteImport.update({
     id: '/api/public/payments/$provider',
@@ -194,6 +200,7 @@ export interface FileRoutesByFullPath {
   '/u/$handle': typeof UHandleRoute
   '/api/public/korapay-webhook': typeof ApiPublicKorapayWebhookRoute
   '/api/public/hooks/cleanup-scan-images': typeof ApiPublicHooksCleanupScanImagesRoute
+  '/api/public/maintenance/run': typeof ApiPublicMaintenanceRunRoute
   '/api/public/payments/$provider': typeof ApiPublicPaymentsProviderRoute
   '/api/public/payments/blockbee': typeof ApiPublicPaymentsBlockbeeRoute
   '/api/public/payments/reconcile': typeof ApiPublicPaymentsReconcileRoute
@@ -222,6 +229,7 @@ export interface FileRoutesByTo {
   '/u/$handle': typeof UHandleRoute
   '/api/public/korapay-webhook': typeof ApiPublicKorapayWebhookRoute
   '/api/public/hooks/cleanup-scan-images': typeof ApiPublicHooksCleanupScanImagesRoute
+  '/api/public/maintenance/run': typeof ApiPublicMaintenanceRunRoute
   '/api/public/payments/$provider': typeof ApiPublicPaymentsProviderRoute
   '/api/public/payments/blockbee': typeof ApiPublicPaymentsBlockbeeRoute
   '/api/public/payments/reconcile': typeof ApiPublicPaymentsReconcileRoute
@@ -251,6 +259,7 @@ export interface FileRoutesById {
   '/u/$handle': typeof UHandleRoute
   '/api/public/korapay-webhook': typeof ApiPublicKorapayWebhookRoute
   '/api/public/hooks/cleanup-scan-images': typeof ApiPublicHooksCleanupScanImagesRoute
+  '/api/public/maintenance/run': typeof ApiPublicMaintenanceRunRoute
   '/api/public/payments/$provider': typeof ApiPublicPaymentsProviderRoute
   '/api/public/payments/blockbee': typeof ApiPublicPaymentsBlockbeeRoute
   '/api/public/payments/reconcile': typeof ApiPublicPaymentsReconcileRoute
@@ -281,6 +290,7 @@ export interface FileRouteTypes {
     | '/u/$handle'
     | '/api/public/korapay-webhook'
     | '/api/public/hooks/cleanup-scan-images'
+    | '/api/public/maintenance/run'
     | '/api/public/payments/$provider'
     | '/api/public/payments/blockbee'
     | '/api/public/payments/reconcile'
@@ -309,6 +319,7 @@ export interface FileRouteTypes {
     | '/u/$handle'
     | '/api/public/korapay-webhook'
     | '/api/public/hooks/cleanup-scan-images'
+    | '/api/public/maintenance/run'
     | '/api/public/payments/$provider'
     | '/api/public/payments/blockbee'
     | '/api/public/payments/reconcile'
@@ -337,6 +348,7 @@ export interface FileRouteTypes {
     | '/u/$handle'
     | '/api/public/korapay-webhook'
     | '/api/public/hooks/cleanup-scan-images'
+    | '/api/public/maintenance/run'
     | '/api/public/payments/$provider'
     | '/api/public/payments/blockbee'
     | '/api/public/payments/reconcile'
@@ -366,6 +378,7 @@ export interface RootRouteChildren {
   UHandleRoute: typeof UHandleRoute
   ApiPublicKorapayWebhookRoute: typeof ApiPublicKorapayWebhookRoute
   ApiPublicHooksCleanupScanImagesRoute: typeof ApiPublicHooksCleanupScanImagesRoute
+  ApiPublicMaintenanceRunRoute: typeof ApiPublicMaintenanceRunRoute
   ApiPublicPaymentsProviderRoute: typeof ApiPublicPaymentsProviderRoute
   ApiPublicPaymentsBlockbeeRoute: typeof ApiPublicPaymentsBlockbeeRoute
   ApiPublicPaymentsReconcileRoute: typeof ApiPublicPaymentsReconcileRoute
@@ -516,6 +529,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPublicHooksCleanupScanImagesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/public/maintenance/run': {
+      id: '/api/public/maintenance/run'
+      path: '/api/public/maintenance/run'
+      fullPath: '/api/public/maintenance/run'
+      preLoaderRoute: typeof ApiPublicMaintenanceRunRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/public/payments/$provider': {
       id: '/api/public/payments/$provider'
       path: '/api/public/payments/$provider'
@@ -583,6 +603,7 @@ const rootRouteChildren: RootRouteChildren = {
   UHandleRoute: UHandleRoute,
   ApiPublicKorapayWebhookRoute: ApiPublicKorapayWebhookRoute,
   ApiPublicHooksCleanupScanImagesRoute: ApiPublicHooksCleanupScanImagesRoute,
+  ApiPublicMaintenanceRunRoute: ApiPublicMaintenanceRunRoute,
   ApiPublicPaymentsProviderRoute: ApiPublicPaymentsProviderRoute,
   ApiPublicPaymentsBlockbeeRoute: ApiPublicPaymentsBlockbeeRoute,
   ApiPublicPaymentsReconcileRoute: ApiPublicPaymentsReconcileRoute,

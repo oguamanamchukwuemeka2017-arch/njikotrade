@@ -2273,6 +2273,10 @@ export type Database = {
         Returns: Json
       }
       reset_subscription_credits: { Args: never; Returns: undefined }
+      run_daily_subscription_refills: {
+        Args: { _limit?: number }
+        Returns: Json
+      }
       restore_ad_scan: { Args: { _user_id: string }; Returns: undefined }
       restore_free_scan: { Args: { _user_id: string }; Returns: undefined }
       scan_gate_status: { Args: never; Returns: Json }

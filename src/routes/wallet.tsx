@@ -21,7 +21,8 @@ import { CryptoSubscriptionCheckout } from "@/components/CryptoSubscriptionCheck
 import { supabase } from "@/integrations/supabase/client";
 import { useMyProfile, useSession } from "@/lib/session";
 import { verifyTopup, reconcilePendingPayments, syncSubscriptionCredits } from "@/lib/payments.functions";
-import { type PlanId } from "@/lib/payments/packs";
+import { PLAN_LIST, type PlanId } from "@/lib/payments/packs";
+import { describeSubscriptionState } from "@/lib/scan-entitlement";
 import { MANAGEMENT_SCAN_FEE, TRADE_TYPE_COSTS, WAIT_REVIEW_FEE } from "@/lib/scan-shared";
 import { useWalletCurrency } from "@/lib/currency";
 import { ShareReferralButton } from "@/components/ShareReferralButton";
@@ -334,20 +335,33 @@ function WalletPage() {
           <Zap className="h-3.5 w-3.5" /> In-app credits
         </div>
         {(() => {
-          const subActive = !!(profile as any).subscription_expires_at && new Date((profile as any).subscription_expires_at) > new Date();
-          const subCr = subActive ? Number((profile as any).subscription_credits ?? 0) : 0;
+          const matchedPlan = PLAN_LIST.find((p) => p.name === (profile as any).subscription_plan);
+          const subState = describeSubscriptionState(profile as any, matchedPlan?.dailyCredits ?? 0);
+          const subCr = subState.remainingDailyCredits;
           const purchasedCr = Number((profile as any).purchased_credits ?? 0);
+          const subCaption =
+            subState.status === "active"
+              ? subState.endsBeforeNextRefill
+                ? "Final day before expiry · spent first"
+                : "Resets 00:00 UTC (01:00 WAT) · spent first"
+              : subState.status === "expired"
+                ? "Subscription expired · refills stopped"
+                : "No active plan · 0 CR";
           return (
             <>
               <div className="mt-2 text-4xl font-black tabular-nums">
-                {(profile.credits + subCr).toLocaleString()} <span className="text-lg font-bold opacity-80">CR</span>
+                {subState.totalAvailableCredits.toLocaleString()} <span className="text-lg font-bold opacity-80">CR</span>
               </div>
               <div className="mt-1 text-[11px] font-semibold opacity-90">Total available today</div>
               <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
                 <div className="rounded-lg bg-black/20 px-2.5 py-2">
-                  <div className="opacity-85">Subscription (today)</div>
+                  <div className="opacity-85">
+                    {subState.status === "active" && subState.planName
+                      ? `${subState.planName} (today)`
+                      : "Subscription (today)"}
+                  </div>
                   <div className="font-bold tabular-nums">{subCr.toLocaleString()} CR</div>
-                  <div className="mt-0.5 text-[10px] opacity-75">Resets 00:00 UTC · spent first</div>
+                  <div className="mt-0.5 text-[10px] opacity-75">{subCaption}</div>
                 </div>
                 <div className="rounded-lg bg-black/20 px-2.5 py-2">
                   <div className="opacity-85">Permanent wallet</div>
