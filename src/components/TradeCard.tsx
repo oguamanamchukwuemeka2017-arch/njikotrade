@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Heart, MessageCircle, Lock, PlayCircle, Download, Loader2, Share2, Timer, TimerOff, ArrowUpRight, ArrowDownRight, Hourglass, ShieldCheck, ShieldAlert, PenLine } from "lucide-react";
+import { Heart, MessageCircle, Lock, PlayCircle, Download, Loader2, Share2, Timer, TimerOff, ArrowUpRight, ArrowDownRight, Hourglass, ShieldCheck, ShieldAlert, PenLine, Camera, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -22,12 +22,13 @@ import { formatReminderLocalTime, resolveIanaTimeZone } from "@/lib/dynamic-scan
 import { pendingValidUntil } from "@/lib/scan-timers";
 import { MarkTriggeredControls } from "@/components/MarkTriggeredControls";
 import { SettleTradeControls } from "@/components/SettleTradeControls";
+import { TradeEvidenceViewer } from "@/components/TradeEvidenceViewer";
 import { UnpublishPostButton } from "@/components/UnpublishPostButton";
 import { renderSignalCard } from "@/lib/signal-card";
 import { computeLotSize } from "@/lib/lot-size";
 import { latestEntryLine } from "@/lib/latest-entry";
 import { hasResultValue, resultValue, resultRewardRatio, showPendingResult } from "@/lib/result-display";
-import { resolveTradeOutcomeDisplay } from "@/lib/trade-outcomes";
+import { OUTCOME_PLATFORM_LABELS, resolveTradeOutcomeDisplay } from "@/lib/trade-outcomes";
 import { useAdNetworks, usePostAdUnlockStatus, useClaimPostAdUnlock, playRewardedAd } from "@/lib/ads";
 
 async function downloadTrade(trade: FeedTrade, handle?: string, lot?: number | null) {
@@ -103,6 +104,7 @@ export function TradeCard({
   const followMut = useFollowMutation();
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
   // Radix keeps `pointer-events: none` on <body> during a sheet's close animation.
   // A tap landing in that window is swallowed, which made Share feel unreliable.
   const releasePointerLock = () => {
@@ -111,12 +113,20 @@ export function TradeCard({
   const openShare = () => {
     releasePointerLock();
     setCommentsOpen(false);
+    setEvidenceOpen(false);
     setShareOpen(true);
   };
   const openComments = () => {
     releasePointerLock();
     setShareOpen(false);
+    setEvidenceOpen(false);
     setCommentsOpen(true);
+  };
+  const openEvidence = () => {
+    releasePointerLock();
+    setShareOpen(false);
+    setCommentsOpen(false);
+    setEvidenceOpen(true);
   };
   const outcomeDisplay = resolveTradeOutcomeDisplay(trade);
   const isSettled = outcomeDisplay.isFinal;
@@ -338,7 +348,7 @@ export function TradeCard({
               Unresolved
             </span>
           )}
-          <StatusBadge status={outcomeDisplay.badgeKey} />
+          <StatusBadge status={outcomeDisplay.badgeKey} label={outcomeDisplay.badgeLabel} />
         </div>
       </header>
 
@@ -433,7 +443,7 @@ export function TradeCard({
               <span className="ml-auto font-semibold text-muted-foreground">free to view</span>
             )}
           </div>
-        ) : (
+        ) : !isSettled ? (
           <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-[11px] font-bold text-success">
             <Timer className="h-3.5 w-3.5" />
             <span>
@@ -444,7 +454,7 @@ export function TradeCard({
               {chosenWindow ? `${chosenWindow} min` : isPending ? "pending" : trade.trade_type} window
             </span>
           </div>
-        )
+        ) : null
       )}
 
       {isPending && isMine && !pendingExpired && <MarkTriggeredControls trade={trade} />}
@@ -603,6 +613,41 @@ export function TradeCard({
         </p>
       )}
 
+      {outcomeDisplay.isFinal && trade.settlement_proof_path && (
+        <div className="mt-2.5 flex items-center justify-between gap-2.5 rounded-xl border border-border/60 bg-background/60 px-3 py-2">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-border/60 bg-muted/50 text-primary">
+              <Camera className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-foreground">
+                  Trade evidence attached
+                </span>
+                {outcomeDisplay.outcomePlatform && (
+                  <span className="rounded-full border border-border/60 bg-secondary px-1.5 py-0.5 text-[9px] font-semibold text-secondary-foreground">
+                    {OUTCOME_PLATFORM_LABELS[outcomeDisplay.outcomePlatform]}
+                  </span>
+                )}
+              </div>
+              <p className="truncate text-[10px] text-muted-foreground">
+                {outcomeDisplay.isVerified ? "Verified outcome screenshot" : "User-reported evidence"}
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={openEvidence}
+            className="h-8 shrink-0 gap-1 rounded-lg px-2.5 text-[11px] font-bold"
+          >
+            <ExternalLink className="h-3 w-3" />
+            View Trade Evidence
+          </Button>
+        </div>
+      )}
+
       {/* Settlement is creator-only: never render these controls for other users. */}
       {!!session && isMine && !outcomeDisplay.isFinal && <SettleTradeControls trade={trade} />}
 
@@ -624,6 +669,21 @@ export function TradeCard({
           if (!v) setTimeout(releasePointerLock, 0);
         }}
       />
+      {outcomeDisplay.isFinal && trade.settlement_proof_path && (
+        <TradeEvidenceViewer
+          tradeId={trade.id}
+          pair={trade.pair}
+          timeframe={trade.timeframe}
+          badgeLabel={outcomeDisplay.badgeLabel}
+          platform={outcomeDisplay.outcomePlatform}
+          isVerified={outcomeDisplay.isVerified}
+          open={evidenceOpen}
+          onOpenChange={(v) => {
+            setEvidenceOpen(v);
+            if (!v) setTimeout(releasePointerLock, 0);
+          }}
+        />
+      )}
     </article>
   );
 }

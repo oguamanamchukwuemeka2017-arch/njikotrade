@@ -279,7 +279,7 @@ export function AppShell({
   );
 }
 
-export function StatusBadge({ status }: { status: string }) {
+export function StatusBadge({ status, label }: { status: string; label?: string }) {
   const map: Record<string, string> = {
     WIN: "bg-success/15 text-success border-success/40",
     LOSS: "bg-destructive/15 text-destructive border-destructive/40",
@@ -298,7 +298,7 @@ export function StatusBadge({ status }: { status: string }) {
   };
   return (
     <span className={cn("rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-wider", map[status] ?? map.PENDING)}>
-      {labelMap[status] ?? status}
+      {label ?? labelMap[status] ?? status}
     </span>
   );
 }

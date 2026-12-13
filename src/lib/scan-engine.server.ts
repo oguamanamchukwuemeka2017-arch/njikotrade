@@ -998,7 +998,7 @@ export async function runAnalysis(
       parsed.position_key = positionKey;
       parsed.previous_actions = priorScans.map((p) => ({ action: p.action, at: p.at }));
 
-      const { data: mgmtRow, error: mgmtErr } = await ctx.supabase
+      const { data: mgmtRow, error: mgmtErr } = await supabaseAdmin
         .from("trades")
         .insert({
           user_id: ctx.userId,
@@ -1182,8 +1182,8 @@ export async function runAnalysis(
             : { ...existing, risk_profile: riskFlags };
     }
 
-    // Persist trade row
-    const { data: inserted, error: insertErr } = await ctx.supabase
+    // Persist trade row via service_role so authoritative TP targets and scan_audit remain protected from client INSERT tampering.
+    const { data: inserted, error: insertErr } = await supabaseAdmin
       .from("trades")
       .insert({
         user_id: ctx.userId,
@@ -1200,7 +1200,7 @@ export async function runAnalysis(
           entry_order_type: parsed.entry_order_type ?? parsed.pending_order_type ?? null,
           entry_zone_low: parsed.entry_zone_low ?? parsed.entry ?? parsed.pending_entry ?? null,
           entry_zone_high: parsed.entry_zone_high ?? parsed.entry ?? parsed.pending_entry ?? null,
-          tp1: parsed.tp1 ?? null, tp2: parsed.tp2 ?? parsed.take_profit ?? parsed.pending_take_profit ?? null,
+          tp1: parsed.tp1 ?? null, tp2: parsed.tp2 ?? parsed.take_profit ?? parsed.pending_take_profit ?? null, tp3: parsed.tp3 ?? null,
           safety_check_reason: safetyReason, safety_original_reason: originalSafetyReason,
           retry_used: safetyRetryUsed, safety_downgraded: safetyDowngraded,
           reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
@@ -1211,6 +1211,16 @@ export async function runAnalysis(
         entry: typeof parsed.entry === "number" ? parsed.entry : null,
         sl: typeof parsed.stop_loss === "number" ? parsed.stop_loss : null,
         tp: typeof parsed.take_profit === "number" ? parsed.take_profit : null,
+        tp1: typeof parsed.tp1 === "number" ? parsed.tp1 : null,
+        tp2:
+          typeof parsed.tp2 === "number"
+            ? parsed.tp2
+            : typeof parsed.take_profit === "number"
+              ? parsed.take_profit
+              : typeof parsed.pending_take_profit === "number"
+                ? parsed.pending_take_profit
+                : null,
+        tp3: typeof parsed.tp3 === "number" ? parsed.tp3 : null,
         pending_order_type: parsed.pending_order_type ?? null,
         pending_entry: parsed.pending_entry ?? null,
         pending_sl: parsed.pending_stop_loss ?? null,

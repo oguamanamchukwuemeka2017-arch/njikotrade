@@ -1138,6 +1138,9 @@ export type Database = {
           score: number | null
           sl: number | null
           tp: number | null
+          tp1: number | null
+          tp2: number | null
+          tp3: number | null
           trade_id: string | null
           user_id: string
           verdict: string | null
@@ -1159,6 +1162,9 @@ export type Database = {
           score?: number | null
           sl?: number | null
           tp?: number | null
+          tp1?: number | null
+          tp2?: number | null
+          tp3?: number | null
           trade_id?: string | null
           user_id: string
           verdict?: string | null
@@ -1180,6 +1186,9 @@ export type Database = {
           score?: number | null
           sl?: number | null
           tp?: number | null
+          tp1?: number | null
+          tp2?: number | null
+          tp3?: number | null
           trade_id?: string | null
           user_id?: string
           verdict?: string | null
@@ -1200,6 +1209,9 @@ export type Database = {
           sl: number | null
           timeframe: string | null
           tp: number | null
+          tp1: number | null
+          tp2: number | null
+          tp3: number | null
           trade_bias: string | null
           trade_id: string
           trade_type: string | null
@@ -1220,6 +1232,9 @@ export type Database = {
           sl?: number | null
           timeframe?: string | null
           tp?: number | null
+          tp1?: number | null
+          tp2?: number | null
+          tp3?: number | null
           trade_bias?: string | null
           trade_id: string
           trade_type?: string | null
@@ -1240,6 +1255,9 @@ export type Database = {
           sl?: number | null
           timeframe?: string | null
           tp?: number | null
+          tp1?: number | null
+          tp2?: number | null
+          tp3?: number | null
           trade_bias?: string | null
           trade_id?: string
           trade_type?: string | null
@@ -1435,9 +1453,11 @@ export type Database = {
           market: string
           note: string | null
           open_position: Json | null
+          outcome_platform: string | null
           outcome_provenance: string | null
           outcome_reported_at: string | null
           outcome_reported_by: string | null
+          outcome_target: string | null
           overall_rationale: string | null
           pair: string
           pending_entry: number | null
@@ -1470,6 +1490,9 @@ export type Database = {
           status: string
           timeframe: string
           tp: number | null
+          tp1: number | null
+          tp2: number | null
+          tp3: number | null
           trade_bias: string | null
           trade_type: string
           trigger_note: string | null
@@ -1514,9 +1537,11 @@ export type Database = {
           market: string
           note?: string | null
           open_position?: Json | null
+          outcome_platform?: string | null
           outcome_provenance?: string | null
           outcome_reported_at?: string | null
           outcome_reported_by?: string | null
+          outcome_target?: string | null
           overall_rationale?: string | null
           pair: string
           pending_entry?: number | null
@@ -1549,6 +1574,9 @@ export type Database = {
           status?: string
           timeframe: string
           tp?: number | null
+          tp1?: number | null
+          tp2?: number | null
+          tp3?: number | null
           trade_bias?: string | null
           trade_type?: string
           trigger_note?: string | null
@@ -1593,9 +1621,11 @@ export type Database = {
           market?: string
           note?: string | null
           open_position?: Json | null
+          outcome_platform?: string | null
           outcome_provenance?: string | null
           outcome_reported_at?: string | null
           outcome_reported_by?: string | null
+          outcome_target?: string | null
           overall_rationale?: string | null
           pair?: string
           pending_entry?: number | null
@@ -1628,6 +1658,9 @@ export type Database = {
           status?: string
           timeframe?: string
           tp?: number | null
+          tp1?: number | null
+          tp2?: number | null
+          tp3?: number | null
           trade_bias?: string | null
           trade_type?: string
           trigger_note?: string | null
