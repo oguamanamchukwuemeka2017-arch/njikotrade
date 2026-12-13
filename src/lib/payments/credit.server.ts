@@ -40,6 +40,12 @@ export async function creditFromTransaction(
       _user_id: userId, _plan: plan.name, _daily: plan.dailyCredits, _days: plan.days, _ref: tx.reference, _naira: plan.naira,
     });
     if (error && !/duplicate key|unique/i.test(error.message)) throw error;
+    if (!error) {
+      const { notifyActivatedSubscriptionBestEffort } = await import(
+        "@/lib/subscription-notifications.server"
+      );
+      await notifyActivatedSubscriptionBestEffort(userId);
+    }
     return { credited: true, credits: 0, naira: plan.naira, plan: plan.name };
   }
   const credits = Number(tx.metadata.credits);

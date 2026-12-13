@@ -419,7 +419,7 @@ describe("Phase 6B-4: Isolated reminder dispatch & lightweight Cron Worker", () 
 
     expect(cronWrangler.name).toBe("njikotrade-reminder-cron");
     expect(cronWrangler.main).toBe("src/index.ts");
-    expect(cronWrangler.triggers?.crons).toEqual(["* * * * *"]);
+    expect(cronWrangler.triggers?.crons).toEqual(["* * * * *", "*/5 * * * *"]);
     expect(cronWrangler.observability?.enabled).toBe(true);
     expect(cronWrangler.observability?.traces?.enabled).toBe(true);
     expect(cronWrangler.vars).toBeUndefined();

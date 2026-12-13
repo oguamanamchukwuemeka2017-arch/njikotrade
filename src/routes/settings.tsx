@@ -143,6 +143,36 @@ function CommunityOutcomeRemindersRow() {
   );
 }
 
+/** Opt-in/out preference for subscription activation, expiration warning, and expiry notices. */
+function SubscriptionNotificationsRow() {
+  const session = useSession();
+  const { data: profile } = useMyProfile();
+  const qc = useQueryClient();
+  const [saving, setSaving] = useState(false);
+  const on = (profile as any)?.subscription_notifications !== false;
+  const toggle = async (v: boolean) => {
+    if (!session?.user.id) return;
+    setSaving(true);
+    const { error } = await supabase
+      .from("profiles")
+      .update({ subscription_notifications: v } as any)
+      .eq("id", session.user.id);
+    setSaving(false);
+    if (error) {
+      toast.error("Couldn't save that setting");
+      return;
+    }
+    qc.invalidateQueries({ queryKey: ["profile", "me"] });
+  };
+  return (
+    <Row
+      label="Subscription alerts"
+      hint="Notify on plan activation, approaching expiration, or expiry"
+      right={<Switch checked={on} disabled={saving || !profile} onCheckedChange={toggle} aria-label="Toggle subscription notifications" />}
+    />
+  );
+}
+
 /** Real device push toggle & per-device reconnection — preserves other devices cleanly. */
 function PushRow() {
   const session = useSession();
@@ -305,6 +335,7 @@ function SettingsPage() {
         <PushRow />
         <AutoRemindersRow />
         <CommunityOutcomeRemindersRow />
+        <SubscriptionNotificationsRow />
         <Row label="Language" hint="English" soon />
       </Section>
 

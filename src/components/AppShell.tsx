@@ -10,6 +10,7 @@ import { PushPrompt } from "@/components/PushPrompt";
 import { OnboardingTour } from "@/components/OnboardingTour";
 import {
   collectFreshReminderNotifications,
+  isSubscriptionNotificationType,
   useNotifications,
   useMarkNotificationsRead,
 } from "@/lib/notifications";
@@ -104,6 +105,7 @@ export function AppShell({
         communityOutcomeReminders:
           (profile as any)?.community_outcome_reminders !== false &&
           (profile as any)?.auto_scan_reminders !== false,
+        subscriptionNotifications: (profile as any)?.subscription_notifications !== false,
       },
     );
     if (!fresh.length) return;
@@ -191,6 +193,7 @@ export function AppShell({
                       <div className="max-h-64 divide-y divide-border/60 overflow-y-auto">
                         {notifications.map((n) => {
                           const dest = parseNotificationDestination(n.url);
+                          const isSubNotif = isSubscriptionNotificationType(n.type);
                           return (
                             <Link
                               key={n.id}
@@ -201,7 +204,14 @@ export function AppShell({
                               className={cn("block px-4 py-2.5", !n.read_at && "bg-primary/5")}
                             >
                               <div className="truncate text-[12px] font-semibold">{n.title}</div>
-                              <div className="truncate text-[11px] text-muted-foreground">{n.body}</div>
+                              <div className={cn("text-[11px] text-muted-foreground", isSubNotif ? "line-clamp-2" : "truncate")}>
+                                {n.body}
+                              </div>
+                              {isSubNotif && (
+                                <div className="mt-1 text-[10px] font-bold text-primary">
+                                  {n.type === "subscription_activated" ? "View subscription →" : "Renew plan →"}
+                                </div>
+                              )}
                             </Link>
                           );
                         })}

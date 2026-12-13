@@ -91,6 +91,15 @@ function WalletPage() {
   }, [session?.user.id]);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (window.location.hash !== "#subscription") return;
+    const el = document.getElementById("subscription");
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [profile?.id]);
+
+  useEffect(() => {
     if (!session?.user.id || !profile) return;
     if (!(profile as any).subscription_plan && !(profile as any).subscription_expires_at) return;
     if (syncedSubForRef.current === session.user.id) return;
@@ -433,19 +442,21 @@ function WalletPage() {
         );
       })}
 
-      <PremiumSubscriptionCard
-        className="mt-3"
-        activePlan={(profile as any).subscription_plan}
-        expiresAt={(profile as any).subscription_expires_at}
-        subscriptionCredits={(profile as any).subscription_credits}
-        subscriptionDailyCredits={(profile as any).subscription_daily_credits}
-        nextRefillAt={(profile as any).subscription_next_refill_at}
-        currency={currency}
-        onCurrencyChange={setCurrency}
-        onCryptoCheckout={setCryptoCheckout}
-        pendingPayment={activePendingIntent}
-        onPaymentUpdated={() => void runReconcile({ bypassCooldown: false })}
-      />
+      <div id="subscription" className="scroll-mt-20">
+        <PremiumSubscriptionCard
+          className="mt-3"
+          activePlan={(profile as any).subscription_plan}
+          expiresAt={(profile as any).subscription_expires_at}
+          subscriptionCredits={(profile as any).subscription_credits}
+          subscriptionDailyCredits={(profile as any).subscription_daily_credits}
+          nextRefillAt={(profile as any).subscription_next_refill_at}
+          currency={currency}
+          onCurrencyChange={setCurrency}
+          onCryptoCheckout={setCryptoCheckout}
+          pendingPayment={activePendingIntent}
+          onPaymentUpdated={() => void runReconcile({ bypassCooldown: false })}
+        />
+      </div>
 
       <div className="mt-3 rounded-2xl border border-border/60 bg-card p-4">
         <div className="flex items-center gap-2 text-sm font-bold text-foreground">

@@ -1,6 +1,6 @@
 import { timingSafeSecretMatch } from "@/lib/push-dispatch.server";
 
-export type MaintenanceTaskScope = "all" | "refills" | "reconcile";
+export type MaintenanceTaskScope = "all" | "refills" | "reconcile" | "notifications";
 
 export type RefillBatchSummary = {
   skipped_busy: boolean;
@@ -19,10 +19,21 @@ export type ReconcileBatchSummary = {
   skipped: number;
 };
 
+export type SubscriptionNotificationsBatchSummary = {
+  claimed: number;
+  delivered: number;
+  sentRows: number;
+  cancelledRows: number;
+  failedRows: number;
+};
+
 export type MaintenanceRunDeps = {
   expectedSecret?: () => string | undefined;
   runDailySubscriptionRefills?: (limit: number) => Promise<RefillBatchSummary>;
   reconcileStaleScanJobs?: (limit: number, staleAfterSeconds: number) => Promise<ReconcileBatchSummary>;
+  dispatchSubscriptionNotifications?: (
+    limit: number,
+  ) => Promise<SubscriptionNotificationsBatchSummary>;
   logger?: Pick<Console, "info" | "error">;
 };
 
@@ -31,7 +42,7 @@ export function parseMaintenanceTask(requestUrl: string): MaintenanceTaskScope |
     const u = new URL(requestUrl);
     const raw = u.searchParams.get("task");
     if (raw === null || raw === "all") return "all";
-    if (raw === "refills" || raw === "reconcile") return raw;
+    if (raw === "refills" || raw === "reconcile" || raw === "notifications") return raw;
     return null;
   } catch {
     return null;
@@ -59,6 +70,11 @@ export async function handleMaintenanceRunRequest(
 
   const runRefills = task === "all" || task === "refills";
   const runReconcile = task === "all" || task === "reconcile";
+  const runNotifications =
+    task === "notifications" ||
+    (task === "all" &&
+      (Boolean(deps.dispatchSubscriptionNotifications) ||
+        (!deps.runDailySubscriptionRefills && !deps.reconcileStaleScanJobs)));
 
   let refills: RefillBatchSummary | { error: string } | null = null;
   let refillsOk = !runRefills;
@@ -112,24 +128,52 @@ export async function handleMaintenanceRunRequest(
     }
   }
 
-  const allFailed = !refillsOk && !reconcileOk;
+  let notifications: SubscriptionNotificationsBatchSummary | { error: string } | null = null;
+  let notificationsOk = !runNotifications;
+  if (runNotifications) {
+    try {
+      const notifFn =
+        deps.dispatchSubscriptionNotifications ??
+        (async (limit: number) => {
+          const { dispatchDueSubscriptionNotifications } = await import(
+            "@/lib/subscription-notifications.server"
+          );
+          return dispatchDueSubscriptionNotifications({ limit });
+        });
+      notifications = await notifFn(200);
+      notificationsOk = true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.slice(0, 120) : "notifications_failed";
+      notifications = { error: msg };
+      logger.error(
+        JSON.stringify({ event: "maintenance_subscription_notifications_failed", task, error: msg }),
+      );
+    }
+  }
+
+  const allFailed = !refillsOk && !reconcileOk && !notificationsOk;
   logger.info(
     JSON.stringify({
       event: "maintenance_run_completed",
       task,
       refillsOk,
       reconcileOk,
+      ...(runNotifications ? { notificationsOk } : {}),
       ...(refills && !("error" in refills) ? { refills } : {}),
       ...(reconcile && !("error" in reconcile) ? { reconcile } : {}),
+      ...(notifications && !("error" in notifications)
+        ? { subscriptionNotifications: notifications }
+        : {}),
     }),
   );
 
   return Response.json(
     {
-      ok: refillsOk && reconcileOk,
+      ok: refillsOk && reconcileOk && notificationsOk,
       task,
       ...(runRefills ? { refills } : {}),
       ...(runReconcile ? { reconcile } : {}),
+      ...(runNotifications ? { subscriptionNotifications: notifications } : {}),
     },
     { status: allFailed ? 500 : 200 },
   );

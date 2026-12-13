@@ -3,6 +3,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useSession } from "@/lib/session";
 
 export { parseNotificationDestination, type ParsedNotificationDestination } from "@/lib/notification-links";
+export { isSubscriptionNotificationType } from "@/lib/subscription-notifications";
 
 export type AppNotification = {
   id: string;
@@ -14,6 +15,7 @@ export type AppNotification = {
   created_at: string;
   scan_alert_id?: string | null;
   community_reminder_id?: string | null;
+  subscription_notification_id?: string | null;
 };
 
 const REMINDER_NOTIFICATION_TYPES = new Set([
@@ -21,6 +23,9 @@ const REMINDER_NOTIFICATION_TYPES = new Set([
   "setup_expiry",
   "scan_alert",
   "community_outcome_reminder",
+  "subscription_activated",
+  "subscription_expiring",
+  "subscription_expired",
 ]);
 
 export function isReminderNotificationType(type: string | null | undefined): boolean {
@@ -39,6 +44,7 @@ export function collectFreshReminderNotifications(
   prefs?: {
     autoScanReminders?: boolean;
     communityOutcomeReminders?: boolean;
+    subscriptionNotifications?: boolean;
   },
 ): AppNotification[] {
   const fresh: AppNotification[] = [];
@@ -59,10 +65,19 @@ export function collectFreshReminderNotifications(
     ) {
       continue;
     }
+    if (
+      (n.type === "subscription_activated" ||
+        n.type === "subscription_expiring" ||
+        n.type === "subscription_expired") &&
+      prefs?.subscriptionNotifications === false
+    ) {
+      continue;
+    }
     const keys = [
       `notif:${n.id}`,
       ...(n.scan_alert_id ? [`watch:${n.scan_alert_id}`] : []),
       ...(n.community_reminder_id ? [`comm:${n.community_reminder_id}`] : []),
+      ...(n.subscription_notification_id ? [`subn:${n.subscription_notification_id}`] : []),
     ];
     if (keys.every((k) => claimKey(k))) {
       fresh.push(n);
@@ -82,7 +97,7 @@ export function useNotifications() {
     queryFn: async (): Promise<AppNotification[]> => {
       const { data, error } = await supabase
         .from("notifications")
-        .select("id,type,title,body,url,read_at,created_at,scan_alert_id,community_reminder_id")
+        .select("id,type,title,body,url,read_at,created_at,scan_alert_id,community_reminder_id,subscription_notification_id")
         .order("created_at", { ascending: false })
         .limit(30);
       if (error) throw error;

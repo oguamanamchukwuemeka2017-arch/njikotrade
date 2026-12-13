@@ -436,6 +436,7 @@ export type Database = {
           id: string
           read_at: string | null
           scan_alert_id: string | null
+          subscription_notification_id: string | null
           title: string
           trade_id: string | null
           type: string
@@ -450,6 +451,7 @@ export type Database = {
           id?: string
           read_at?: string | null
           scan_alert_id?: string | null
+          subscription_notification_id?: string | null
           title: string
           trade_id?: string | null
           type: string
@@ -464,6 +466,7 @@ export type Database = {
           id?: string
           read_at?: string | null
           scan_alert_id?: string | null
+          subscription_notification_id?: string | null
           title?: string
           trade_id?: string | null
           type?: string
@@ -483,6 +486,13 @@ export type Database = {
             columns: ["scan_alert_id"]
             isOneToOne: false
             referencedRelation: "scan_alerts"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "notifications_subscription_notification_id_fkey"
+            columns: ["subscription_notification_id"]
+            isOneToOne: false
+            referencedRelation: "subscription_notifications"
             referencedColumns: ["id"]
           },
           {
@@ -732,9 +742,11 @@ export type Database = {
           signup_bonus_claimed: boolean
           subscription_credits: number
           subscription_daily_credits: number
+          subscription_entitlement_id: string | null
           subscription_expires_at: string | null
           subscription_last_refill_on: string | null
           subscription_next_refill_at: string | null
+          subscription_notifications: boolean
           subscription_plan: string | null
           timezone: string | null
           unresolved_trades: number
@@ -796,9 +808,11 @@ export type Database = {
           signup_bonus_claimed?: boolean
           subscription_credits?: number
           subscription_daily_credits?: number
+          subscription_entitlement_id?: string | null
           subscription_expires_at?: string | null
           subscription_last_refill_on?: string | null
           subscription_next_refill_at?: string | null
+          subscription_notifications?: boolean
           subscription_plan?: string | null
           timezone?: string | null
           unresolved_trades?: number
@@ -860,9 +874,11 @@ export type Database = {
           signup_bonus_claimed?: boolean
           subscription_credits?: number
           subscription_daily_credits?: number
+          subscription_entitlement_id?: string | null
           subscription_expires_at?: string | null
           subscription_last_refill_on?: string | null
           subscription_next_refill_at?: string | null
+          subscription_notifications?: boolean
           subscription_plan?: string | null
           timezone?: string | null
           unresolved_trades?: number
@@ -1533,6 +1549,75 @@ export type Database = {
           },
         ]
       }
+      subscription_notifications: {
+        Row: {
+          cancelled_reason: string | null
+          created_at: string
+          daily_credits: number
+          dismissed: boolean
+          entitlement_id: string
+          expires_at: string
+          id: string
+          last_error: string | null
+          milestone: string
+          next_retry_at: string | null
+          notified_at: string | null
+          plan_name: string
+          processing_at: string | null
+          push_sent_at: string | null
+          remind_at: string
+          retry_count: number
+          source_reference: string | null
+          status: string
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          cancelled_reason?: string | null
+          created_at?: string
+          daily_credits?: number
+          dismissed?: boolean
+          entitlement_id: string
+          expires_at: string
+          id?: string
+          last_error?: string | null
+          milestone: string
+          next_retry_at?: string | null
+          notified_at?: string | null
+          plan_name: string
+          processing_at?: string | null
+          push_sent_at?: string | null
+          remind_at: string
+          retry_count?: number
+          source_reference?: string | null
+          status?: string
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          cancelled_reason?: string | null
+          created_at?: string
+          daily_credits?: number
+          dismissed?: boolean
+          entitlement_id?: string
+          expires_at?: string
+          id?: string
+          last_error?: string | null
+          milestone?: string
+          next_retry_at?: string | null
+          notified_at?: string | null
+          plan_name?: string
+          processing_at?: string | null
+          push_sent_at?: string | null
+          remind_at?: string
+          retry_count?: number
+          source_reference?: string | null
+          status?: string
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       trades: {
         Row: {
           account_id: string | null
@@ -2176,9 +2261,11 @@ export type Database = {
           signup_bonus_claimed: boolean
           subscription_credits: number
           subscription_daily_credits: number
+          subscription_entitlement_id: string | null
           subscription_expires_at: string | null
           subscription_last_refill_on: string | null
           subscription_next_refill_at: string | null
+          subscription_notifications: boolean
           subscription_plan: string | null
           timezone: string | null
           unresolved_trades: number
@@ -2280,6 +2367,19 @@ export type Database = {
       restore_ad_scan: { Args: { _user_id: string }; Returns: undefined }
       restore_free_scan: { Args: { _user_id: string }; Returns: undefined }
       scan_gate_status: { Args: never; Returns: Json }
+      schedule_subscription_notifications: {
+        Args: {
+          _cancel_outstanding?: boolean
+          _daily: number
+          _entitlement_id: string
+          _expires: string
+          _include_activation?: boolean
+          _plan: string
+          _source_ref?: string
+          _user_id: string
+        }
+        Returns: undefined
+      }
       set_admin_pin: { Args: { _pin: string }; Returns: undefined }
       set_trade_status: {
         Args: { _status: string; _trade_id: string }

@@ -64,6 +64,10 @@ export const subscribeFromWallet = createServerFn({ method: "POST" })
       if (/insufficient_wallet_usd/.test(error.message)) throw new Error(`Your wallet needs $${plan.usd.toFixed(2)} for ${plan.name}. Fund it with USDT first.`);
       throw new Error("Couldn't activate the plan. Please retry.");
     }
+    const { notifyActivatedSubscriptionBestEffort } = await import(
+      "@/lib/subscription-notifications.server"
+    );
+    await notifyActivatedSubscriptionBestEffort(context.userId);
     return { walletUsd: Number(left), plan: plan.name };
   });
 
