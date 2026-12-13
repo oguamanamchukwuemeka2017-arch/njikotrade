@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { buildSavedScanResultFromTradeRow } from "@/lib/scan-lifecycle";
 
 const ActivateReminderInput = z.object({
   trade_id: z.string().uuid(),
@@ -79,7 +80,7 @@ export const getSavedScanForView = createServerFn({ method: "POST" })
     const { data: trade, error } = await context.supabase
       .from("trades")
       .select(
-        "id,user_id,market,pair,timeframe,trade_type,scan_mode,scanned_at,created_at,score,gates,gates_passed,invalidation_triggered,invalidation_reason,confidence_pct,trade_bias,risk_reward_ratio,risk_assessment,prop_firm_notes,overall_rationale,flags,entry,sl,tp,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_action,management_new_sl,management_reasoning,management_invalidation,management_next_check,open_position,detected_position,scan_audit",
+        "id,user_id,market,pair,timeframe,trade_type,scan_mode,scanned_at,created_at,score,gates,gates_passed,invalidation_triggered,invalidation_reason,confidence_pct,trade_bias,risk_reward_ratio,risk_assessment,prop_firm_notes,overall_rationale,flags,entry,sl,tp,tp1,tp2,tp3,direction,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_action,management_new_sl,management_reasoning,management_invalidation,management_next_check,open_position,detected_position,scan_audit",
       )
       .eq("id", data.trade_id)
       .eq("user_id", context.userId)
@@ -120,55 +121,7 @@ export const getSavedScanForView = createServerFn({ method: "POST" })
       }
     }
 
-    const sources =
-      audit.reminder_sources && typeof audit.reminder_sources === "object"
-        ? (audit.reminder_sources as Record<string, any>)
-        : {};
-    const openPos =
-      trade.open_position && typeof trade.open_position === "object"
-        ? (trade.open_position as Record<string, any>)
-        : null;
-    const isMgmt = trade.scan_mode === "management";
-
-    const fallbackResult: Record<string, any> = {
-      ...sources,
-      mode: isMgmt ? "trade_management" : (sources.mode ?? (trade.trade_type === "Binary" ? "binary" : "entry")),
-      score: trade.score,
-      gates: trade.gates,
-      gates_passed: trade.gates_passed,
-      invalidation_triggered: Boolean(trade.invalidation_triggered),
-      invalidation_reason: trade.invalidation_reason,
-      safety_downgraded: Boolean(audit.safety_downgraded),
-      reminder_safety_hold:
-        sources.reminder_safety_hold ?? audit.reminder_safety_hold ?? null,
-      confidence_pct: trade.confidence_pct,
-      trade_bias: trade.trade_bias,
-      risk_reward_ratio: trade.risk_reward_ratio,
-      risk_assessment: trade.risk_assessment,
-      prop_firm_notes: trade.prop_firm_notes,
-      overall_rationale: trade.overall_rationale,
-      flags: trade.flags,
-      entry: trade.entry,
-      stop_loss: trade.sl,
-      take_profit: trade.tp,
-      entry_zone_low: audit.entry_zone_low ?? null,
-      entry_zone_high: audit.entry_zone_high ?? null,
-      entry_order_type: audit.entry_order_type ?? null,
-      tp1: audit.tp1 ?? null,
-      tp2: audit.tp2 ?? null,
-      pending_order_type: trade.pending_order_type,
-      pending_entry: trade.pending_entry,
-      pending_stop_loss: trade.pending_sl,
-      pending_take_profit: trade.pending_tp,
-      pending_lot_size: trade.pending_lot_size,
-      recommended_action: trade.management_action,
-      new_sl: trade.management_new_sl,
-      management_reasoning: trade.management_reasoning,
-      invalidation_level: trade.management_invalidation,
-      next_check_trigger: sources.next_check_trigger ?? trade.management_next_check,
-      open_position: openPos,
-      positions: Array.isArray(openPos?.positions) ? openPos.positions : undefined,
-    };
+    const fallbackResult = buildSavedScanResultFromTradeRow(trade);
 
     return {
       trade_id: trade.id as string,

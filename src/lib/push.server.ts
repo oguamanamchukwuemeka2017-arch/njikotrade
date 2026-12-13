@@ -67,6 +67,9 @@ export type PushSendSummary = {
   authFailed: number;
   payloadRejected?: number;
   gonePruned: number;
+  totalSubscriptions?: number;
+  skipped?: number;
+  truncated?: boolean;
   configError?: string | null;
 };
 
@@ -166,5 +169,125 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
     async (dead) => {
       await supabaseAdmin.from("push_subscriptions").delete().in("id", dead);
     },
+  );
+}
+
+export async function dispatchPushBatchWithCap(
+  allSubs: SubscriptionRow[],
+  payload: PushPayload,
+  sendFn: (row: SubscriptionRow, payload: PushPayload) => Promise<{ ok: boolean; status: number }>,
+  pruneDeadIds?: (ids: string[]) => Promise<void>,
+  opts?: { batchSize?: number; budgetMs?: number; maxSubscriptions?: number; now?: () => number },
+): Promise<PushSendSummary> {
+  const batchSize = Math.max(1, Math.min(opts?.batchSize ?? 6, 12));
+  const budgetMs = opts?.budgetMs ?? 8_000;
+  const maxSubscriptions = opts?.maxSubscriptions ?? 30;
+  const now = opts?.now ?? Date.now;
+  const deadline = now() + budgetMs;
+
+  const totalSubscriptions = allSubs.length;
+  const targetSubs = allSubs.slice(0, maxSubscriptions);
+  const deadIds: string[] = [];
+  let attempted = 0;
+  const totals: PushSendSummary = {
+    sent: 0,
+    failed: 0,
+    permanentFailed: 0,
+    transientFailed: 0,
+    authFailed: 0,
+    payloadRejected: 0,
+    gonePruned: 0,
+    totalSubscriptions,
+    skipped: 0,
+    truncated: false,
+  };
+
+  for (let i = 0; i < targetSubs.length; i += batchSize) {
+    if (now() >= deadline) break;
+    const chunk = targetSubs.slice(i, i + batchSize);
+    attempted += chunk.length;
+    const part = await dispatchPushSubscriptions(
+      chunk,
+      payload,
+      sendFn,
+      async (dead) => {
+        deadIds.push(...dead);
+      },
+    );
+    totals.sent += part.sent;
+    totals.failed += part.failed;
+    totals.permanentFailed += part.permanentFailed;
+    totals.transientFailed += part.transientFailed;
+    totals.authFailed += part.authFailed;
+    totals.payloadRejected = (totals.payloadRejected ?? 0) + (part.payloadRejected ?? 0);
+  }
+
+  const skipped = Math.max(0, totalSubscriptions - attempted);
+  totals.skipped = skipped;
+  totals.truncated = skipped > 0;
+  if (skipped > 0) {
+    console.warn("[push] batch truncated; remaining follower pushes skipped", {
+      totalSubscriptions,
+      attempted,
+      sent: totals.sent,
+      failed: totals.failed,
+      skipped,
+    });
+  }
+
+  if (deadIds.length && pruneDeadIds) {
+    await pruneDeadIds(deadIds);
+    totals.gonePruned = deadIds.length;
+  }
+
+  return totals;
+}
+
+/**
+ * Bulk-fetches subscriptions across all eligible followers and dispatches
+ * pushes in small connection-bounded batches without hiding skipped deliveries.
+ */
+export async function sendPushToUsersBatch(
+  userIds: string[],
+  payload: PushPayload,
+  opts?: { batchSize?: number; budgetMs?: number; maxSubscriptions?: number },
+): Promise<PushSendSummary> {
+  if (!userIds.length || !isPushConfigured()) {
+    return {
+      sent: 0,
+      failed: 0,
+      permanentFailed: 0,
+      transientFailed: 0,
+      authFailed: 0,
+      payloadRejected: 0,
+      gonePruned: 0,
+      totalSubscriptions: 0,
+      skipped: 0,
+      truncated: false,
+      configError: isPushConfigured() ? null : "push_not_configured",
+    };
+  }
+
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const allSubs: SubscriptionRow[] = [];
+  for (let i = 0; i < userIds.length; i += 100) {
+    const chunk = userIds.slice(i, i + 100);
+    const { data: subs } = await supabaseAdmin
+      .from("push_subscriptions")
+      .select("id, endpoint, p256dh, auth")
+      .in("user_id", chunk);
+    if (subs?.length) {
+      allSubs.push(...(subs as SubscriptionRow[]));
+    }
+  }
+
+  return dispatchPushBatchWithCap(
+    allSubs,
+    payload,
+    sendToSubscription,
+    async (deadIds) => {
+      await supabaseAdmin.from("push_subscriptions").delete().in("id", deadIds);
+    },
+    opts,
   );
 }

@@ -67,6 +67,14 @@ import {
 import { resolveScanReminderState, useScanReminderController } from "@/lib/scan-reminder-client";
 import { getSavedScanForView } from "@/lib/scan-reminders.functions";
 import {
+  clearActiveScanJob,
+  formatScanErrorMessage,
+  loadActiveScanJob,
+  runQueuedScanLoop,
+  saveActiveScanJob,
+  type ScanPhase,
+} from "@/lib/scan-lifecycle";
+import {
   hasResultValue,
   resultValue,
   resultNumber,
@@ -192,6 +200,9 @@ function Scan() {
   const savedScanFn = useServerFn(getSavedScanForView);
   const dismissedUrlTradeRef = useRef<string | null>(null);
   const [queued, setQueued] = useState(false);
+  const [scanPhase, setScanPhase] = useState<ScanPhase>("analyzing");
+  const [resumingJob, setResumingJob] = useState(false);
+  const resumeAttemptedRef = useRef<string | null>(null);
   const priorCallFn = useServerFn(getPriorCallForPair);
   const recordOutcomeFn = useServerFn(recordPriorOutcome);
   const [outcomeAsk, setOutcomeAsk] = useState<{ trade_id: string; pair: string } | null>(null);
@@ -364,58 +375,115 @@ function Scan() {
 
       // Queued path: grading runs behind a concurrency limit, and the result
       // survives a dropped connection because it's persisted on the job row.
+      setScanPhase("submitting");
       const { job_id } = await enqueueFn({ data: { ...common, image_path: imagePath } });
-      const deadline = Date.now() + 4 * 60_000;
-      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-      let polling = false;
-      while (Date.now() < deadline) {
-        let state: any;
-        try {
-          state = polling
-            ? await jobStatusFn({ data: { job_id } })
-            : await runJobFn({ data: { job_id } });
-        } catch {
-          // Worker request dropped — keep watching the job row instead.
-          polling = true;
-          await sleep(3000);
-          continue;
-        }
-        if (state?.status === "done") {
-          setQueued(false);
-          return {
-            trade_id: state.trade_id as string,
-            scan_job_id: job_id,
-            result: state.result as AnalyzeResult,
-            scanned_at: state.scanned_at ?? undefined,
-          };
-        }
-        if (state?.status === "error") {
-          setQueued(false);
-          // The stored chart is gone (expired sweep) but we still hold the
-          // bytes in memory — re-run inline rather than failing the user.
-          if (state.error_code === "chart_unavailable") {
+      saveActiveScanJob({
+        jobId: job_id,
+        pair: common.pair,
+        timeframe: common.timeframe,
+        tradeType: common.trade_type,
+        scanMode: common.scan_mode === "management" ? "management" : "entry",
+      });
+
+      try {
+        const res = await runQueuedScanLoop({
+          jobId: job_id,
+          runJob: (id) => runJobFn({ data: { job_id: id } }),
+          getJobStatus: (id) => jobStatusFn({ data: { job_id: id } }),
+          onPhaseChange: (phase) => {
+            setScanPhase(phase);
+            setQueued(phase === "queued");
+          },
+          onChartUnavailable: async () => {
             const inlineRes = await analyzeFn({
               data: { ...common, image_base64: fileData.base64, image_path: null },
             });
             return { ...inlineRes, scan_job_id: null as string | null };
-          }
-          throw new Error(state.error_code || "analysis_failed");
+          },
+        });
+        setQueued(false);
+        clearActiveScanJob(job_id);
+        return {
+          trade_id: res.trade_id,
+          scan_job_id: res.scan_job_id,
+          result: res.result as AnalyzeResult,
+          scanned_at: res.scanned_at,
+        };
+      } catch (err) {
+        setQueued(false);
+        const msg = err instanceof Error ? err.message : "";
+        if (!msg.includes("connection_interrupted") && !msg.includes("timeout")) {
+          clearActiveScanJob(job_id);
         }
-        setQueued(state?.status === "queued");
-        if (state?.status === "running") polling = true;
-        await sleep(state?.status === "queued" ? 4000 : 3000);
+        throw err;
       }
-      setQueued(false);
-      throw new Error("analysis_failed");
     },
   });
 
-  // One scan in flight at a time.
+  // One scan in flight at a time across pre-checks and submission.
   const scanInFlight = useRef(false);
 
+  // Recover an in-flight or disconnected scan across page refreshes without charging again.
+  useEffect(() => {
+    if (!session || urlTradeId || result || analyze.isPending || scanInFlight.current) return;
+    const stored = loadActiveScanJob();
+    const targetJobId = urlJobId ?? stored?.jobId ?? null;
+    if (!targetJobId || resumeAttemptedRef.current === targetJobId) return;
+    resumeAttemptedRef.current = targetJobId;
+
+    let cancelled = false;
+    setResumingJob(true);
+    setScanPhase("recovering");
+    void runQueuedScanLoop({
+      jobId: targetJobId,
+      startInPolling: true,
+      deadlineMs: 3 * 60_000,
+      runJob: (id) => runJobFn({ data: { job_id: id } }),
+      getJobStatus: (id) => jobStatusFn({ data: { job_id: id } }),
+      onPhaseChange: (phase) => {
+        if (cancelled) return;
+        setScanPhase(phase);
+        setQueued(phase === "queued");
+      },
+    })
+      .then((res) => {
+        if (cancelled) return;
+        clearActiveScanJob(targetJobId);
+        if (stored?.pair) setPair(stored.pair);
+        if (stored?.timeframe) setTimeframe(stored.timeframe);
+        setResult({
+          id: res.trade_id,
+          scanJobId: res.scan_job_id ?? targetJobId,
+          data: res.result as AnalyzeResult,
+          scannedAt: res.scanned_at,
+        });
+        void navigate({
+          replace: true,
+          search: { trade: res.trade_id, job: targetJobId },
+        });
+        qc.invalidateQueries({ queryKey: ["profile", "me"] });
+      })
+      .catch((e: any) => {
+        if (cancelled) return;
+        const msg = String(e?.message || "");
+        if (!msg.includes("connection_interrupted")) {
+          clearActiveScanJob(targetJobId);
+        }
+        setError(formatScanErrorMessage(msg, cost));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setResumingJob(false);
+          setQueued(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [session, urlTradeId, urlJobId, result, analyze.isPending, runJobFn, jobStatusFn, navigate, qc, cost]);
+
   const runScan = async () => {
-    if (scanInFlight.current) return;
-    scanInFlight.current = true;
     try {
       const res = await analyze.mutateAsync();
       const scanJobId = (res as { scan_job_id?: string | null }).scan_job_id ?? null;
@@ -432,29 +500,22 @@ function Scan() {
     } catch (e: any) {
       const msg = String(e?.message || "");
       if (msg.includes("subscription_required")) {
-        setError("All 3 free onboarding scans used — subscribe or fund your wallet to continue");
+        setError(formatScanErrorMessage(msg, cost));
         setPaywallOpen(true);
       } else if (msg.includes("insufficient_credits")) {
-        setError("Not enough credits — top up in Wallet");
+        setError(formatScanErrorMessage(msg, cost));
         openTopUpSheet({ needed: cost, reason: `This scan costs ${cost} CR.` });
-      } else if (msg.includes("ai_overloaded")) {
-        setError("The AI service is temporarily overloaded — credits refunded. Please try again in a minute.");
-      } else if (msg.includes("ai_credits_exhausted")) {
-        setError("AI service credits exhausted — credits refunded. Try again later.");
-      } else if (msg.includes("ai_rate_limited")) {
-        setError("AI is rate-limited — credits refunded. Try again in a moment.");
-      } else if (msg.includes("analysis_failed")) {
-        setError("Analysis failed — credits refunded, please try again");
       } else {
-        setError(msg || "Something went wrong");
+        setError(formatScanErrorMessage(msg, cost));
       }
       qc.invalidateQueries({ queryKey: ["profile", "me"] });
-    } finally {
-      scanInFlight.current = false;
     }
   };
 
   const onAnalyze = async () => {
+    if (scanInFlight.current) return;
+    scanInFlight.current = true;
+    try {
     setError(null);
     if (!session) {
       setError("Please sign in to run a scan");
@@ -515,23 +576,33 @@ function Scan() {
       }
     }
     await runScan();
+    } finally {
+      scanInFlight.current = false;
+    }
   };
 
   const answerOutcome = async (outcome: PriorOutcome) => {
-    const ask = outcomeAsk;
-    setOutcomeAsk(null);
-    priorOutcomeRef.current = outcome;
-    if (ask) {
-      try {
-        await recordOutcomeFn({ data: { trade_id: ask.trade_id, outcome } });
-      } catch {
-        // Recording is best-effort; the scan still runs with the answer.
+    if (scanInFlight.current) return;
+    scanInFlight.current = true;
+    try {
+      const ask = outcomeAsk;
+      setOutcomeAsk(null);
+      priorOutcomeRef.current = outcome;
+      if (ask) {
+        try {
+          await recordOutcomeFn({ data: { trade_id: ask.trade_id, outcome } });
+        } catch {
+          // Recording is best-effort; the scan still runs with the answer.
+        }
       }
+      await runScan();
+    } finally {
+      scanInFlight.current = false;
     }
-    await runScan();
   };
 
   const reset = () => {
+    clearActiveScanJob();
     dismissedUrlTradeRef.current = urlTradeId ?? result?.id ?? null;
     setResult(null);
     void navigate({ replace: true, search: {} });
@@ -1215,7 +1286,7 @@ function Scan() {
         </div>
       )}
 
-      {analyze.isPending && <ScanProgress queued={queued} />}
+      {(analyze.isPending || resumingJob) && <ScanProgress queued={queued} phase={scanPhase} />}
 
       {entitlement.paywallRequired ? (
         <Button variant="hero" size="lg" className="mt-6 w-full" onClick={() => setPaywallOpen(true)}>
@@ -1228,12 +1299,18 @@ function Scan() {
         size="lg"
         className="mt-6 w-full"
         onClick={onAnalyze}
-        disabled={analyze.isPending || (entitlement.pendingOnboardingCheck && !onboardingCheckError)}
+        disabled={analyze.isPending || resumingJob || (entitlement.pendingOnboardingCheck && !onboardingCheckError)}
       >
-        {analyze.isPending ? (
+        {analyze.isPending || resumingJob ? (
           <>
             <Loader2 className="h-4 w-4 animate-spin" />{" "}
-            {queued ? "Queued — waiting for a slot…" : "Analyzing…"}
+            {queued
+              ? "Queued — waiting for a slot…"
+              : resumingJob
+                ? "Recovering scan…"
+                : scanPhase === "reconnecting"
+                  ? "Reconnecting…"
+                  : "Analyzing…"}
           </>
         ) : entitlement.pendingOnboardingCheck ? (
           onboardingCheckError && !retryingEligibility ? (

@@ -5,6 +5,7 @@ import { AnalyzeInput } from "@/lib/scan-schemas";
 import { isActionableBias, MANAGEMENT_SCAN_FEE, normalizePair, TRADE_TYPE_COSTS } from "@/lib/scan-shared";
 import { evaluateScanEntitlement } from "@/lib/scan-entitlement";
 import { tryParseJson } from "@/lib/json-utils";
+import { selectReusableRecentJob } from "@/lib/scan-lifecycle";
 
 const JobIdInput = z.object({ job_id: z.string().uuid() });
 
@@ -68,6 +69,34 @@ export const enqueueScan = createServerFn({ method: "POST" })
     AnalyzeInput.omit({ image_base64: true }).extend({ image_path: z.string().min(1).max(300) }).parse(data),
   )
   .handler(async ({ data, context }) => {
+    const cutoffIso = new Date(Date.now() - 4 * 60_000).toISOString();
+    const { data: recentJobs } = await context.supabase
+      .from("scan_jobs")
+      .select("id,status,trade_id,error_code,input,created_at,started_at")
+      .eq("user_id", context.userId)
+      .gte("created_at", cutoffIso)
+      .filter("input->>image_path", "eq", data.image_path)
+      .order("created_at", { ascending: false })
+      .limit(3);
+
+    const candidate = selectReusableRecentJob(recentJobs ?? [], {
+      pair: data.pair,
+      timeframe: data.timeframe,
+      trade_type: data.trade_type,
+      scan_mode: data.scan_mode,
+    });
+
+    if (candidate.action === "reuse" && candidate.job) {
+      return { job_id: candidate.job.id as string, reused: true };
+    }
+    if (candidate.action === "recover_then_reuse" && candidate.job) {
+      const { recoverScanJobWithAdmin } = await import("@/lib/scan-recovery.server");
+      const recovered = await recoverScanJobWithAdmin(candidate.job, context.userId);
+      if (recovered.recovered && recovered.status === "done") {
+        return { job_id: candidate.job.id as string, reused: true };
+      }
+    }
+
     const { data: profRows, error: profErr } = await context.supabase.rpc("get_my_profile");
     if (profErr) throw profErr;
     const profile = (profRows as any[])?.[0] ?? null;
@@ -83,7 +112,7 @@ export const enqueueScan = createServerFn({ method: "POST" })
       .select("id")
       .single();
     if (error) throw error;
-    return { job_id: row.id as string };
+    return { job_id: row.id as string, reused: false };
   });
 
 /**
@@ -104,13 +133,56 @@ export const getScanJob = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { data: row, error } = await context.supabase
       .from("scan_jobs")
-      .select("id,status,result,trade_id,error_code")
+      .select("id,user_id,status,result,trade_id,error_code,input,created_at,started_at")
       .eq("id", data.job_id)
+      .eq("user_id", context.userId)
       .maybeSingle();
     if (error) throw error;
-    if (!row || row.status !== "done" || !row.trade_id) return { ...row, scanned_at: null };
-    const { data: trade } = await context.supabase.from("trades").select("scanned_at").eq("id", row.trade_id).maybeSingle();
-    return { ...row, scanned_at: trade?.scanned_at ?? null };
+    if (!row) return { id: data.job_id, status: null, result: null, trade_id: null, error_code: null, scanned_at: null };
+
+    if (row.status === "done" && row.trade_id) {
+      const { data: trade } = await context.supabase
+        .from("trades")
+        .select("scanned_at")
+        .eq("id", row.trade_id)
+        .maybeSingle();
+      return {
+        id: row.id,
+        status: row.status,
+        result: row.result,
+        trade_id: row.trade_id,
+        error_code: row.error_code,
+        scanned_at: trade?.scanned_at ?? null,
+      };
+    }
+
+    if (
+      row.status === "running" ||
+      (row.status === "error" && row.error_code === "timeout" && !row.trade_id) ||
+      (row.status === "done" && !row.trade_id)
+    ) {
+      const { recoverScanJobWithAdmin } = await import("@/lib/scan-recovery.server");
+      const recovered = await recoverScanJobWithAdmin(row, context.userId);
+      if (recovered.recovered) {
+        return {
+          id: row.id,
+          status: recovered.status,
+          result: recovered.result,
+          trade_id: recovered.trade_id,
+          error_code: recovered.error_code,
+          scanned_at: recovered.scanned_at,
+        };
+      }
+    }
+
+    return {
+      id: row.id,
+      status: row.status,
+      result: row.result,
+      trade_id: row.trade_id,
+      error_code: row.error_code,
+      scanned_at: null,
+    };
   });
 
 const DetectInput = z.object({

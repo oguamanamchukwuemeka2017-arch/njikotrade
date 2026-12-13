@@ -166,7 +166,16 @@ export type AnalyzeResult = {
   previous_actions?: { action: string; at: string }[];
 };
 
-export type EngineCtx = { supabase: any; userId: string; scanJobId?: string | null };
+export type EngineCtx = {
+  supabase: any;
+  userId: string;
+  scanJobId?: string | null;
+  onAnalysisPersisted?: (out: {
+    trade_id: string;
+    result: AnalyzeResult;
+    scanned_at: string;
+  }) => Promise<void>;
+};
 
 /**
  * Binary-options grading instruction. These platforms (Quotex, IQ Option,
@@ -603,8 +612,15 @@ export async function runAnalysis(
         },
         // Retries + model fallback: Google returns bursts of 503 "high demand"
         // on the flash-lite tier and a single unretried call surfaced those to
-        // the user as "Analysis failed".
-        { apiKey: geminiKeys, models: GRADING_MODELS, timeoutMs: 60_000, attemptsPerModel: 3 },
+        // the user as "Analysis failed". Total budget keeps retries bounded inside
+        // the scan job window while allowing slow 60s+ completions.
+        {
+          apiKey: geminiKeys,
+          models: GRADING_MODELS,
+          timeoutMs: 60_000,
+          attemptsPerModel: 3,
+          totalBudgetMs: 120_000,
+        },
       );
 
       if (!call.ok && call.status === 402) {
@@ -621,7 +637,9 @@ export async function runAnalysis(
         // 5xx/timeouts are upstream capacity, not a bad chart — tell the user
         // that so they retry instead of re-cropping their screenshot.
         throw new Error(
-          call.status === 0 || call.status >= 500 ? "ai_overloaded" : "analysis_failed",
+          call.status === 0 || call.status === 408 || call.status >= 500
+            ? "ai_overloaded"
+            : "analysis_failed",
         );
       }
       const body = call.body as any;
@@ -720,6 +738,10 @@ export async function runAnalysis(
       const safety = await repairScanSafety(parsed, normalizedPair || data.pair, cfg, async (issue) => {
         const repairModel = GRADING_MODELS[0];
         if (!repairModel) return null;
+        const remainingForRepair = Math.max(
+          15_000,
+          Math.min(45_000, 165_000 - (Date.now() - scanStarted)),
+        );
         const repairCall = await geminiChat({
           messages: [
             { role: "system", content: promptRow.content },
@@ -728,7 +750,13 @@ export async function runAnalysis(
               { type: "image_url", image_url: { url: `data:${data.image_mime};base64,${data.image_base64}` } },
             ] },
           ], response_format: { type: "json_object" },
-        }, { apiKey: geminiKey, models: [repairModel], attemptsPerModel: 1, timeoutMs: 60_000 });
+        }, {
+          apiKey: geminiKey,
+          models: [repairModel],
+          attemptsPerModel: 1,
+          timeoutMs: remainingForRepair,
+          totalBudgetMs: remainingForRepair,
+        });
         if (!repairCall.ok) return null;
         const content = repairCall.body?.choices?.[0]?.message?.content;
         const raw = tryParseJson(typeof content === "string" ? content : JSON.stringify(content));
@@ -1310,6 +1338,7 @@ export async function runAnalysis(
       "@/lib/scan-field-map"
     );
     const gateTally = countGates(parsed);
+    let shouldNotifyFollowers = false;
     if (
       autoPostEnabled &&
       actionable &&
@@ -1327,12 +1356,7 @@ export async function runAnalysis(
       else {
         parsed.auto_posted = true;
         parsed.auto_post_unlock_cost = AUTO_POST_UNLOCK_COST;
-        try {
-          const { notifyFollowersOfNewTrade } = await import("@/lib/follower-alerts.server");
-          await notifyFollowersOfNewTrade(ctx.userId, tradeId);
-        } catch {
-          // A failed fan-out must never fail the scan.
-        }
+        shouldNotifyFollowers = true;
       }
     }
 
@@ -1359,12 +1383,22 @@ export async function runAnalysis(
       else {
         parsed.auto_posted = true;
         parsed.auto_post_unlock_cost = PENDING_AUTO_POST_UNLOCK_COST;
-        try {
-          const { notifyFollowersOfNewTrade } = await import("@/lib/follower-alerts.server");
-          await notifyFollowersOfNewTrade(ctx.userId, tradeId);
-        } catch {
-          // A failed fan-out must never fail the scan.
-        }
+        shouldNotifyFollowers = true;
+      }
+    }
+
+    // Persist job completion BEFORE non-critical follower push fan-out and referral
+    // settlement so downstream subrequest limits or timeouts cannot strand a finished job.
+    if (ctx.onAnalysisPersisted) {
+      await ctx.onAnalysisPersisted({ trade_id: tradeId, result: parsed, scanned_at: scannedAt });
+    }
+
+    if (shouldNotifyFollowers) {
+      try {
+        const { notifyFollowersOfNewTrade } = await import("@/lib/follower-alerts.server");
+        await notifyFollowersOfNewTrade(ctx.userId, tradeId);
+      } catch {
+        // A failed fan-out must never fail the scan.
       }
     }
 
@@ -1460,14 +1494,34 @@ export async function persistScanJobCompletion(params: ScanJobCompletionParams):
 export async function processScanJob(jobId: string, ctx: EngineCtx) {
   const { data: job, error: jobErr } = await ctx.supabase
     .from("scan_jobs")
-    .select("id,status,input,result,trade_id,error_code")
+    .select("id,user_id,status,input,result,trade_id,error_code,created_at,started_at")
     .eq("id", jobId)
     .maybeSingle();
   if (jobErr) throw jobErr;
   if (!job) throw new Error("job_not_found");
-  if (job.status === "done" || job.status === "error") {
-    const { data: trade } = job.trade_id ? await ctx.supabase.from("trades").select("scanned_at").eq("id", job.trade_id).maybeSingle() : { data: null };
-    return { status: job.status as string, result: job.result, trade_id: job.trade_id, error_code: job.error_code, scanned_at: trade?.scanned_at ?? null };
+  if (job.status === "done" && job.trade_id) {
+    const { data: trade } = await ctx.supabase.from("trades").select("scanned_at").eq("id", job.trade_id).maybeSingle();
+    return { status: "done" as const, result: job.result, trade_id: job.trade_id, error_code: null, scanned_at: trade?.scanned_at ?? null };
+  }
+  if (
+    job.status === "running" ||
+    (job.status === "error" && job.error_code === "timeout" && !job.trade_id) ||
+    (job.status === "done" && !job.trade_id)
+  ) {
+    const { recoverScanJobWithAdmin } = await import("@/lib/scan-recovery.server");
+    const recovered = await recoverScanJobWithAdmin(job, ctx.userId);
+    if (recovered.recovered) {
+      return {
+        status: recovered.status,
+        result: recovered.result,
+        trade_id: recovered.trade_id,
+        error_code: recovered.error_code,
+        scanned_at: recovered.scanned_at,
+      };
+    }
+  }
+  if (job.status === "error") {
+    return { status: "error" as const, result: job.result, trade_id: job.trade_id, error_code: job.error_code, scanned_at: null };
   }
   if (job.status === "running") return { status: "running" as const };
 
@@ -1480,8 +1534,14 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
   if (claimErr) throw claimErr;
   if (claimed !== true) return { status: "queued" as const };
 
+  type PersistedScanResult = { result: any; trade_id: string; scanned_at: string };
+  let persistedDone = false;
+  let persistedOut: PersistedScanResult | null = null;
+  const setPersistedOut = (saved: PersistedScanResult) => {
+    persistedOut = saved;
+  };
   const finish = async (status: "done" | "error", result: any, tradeId: string | null, code: string | null) => {
-    await persistScanJobCompletion({
+    const ok = await persistScanJobCompletion({
       jobId,
       userId: ctx.userId,
       status,
@@ -1498,13 +1558,21 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
         }),
       adminFallbackUpdate: async (patch) => {
         const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-        return await supabaseAdmin
+        let q = supabaseAdmin
           .from("scan_jobs")
           .update(patch)
           .eq("id", jobId)
           .eq("user_id", ctx.userId);
+        if (patch.status !== "done") {
+          q = q.neq("status", "done");
+        }
+        return await q;
       },
     });
+    if (ok && status === "done") {
+      persistedDone = true;
+    }
+    return ok;
   };
 
   try {
@@ -1519,11 +1587,44 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
 
     const out = await runAnalysis(
       { ...input, image_mime: mime, image_base64: buf.toString("base64") },
-      { ...ctx, scanJobId: jobId },
+      {
+        ...ctx,
+        scanJobId: jobId,
+        onAnalysisPersisted: async (saved) => {
+          const marked = await finish("done", saved.result as any, saved.trade_id, null);
+          if (marked) {
+            setPersistedOut(saved);
+          }
+        },
+      },
     );
-    await finish("done", out.result as any, out.trade_id, null);
+    if (!persistedDone) {
+      await finish("done", out.result as any, out.trade_id, null);
+    }
     return { status: "done" as const, result: out.result, trade_id: out.trade_id, scanned_at: out.scanned_at };
   } catch (err: any) {
+    const savedSnapshot = persistedOut as PersistedScanResult | null;
+    if (persistedDone && savedSnapshot) {
+      return {
+        status: "done" as const,
+        result: savedSnapshot.result,
+        trade_id: savedSnapshot.trade_id,
+        scanned_at: savedSnapshot.scanned_at,
+      };
+    }
+    if (persistedDone) {
+      const { recoverScanJobWithAdmin } = await import("@/lib/scan-recovery.server");
+      const recovered = await recoverScanJobWithAdmin({ ...job, status: "running" }, ctx.userId);
+      if (recovered.recovered && recovered.status === "done") {
+        return {
+          status: "done" as const,
+          result: recovered.result,
+          trade_id: recovered.trade_id,
+          scanned_at: recovered.scanned_at,
+        };
+      }
+      return { status: "done" as const, result: null, trade_id: null, scanned_at: null };
+    }
     const code = typeof err?.message === "string" ? err.message : "analysis_failed";
     await finish("error", null, null, code);
     // Only bin the upload when a retry could never help. Deleting it after a

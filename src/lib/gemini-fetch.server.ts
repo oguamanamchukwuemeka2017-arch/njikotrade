@@ -10,7 +10,7 @@
 const ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 
 /** Upstream statuses that are worth another attempt. */
-const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE = new Set([408, 429, 500, 502, 503, 504]);
 
 /** Statuses that mean "this key is bad/exhausted" — try the next key. */
 const KEY_FAILURE = new Set([400, 401, 403, 429]);
@@ -62,67 +62,83 @@ export async function geminiChat(
     models: string[];
     timeoutMs?: number;
     attemptsPerModel?: number;
+    /** Optional cumulative wall-clock ceiling across all retries and models. */
+    totalBudgetMs?: number;
   },
 ): Promise<GeminiCallResult> {
-  const { apiKey, models, timeoutMs = 90_000, attemptsPerModel = 3 } = opts;
+  const { apiKey, models, timeoutMs = 90_000, attemptsPerModel = 3, totalBudgetMs } = opts;
+  const deadline = typeof totalBudgetMs === "number" && totalBudgetMs > 0 ? Date.now() + totalBudgetMs : null;
   const keys = (Array.isArray(apiKey) ? apiKey : [apiKey]).map((k) => k.trim()).filter(Boolean);
   if (keys.length === 0) return { ok: false, status: 0, detail: "no api key configured", retryable: false };
   let last: GeminiCallResult = { ok: false, status: 0, detail: "no attempt made", retryable: true };
 
   for (let k = 0; k < keys.length; k++) {
+    if (deadline !== null && deadline - Date.now() <= 1_500) break;
     const key = keys[k]!;
     const isLastKey = k === keys.length - 1;
-  const ordered = orderModels(models);
-  for (let mi = 0; mi < ordered.length; mi++) {
-    const model = ordered[mi]!;
-    const hasNextModel = mi < ordered.length - 1;
-    for (let attempt = 1; attempt <= attemptsPerModel; attempt++) {
-      try {
-        const res = await fetch(ENDPOINT, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-          body: JSON.stringify({ ...payload, model }),
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (res.ok) {
-          noteSuccess(model);
-          return { ok: true, body: await res.json() };
+    const ordered = orderModels(models);
+    for (let mi = 0; mi < ordered.length; mi++) {
+      if (deadline !== null && deadline - Date.now() <= 1_500) break;
+      const model = ordered[mi]!;
+      const hasNextModel = mi < ordered.length - 1;
+      for (let attempt = 1; attempt <= attemptsPerModel; attempt++) {
+        const remaining = deadline !== null ? deadline - Date.now() : timeoutMs;
+        if (deadline !== null && remaining <= 1_500) break;
+        const effectiveTimeoutMs = deadline !== null ? Math.max(1_000, Math.min(timeoutMs, remaining)) : timeoutMs;
+        try {
+          const res = await fetch(ENDPOINT, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+            body: JSON.stringify({ ...payload, model }),
+            signal: AbortSignal.timeout(effectiveTimeoutMs),
+          });
+          if (res.ok) {
+            noteSuccess(model);
+            return { ok: true, body: await res.json() };
+          }
+          const detail = (await res.text().catch(() => "")).slice(0, 500);
+          const retryable = RETRYABLE.has(res.status);
+          last = { ok: false, status: res.status, detail, retryable };
+          console.error(`gemini ${model} attempt ${attempt} -> ${res.status}: ${detail}`);
+          // A rejected/expired key (400/401/403) or exhausted quota should hand
+          // over to the next key rather than kill the request.
+          if (!retryable) {
+            if (!isLastKey && KEY_FAILURE.has(res.status)) break;
+            return last;
+          }
+          if (!isLastKey && res.status === 429) break;
+          if (res.status === 503) {
+            noteOverload(model);
+            // Overloaded model: hand over to the next model straight away
+            // instead of burning more attempts on the same busy pool.
+            if (FAST_FAILOVER && hasNextModel) break;
+          }
+        } catch (e: any) {
+          const detail = String(e?.message || e).slice(0, 300);
+          last = { ok: false, status: 0, detail, retryable: true };
+          console.error(`gemini ${model} attempt ${attempt} threw: ${detail}`);
+          if (FAST_FAILOVER && hasNextModel) {
+            noteOverload(model);
+            break;
+          }
         }
-        const detail = (await res.text().catch(() => "")).slice(0, 500);
-        const retryable = RETRYABLE.has(res.status);
-        last = { ok: false, status: res.status, detail, retryable };
-        console.error(`gemini ${model} attempt ${attempt} -> ${res.status}: ${detail}`);
-        // A rejected/expired key (400/401/403) or exhausted quota should hand
-        // over to the next key rather than kill the request.
-        if (!retryable) {
-          if (!isLastKey && KEY_FAILURE.has(res.status)) break;
-          return last;
-        }
-        if (!isLastKey && res.status === 429) break;
-        if (res.status === 503) {
-          noteOverload(model);
-          // Overloaded model: hand over to the next model straight away
-          // instead of burning more attempts on the same busy pool.
-          if (FAST_FAILOVER && hasNextModel) break;
-        }
-      } catch (e: any) {
-        const detail = String(e?.message || e).slice(0, 300);
-        last = { ok: false, status: 0, detail, retryable: true };
-        console.error(`gemini ${model} attempt ${attempt} threw: ${detail}`);
-        if (FAST_FAILOVER && hasNextModel) {
-          noteOverload(model);
-          break;
+        if (attempt < attemptsPerModel) {
+          // 0.6s, 1.8s (+ up to 400ms jitter) — short enough to stay inside the
+          // job's polling window, long enough to ride out a demand spike.
+          const backoffMs = 600 * 3 ** (attempt - 1) + Math.random() * 400;
+          if (deadline !== null && deadline - Date.now() - backoffMs <= 2_000) break;
+          await sleep(backoffMs);
         }
       }
-      if (attempt < attemptsPerModel) {
-        // 0.6s, 1.8s (+ up to 400ms jitter) — short enough to stay inside the
-        // job's polling window, long enough to ride out a demand spike.
-        await sleep(600 * 3 ** (attempt - 1) + Math.random() * 400);
-      }
+      if (last.status && KEY_FAILURE.has(last.status) && !isLastKey) break;
     }
-    if (last.status && KEY_FAILURE.has(last.status) && !isLastKey) break;
-  }
-    if (!isLastKey) console.error(`gemini: key #${k + 1} failed (${last.status}) — falling back to next key`);
+    // Only retry another API key when the failure indicates key/quota trouble;
+    // repeating global 503 overloads or timeouts on a backup key wastes budget.
+    if (!isLastKey && last.status && KEY_FAILURE.has(last.status)) {
+      console.error(`gemini: key #${k + 1} failed (${last.status}) — falling back to next key`);
+      continue;
+    }
+    break;
   }
   return last;
 }

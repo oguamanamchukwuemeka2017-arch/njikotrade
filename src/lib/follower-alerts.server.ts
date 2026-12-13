@@ -48,12 +48,11 @@ export async function notifyFollowersOfNewTrade(creatorId: string, tradeId: stri
     })),
   );
 
-  const { sendPushToUser } = await import("./push.server");
-  await Promise.all(
-    ids.map((id) =>
-      sendPushToUser(id, { title, body, url: "/", tag: `new-trade-${trade.id}` }).catch(
-        () => undefined,
-      ),
-    ),
-  );
+  const { sendPushToUsersBatch } = await import("./push.server");
+  await sendPushToUsersBatch(ids, {
+    title,
+    body,
+    url: "/",
+    tag: `new-trade-${trade.id}`,
+  }).catch(() => undefined);
 }

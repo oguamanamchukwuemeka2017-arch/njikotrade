@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Check, Loader2 } from "lucide-react";
+import { describeScanProgressHeader, type ScanPhase } from "@/lib/scan-lifecycle";
 import { cn } from "@/lib/utils";
 
 /**
@@ -14,24 +15,34 @@ const STAGES = [
   "Checking safety",
 ];
 
-export function ScanProgress({ queued, fast }: { queued?: boolean; fast?: boolean }) {
+export function ScanProgress({
+  queued,
+  fast,
+  phase,
+}: {
+  queued?: boolean;
+  fast?: boolean;
+  phase?: ScanPhase;
+}) {
   const [step, setStep] = useState(0);
+  const effectivePhase: ScanPhase = phase ?? (queued ? "queued" : "analyzing");
+  const pausedForSlot = effectivePhase === "queued" || effectivePhase === "submitting";
 
   useEffect(() => {
-    if (queued) return;
+    if (pausedForSlot) return;
     const id = setInterval(() => setStep((s) => Math.min(s + 1, STAGES.length - 1)), fast ? 850 : 2200);
     return () => clearInterval(id);
-  }, [queued, fast]);
+  }, [pausedForSlot, fast]);
 
   return (
     <div className="mt-4 rounded-xl border border-border/60 bg-card/60 p-3">
       <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-        {queued ? "Queued — waiting for a slot" : "Analysing your chart"}
+        {describeScanProgressHeader(effectivePhase)}
       </div>
       <ul className="space-y-1.5">
         {STAGES.map((label, i) => {
-          const done = !queued && i < step;
-          const active = !queued && i === step;
+          const done = !pausedForSlot && i < step;
+          const active = !pausedForSlot && i === step;
           return (
             <li
               key={label}

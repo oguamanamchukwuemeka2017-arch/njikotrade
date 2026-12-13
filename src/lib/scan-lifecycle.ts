@@ -1,0 +1,336 @@
+export type ScanPhase =
+  | "submitting"
+  | "queued"
+  | "analyzing"
+  | "reconnecting"
+  | "recovering";
+
+export type ActiveScanJobSnapshot = {
+  jobId: string;
+  pair: string;
+  timeframe: string;
+  tradeType: string;
+  scanMode: "entry" | "management";
+  savedAt: number;
+};
+
+const ACTIVE_SCAN_JOB_KEY = "njiko:active-scan-job";
+const ACTIVE_SCAN_JOB_MAX_AGE_MS = 10 * 60_000;
+
+export function selectReusableRecentJob<
+  T extends {
+    id: string;
+    status: string;
+    trade_id?: string | null;
+    error_code?: string | null;
+    input?: any;
+  },
+>(
+  recentJobs: readonly T[],
+  input: {
+    pair: string;
+    timeframe: string;
+    trade_type: string;
+    scan_mode: string;
+  },
+): { action: "reuse" | "recover_then_reuse" | "new"; job: T | null } {
+  const matching = recentJobs.find((j) => {
+    const inp = (j?.input && typeof j.input === "object" ? j.input : {}) as Record<string, any>;
+    return (
+      inp.pair === input.pair &&
+      inp.timeframe === input.timeframe &&
+      inp.trade_type === input.trade_type &&
+      inp.scan_mode === input.scan_mode
+    );
+  });
+
+  if (!matching) return { action: "new", job: null };
+
+  if (
+    matching.status === "queued" ||
+    matching.status === "running" ||
+    (matching.status === "done" && Boolean(matching.trade_id))
+  ) {
+    return { action: "reuse", job: matching };
+  }
+
+  if (matching.status === "error" && matching.error_code === "timeout") {
+    return { action: "recover_then_reuse", job: matching };
+  }
+
+  return { action: "new", job: null };
+}
+
+export function describeScanProgressHeader(phase: ScanPhase): string {
+  switch (phase) {
+    case "submitting":
+      return "Submitting your chart";
+    case "queued":
+      return "Queued — waiting for a slot";
+    case "reconnecting":
+      return "Connection interrupted — checking saved result";
+    case "recovering":
+      return "Recovering completed scan result";
+    case "analyzing":
+    default:
+      return "Analysing your chart";
+  }
+}
+
+export function formatScanErrorMessage(codeOrMessage: string, cost = 0): string {
+  const msg = String(codeOrMessage || "");
+  if (msg.includes("subscription_required")) {
+    return "All 3 free onboarding scans used — subscribe or fund your wallet to continue";
+  }
+  if (msg.includes("insufficient_credits")) {
+    return cost > 0
+      ? `Not enough credits (${cost} CR needed) — top up in Wallet`
+      : "Not enough credits — top up in Wallet";
+  }
+  if (msg.includes("ai_overloaded")) {
+    return "The AI service is temporarily overloaded. This scan could not be completed — please try again in a minute.";
+  }
+  if (msg.includes("ai_credits_exhausted")) {
+    return "The AI service is temporarily unavailable. This scan could not be completed — please try again later.";
+  }
+  if (msg.includes("ai_rate_limited")) {
+    return "The AI service is temporarily busy. Please try again in a moment.";
+  }
+  if (msg.includes("connection_interrupted")) {
+    return "Your connection dropped before the result finished loading. If your scan completed on the server, reopening Scan will recover it automatically without charging you again.";
+  }
+  if (msg.includes("timeout") || msg.includes("scan_timeout")) {
+    return "This scan took longer than expected and did not finish in time. Please check your journal before retrying.";
+  }
+  if (msg.includes("analysis_failed")) {
+    return "Analysis could not be completed. Please try again.";
+  }
+  if (msg.includes("chart_unavailable")) {
+    return "Your chart upload expired before analysis started. Please re-attach the chart and try again.";
+  }
+  // Avoid leaking raw stack traces or internal upstream diagnostics.
+  if (/(fetch|network|econn|502|503|504|syntaxerror|unexpected token|postgres|pgrst)/i.test(msg)) {
+    return "Something went wrong while checking this scan. Please try again.";
+  }
+  return msg || "Something went wrong";
+}
+
+/**
+ * Reconstructs the UI scan result object from a persisted `trades` row when a
+ * scan_jobs record missed its completion write or recovered from a disconnect.
+ */
+export function buildSavedScanResultFromTradeRow(trade: Record<string, any>): Record<string, any> {
+  const audit =
+    trade.scan_audit && typeof trade.scan_audit === "object"
+      ? (trade.scan_audit as Record<string, any>)
+      : {};
+  const sources =
+    audit.reminder_sources && typeof audit.reminder_sources === "object"
+      ? (audit.reminder_sources as Record<string, any>)
+      : {};
+  const openPos =
+    trade.open_position && typeof trade.open_position === "object"
+      ? (trade.open_position as Record<string, any>)
+      : null;
+  const isMgmt = trade.scan_mode === "management";
+
+  return {
+    ...sources,
+    mode: isMgmt
+      ? "trade_management"
+      : (sources.mode ?? (trade.trade_type === "Binary" ? "binary" : "entry")),
+    score: trade.score,
+    gates: trade.gates,
+    gates_passed: trade.gates_passed,
+    invalidation_triggered: Boolean(trade.invalidation_triggered),
+    invalidation_reason: trade.invalidation_reason,
+    safety_downgraded: Boolean(audit.safety_downgraded),
+    reminder_safety_hold: sources.reminder_safety_hold ?? audit.reminder_safety_hold ?? null,
+    confidence_pct: trade.confidence_pct,
+    trade_bias: trade.trade_bias,
+    risk_reward_ratio: trade.risk_reward_ratio,
+    risk_assessment: trade.risk_assessment,
+    prop_firm_notes: trade.prop_firm_notes,
+    overall_rationale: trade.overall_rationale,
+    flags: trade.flags,
+    entry: trade.entry,
+    stop_loss: trade.sl,
+    take_profit: trade.tp,
+    entry_zone_low: audit.entry_zone_low ?? null,
+    entry_zone_high: audit.entry_zone_high ?? null,
+    entry_order_type: audit.entry_order_type ?? null,
+    tp1: audit.tp1 ?? trade.tp1 ?? null,
+    tp2: audit.tp2 ?? trade.tp2 ?? null,
+    tp3: audit.tp3 ?? trade.tp3 ?? null,
+    direction: trade.direction ?? sources.direction ?? undefined,
+    detected_position: trade.detected_position ?? sources.detected_position ?? undefined,
+    pending_order_type: trade.pending_order_type,
+    pending_entry: trade.pending_entry,
+    pending_stop_loss: trade.pending_sl,
+    pending_take_profit: trade.pending_tp,
+    pending_lot_size: trade.pending_lot_size,
+    recommended_action: trade.management_action,
+    new_sl: trade.management_new_sl,
+    management_reasoning: trade.management_reasoning,
+    invalidation_level: trade.management_invalidation,
+    next_check_trigger: sources.next_check_trigger ?? trade.management_next_check,
+    open_position: openPos,
+    positions: Array.isArray(openPos?.positions) ? openPos.positions : undefined,
+  };
+}
+
+export function saveActiveScanJob(snapshot: Omit<ActiveScanJobSnapshot, "savedAt">) {
+  if (typeof window === "undefined") return;
+  try {
+    const payload: ActiveScanJobSnapshot = { ...snapshot, savedAt: Date.now() };
+    window.sessionStorage.setItem(ACTIVE_SCAN_JOB_KEY, JSON.stringify(payload));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function loadActiveScanJob(nowMs = Date.now()): ActiveScanJobSnapshot | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_SCAN_JOB_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ActiveScanJobSnapshot>;
+    if (!parsed?.jobId || typeof parsed.savedAt !== "number") return null;
+    if (nowMs - parsed.savedAt > ACTIVE_SCAN_JOB_MAX_AGE_MS) {
+      window.sessionStorage.removeItem(ACTIVE_SCAN_JOB_KEY);
+      return null;
+    }
+    return {
+      jobId: parsed.jobId,
+      pair: typeof parsed.pair === "string" ? parsed.pair : "",
+      timeframe: typeof parsed.timeframe === "string" ? parsed.timeframe : "",
+      tradeType: typeof parsed.tradeType === "string" ? parsed.tradeType : "",
+      scanMode: parsed.scanMode === "management" ? "management" : "entry",
+      savedAt: parsed.savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearActiveScanJob(expectedJobId?: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    if (expectedJobId) {
+      const existing = loadActiveScanJob();
+      if (existing && existing.jobId !== expectedJobId) return;
+    }
+    window.sessionStorage.removeItem(ACTIVE_SCAN_JOB_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export type QueuedJobPollResponse = {
+  status?: string | null;
+  trade_id?: string | null;
+  result?: any;
+  error_code?: string | null;
+  scanned_at?: string | null;
+};
+
+export type QueuedScanLoopDeps = {
+  jobId: string;
+  startInPolling?: boolean;
+  deadlineMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  runJob: (jobId: string) => Promise<QueuedJobPollResponse | null | undefined>;
+  getJobStatus: (jobId: string) => Promise<QueuedJobPollResponse | null | undefined>;
+  onPhaseChange?: (phase: ScanPhase) => void;
+  onChartUnavailable?: () => Promise<{
+    trade_id: string;
+    result: any;
+    scanned_at?: string;
+    scan_job_id?: string | null;
+  }>;
+};
+
+/**
+ * Coordinates queued scan execution + resilient polling across dropped HTTP
+ * responses, running one final recovery lookup before throwing a bounded timeout
+ * or connection-interrupted error.
+ */
+export async function runQueuedScanLoop(deps: QueuedScanLoopDeps): Promise<{
+  trade_id: string;
+  scan_job_id: string | null;
+  result: any;
+  scanned_at?: string;
+}> {
+  const now = deps.now ?? Date.now;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const deadline = now() + (deps.deadlineMs ?? 4 * 60_000);
+  let polling = Boolean(deps.startInPolling);
+  let hadTransportDrop = false;
+  let consecutivePollFailures = 0;
+
+  while (now() < deadline) {
+    let state: QueuedJobPollResponse | null | undefined;
+    try {
+      state = polling
+        ? await deps.getJobStatus(deps.jobId)
+        : await deps.runJob(deps.jobId);
+      consecutivePollFailures = 0;
+    } catch {
+      polling = true;
+      hadTransportDrop = true;
+      consecutivePollFailures += 1;
+      deps.onPhaseChange?.("reconnecting");
+      if (consecutivePollFailures >= 8) {
+        throw new Error("connection_interrupted");
+      }
+      await sleep(3000);
+      continue;
+    }
+
+    if (state?.status === "done" && state.trade_id && state.result) {
+      return {
+        trade_id: state.trade_id,
+        scan_job_id: deps.jobId,
+        result: state.result,
+        scanned_at: state.scanned_at ?? undefined,
+      };
+    }
+
+    if (state?.status === "error") {
+      if (state.error_code === "chart_unavailable" && deps.onChartUnavailable) {
+        const inlineRes = await deps.onChartUnavailable();
+        return {
+          ...inlineRes,
+          scan_job_id: inlineRes.scan_job_id ?? null,
+        };
+      }
+      throw new Error(state.error_code || "analysis_failed");
+    }
+
+    if (state?.status === "queued") {
+      deps.onPhaseChange?.("queued");
+      await sleep(4000);
+    } else {
+      polling = true;
+      deps.onPhaseChange?.(hadTransportDrop ? "reconnecting" : "analyzing");
+      await sleep(3000);
+    }
+  }
+
+  // Run one final server-side recovery check before declaring timeout/interruption.
+  deps.onPhaseChange?.("recovering");
+  const finalState = await deps.getJobStatus(deps.jobId).catch(() => null);
+  if (finalState?.status === "done" && finalState.trade_id && finalState.result) {
+    return {
+      trade_id: finalState.trade_id,
+      scan_job_id: deps.jobId,
+      result: finalState.result,
+      scanned_at: finalState.scanned_at ?? undefined,
+    };
+  }
+  if (finalState?.status === "error" && finalState.error_code) {
+    throw new Error(finalState.error_code);
+  }
+  throw new Error(hadTransportDrop ? "connection_interrupted" : "timeout");
+}
