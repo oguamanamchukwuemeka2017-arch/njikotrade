@@ -131,7 +131,7 @@ export function resolveRiskAssessmentText(value: unknown): string | null {
 }
 
 const INTERNAL_SAFETY_MARKER_RE =
-  /^Safety check:|\b(?:entry|SL|TP2)\s*=\s*null\b|\bworst\s+fill=|\bstop\s+distance=/i;
+  /^Safety check:|\b(?:entry|SL|TP[123])=null\b|\b(?:risk|reward|zone)=[0-9.\-]|\bworst\s+fill=|\bstop\s+distance=|prices\s+missing\/invalid:|^\s*(?:SELL|BUY)\s+geometry:|\bR:R=[0-9.]+\s*\(/i;
 
 /**
  * Presentation-only sanitizer that replaces internal safety diagnostics (such
@@ -169,9 +169,15 @@ export function sanitizeSafetyUserMessage(value: unknown): string | null {
 export function resolveDisplayScore(
   data: { score?: unknown; confidence_pct?: unknown } | null | undefined,
 ): number {
-  const conf = Number(data?.confidence_pct);
-  if (data?.confidence_pct != null && Number.isFinite(conf)) {
-    return Math.max(0, Math.min(100, Math.round(conf)));
+  const confRaw = data?.confidence_pct;
+  if (
+    confRaw != null &&
+    !(typeof confRaw === "string" && confRaw.trim() === "")
+  ) {
+    const conf = Number(confRaw);
+    if (Number.isFinite(conf)) {
+      return Math.max(0, Math.min(100, Math.round(conf)));
+    }
   }
   const rawScore = Number(data?.score ?? 0);
   if (Number.isFinite(rawScore)) {

@@ -41,15 +41,79 @@ export const removePushSubscription = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+export const PushHealthInput = z.object({
+  endpoint: z.string().max(2000).nullable().optional(),
+});
+
+export type PushSubscriptionHealth = {
+  pushConfigured: boolean;
+  currentDeviceActive: boolean;
+  totalUserDevices: number;
+};
+
+export async function getPushSubscriptionHealthWithDeps(
+  userId: string,
+  rawInput: unknown,
+  deps: {
+    isConfigured: () => boolean;
+    loadUserSubscriptions: (userId: string) => Promise<Array<{ id: string; endpoint: string }>>;
+  },
+): Promise<PushSubscriptionHealth> {
+  const { endpoint } = PushHealthInput.parse(rawInput ?? {});
+  const pushConfigured = deps.isConfigured();
+  const rows = await deps.loadUserSubscriptions(userId);
+  const cleanEndpoint = endpoint?.trim() || null;
+  return {
+    pushConfigured,
+    currentDeviceActive: Boolean(cleanEndpoint && rows.some((r) => r.endpoint === cleanEndpoint)),
+    totalUserDevices: rows.length,
+  };
+}
+
+/** Reports push configuration and whether this exact browser endpoint is currently registered. */
+export const getPushSubscriptionHealth = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: unknown) => PushHealthInput.parse(input ?? {}))
+  .handler(async ({ data, context }) => {
+    const { isPushConfigured } = await import("./push.server");
+    return getPushSubscriptionHealthWithDeps(context.userId, data, {
+      isConfigured: isPushConfigured,
+      async loadUserSubscriptions(userId) {
+        const { data: rows, error } = await context.supabase
+          .from("push_subscriptions")
+          .select("id, endpoint")
+          .eq("user_id", userId);
+        if (error) throw new Error(error.message);
+        return (rows ?? []) as Array<{ id: string; endpoint: string }>;
+      },
+    });
+  });
+
 /** Fires a test notification to the caller's own devices. */
 export const sendTestPush = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { sendPushToUser } = await import("./push.server");
-    return sendPushToUser(context.userId, {
-      title: "NjikoTrade",
-      body: "Push notifications are live on this device.",
-      url: "/scan",
-      tag: "njiko-test",
-    });
+    try {
+      return await sendPushToUser(context.userId, {
+        title: "NjikoTrade",
+        body: "Push notifications are live on this device.",
+        url: "/scan",
+        tag: "njiko-test",
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "push_not_configured") {
+        return {
+          sent: 0,
+          failed: 0,
+          permanentFailed: 0,
+          transientFailed: 0,
+          authFailed: 0,
+          payloadRejected: 0,
+          gonePruned: 0,
+          configError: "push_not_configured",
+        };
+      }
+      throw err;
+    }
   });

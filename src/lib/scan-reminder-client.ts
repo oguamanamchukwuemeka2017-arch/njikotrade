@@ -4,7 +4,14 @@ import { useState } from "react";
 import { activeWatchesQueryKey } from "@/components/ActiveWatches";
 import { primeAlertSound } from "@/lib/alert-sound";
 import type { DynamicReminderKind, ParsedScanReminder } from "@/lib/dynamic-scan-reminders";
-import { pushEnvironment, pushSupported, usePushNotifications } from "@/lib/push";
+import {
+  getLastKnownSwScopeConflict,
+  pushEnvironment,
+  pushSupported,
+  usePushNotifications,
+} from "@/lib/push";
+import { PUSH_UNAVAILABLE_CONFLICT_MESSAGE } from "@/lib/push-health";
+import { sanitizeSafetyUserMessage } from "@/lib/result-display";
 import {
   activateScanReminder,
   cancelScanReminder,
@@ -133,10 +140,11 @@ export function resolveScanReminderState(args: {
   }
 
   if (args.invalidationBlocked) {
+    const sanitized = sanitizeSafetyUserMessage(args.invalidationReason);
     return {
       state: "unavailable",
       label: "Unavailable",
-      reason: args.invalidationReason || "Setup is invalidated or closed — reminder unavailable.",
+      reason: sanitized || "Setup is invalidated or closed — reminder unavailable.",
     };
   }
 
@@ -197,7 +205,7 @@ export function resolveScanReminderState(args: {
   };
 }
 
-export function getReminderPlatformNotice(): string | null {
+export function getReminderPlatformNotice(options?: { swScopeConflict?: boolean }): string | null {
   if (typeof window === "undefined") return null;
   const env = pushEnvironment();
   if (env.iosNeedsInstall) {
@@ -205,6 +213,9 @@ export function getReminderPlatformNotice(): string | null {
   }
   if (!pushSupported()) {
     return "Background Web Push is unavailable here; saved reminders appear in-app and chime while open. Closed-app push alerts use default OS sounds (Android APK closed-app push is not enabled yet).";
+  }
+  if (options?.swScopeConflict ?? getLastKnownSwScopeConflict()) {
+    return PUSH_UNAVAILABLE_CONFLICT_MESSAGE;
   }
   return null;
 }
@@ -269,19 +280,29 @@ export function useScanReminderController(args: {
         throw new Error("permission_denied");
       }
 
-      if (push.supported && push.permission === "default") {
+      if (push.supported && push.permission === "default" && !push.swScopeConflict) {
         try {
           await push.enable();
-        } catch {
+        } catch (err) {
           const permAfter =
             typeof Notification !== "undefined" ? Notification.permission : "denied";
           if (permAfter === "denied") {
             setLocalDenied(true);
             throw new Error("permission_denied");
           }
-          // Non-denied dismissal or transient SW error still falls back or surfaces clearly
-          throw new Error("Notification permission is needed before scheduling a push reminder.");
+          // Preserve in-app reminder scheduling when push is blocked by a browser SW conflict.
+          if (!(err instanceof Error && err.message === PUSH_UNAVAILABLE_CONFLICT_MESSAGE)) {
+            throw new Error("Notification permission is needed before scheduling a push reminder.");
+          }
         }
+      } else if (
+        push.supported &&
+        push.permission === "granted" &&
+        push.reconnectNeeded &&
+        !push.swScopeConflict
+      ) {
+        // Silently re-sync expired/missing push endpoint when permission is already granted and no conflict exists.
+        await push.reconnect().catch(() => undefined);
       }
 
       const res = await activateFn({

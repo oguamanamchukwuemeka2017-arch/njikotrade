@@ -20,6 +20,7 @@ import {
   getReminderPlatformNotice,
   type ReminderControlView,
 } from "@/lib/scan-reminder-client";
+import { sanitizeSafetyUserMessage } from "@/lib/result-display";
 import { formatWat, formatWatWithSeconds } from "@/lib/scan-timers";
 import { cn } from "@/lib/utils";
 
@@ -150,7 +151,9 @@ export function ReminderActionControl({
       </div>
 
       {control.reason && (
-        <p className="text-[11px] leading-relaxed text-muted-foreground">{control.reason}</p>
+        <p className="text-[11px] leading-relaxed text-muted-foreground">
+          {sanitizeSafetyUserMessage(control.reason) ?? control.reason}
+        </p>
       )}
       {platformNotice && (
         <p className="text-[11px] leading-relaxed text-muted-foreground">{platformNotice}</p>

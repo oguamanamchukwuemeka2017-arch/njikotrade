@@ -1,7 +1,64 @@
 import { useCallback, useEffect, useState } from "react";
-import { getPushPublicKey, removePushSubscription, savePushSubscription } from "@/lib/push.functions";
+import {
+  getPushPublicKey,
+  getPushSubscriptionHealth,
+  removePushSubscription,
+  savePushSubscription,
+} from "@/lib/push.functions";
+import {
+  classifyDevicePushHealth,
+  inspectRootRegistration,
+  PUSH_UNAVAILABLE_CONFLICT_MESSAGE,
+  type DevicePushHealthStatus,
+  type ServiceWorkerRegistrationLike,
+} from "@/lib/push-health";
 
 const SW_URL = "/push-sw.js";
+let lastKnownSwScopeConflict = false;
+
+export function getLastKnownSwScopeConflict(): boolean {
+  return lastKnownSwScopeConflict;
+}
+
+export type ServiceWorkerContainerLike = {
+  getRegistration: (clientURL?: string) => Promise<ServiceWorkerRegistrationLike | undefined>;
+  register: (
+    scriptURL: string,
+    options?: RegistrationOptions,
+  ) => Promise<ServiceWorkerRegistrationLike>;
+  ready: Promise<ServiceWorkerRegistrationLike>;
+};
+
+export type RootPushRegistrationCheck =
+  | { status: "unsupported" | "error" | "none"; conflict: false; registration: null; conflictingScriptUrl: null }
+  | { status: "reusable"; conflict: false; registration: ServiceWorkerRegistrationLike; conflictingScriptUrl: null }
+  | { status: "conflict"; conflict: true; registration: ServiceWorkerRegistrationLike; conflictingScriptUrl: string };
+
+export type EnsurePushWorkerResult =
+  | {
+      status: "ready";
+      conflict: false;
+      registration: ServiceWorkerRegistrationLike;
+      reused: boolean;
+      registered: boolean;
+      conflictingScriptUrl: null;
+    }
+  | {
+      status: "conflict";
+      conflict: true;
+      registration: null;
+      reused: false;
+      registered: false;
+      conflictingScriptUrl: string;
+    }
+  | {
+      status: "unsupported" | "unavailable";
+      conflict: false;
+      registration: null;
+      reused: false;
+      registered: false;
+      conflictingScriptUrl: null;
+    };
 
 export function pushSupported() {
   return (
@@ -41,98 +98,450 @@ function bufferToBase64Url(buffer: ArrayBuffer | null) {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-/** Registers the messaging service worker (push + notification clicks only). */
-export async function registerPushWorker() {
+function resolveSwContainer(
+  swContainer?: ServiceWorkerContainerLike | null,
+): ServiceWorkerContainerLike | null {
+  if (swContainer !== undefined) return swContainer;
   if (!pushSupported()) return null;
-  return navigator.serviceWorker.register(SW_URL, { scope: "/" });
+  return navigator.serviceWorker as unknown as ServiceWorkerContainerLike;
 }
 
-export function usePushNotifications(enabled: boolean) {
-  const [supported, setSupported] = useState(false);
-  const [permission, setPermission] = useState<NotificationPermission | "unsupported">("unsupported");
-  const [subscribed, setSubscribed] = useState(false);
-  const [busy, setBusy] = useState(false);
+/**
+ * Inspects the root-scope service worker registration across active, waiting,
+ * and installing workers without modifying or unregistering anything.
+ */
+export async function inspectRootPushRegistration(
+  swContainer?: ServiceWorkerContainerLike | null,
+): Promise<RootPushRegistrationCheck> {
+  const container =
+    swContainer !== undefined
+      ? swContainer
+      : typeof navigator !== "undefined" && "serviceWorker" in navigator
+        ? (navigator.serviceWorker as unknown as ServiceWorkerContainerLike)
+        : null;
+  if (!container) {
+    return { status: "unsupported", conflict: false, registration: null, conflictingScriptUrl: null };
+  }
 
-  useEffect(() => {
-    if (!pushSupported()) return;
-    setSupported(true);
-    setPermission(Notification.permission);
-    if (!enabled) return;
-    let cancelled = false;
-    (async () => {
-      const reg = await registerPushWorker();
-      const existing = await reg?.pushManager.getSubscription();
-      if (!cancelled) setSubscribed(Boolean(existing));
-      // Re-sync an existing subscription so the database always has this device.
-      if (existing) {
+  let reg: ServiceWorkerRegistrationLike | undefined;
+  try {
+    reg = await container.getRegistration("/");
+  } catch {
+    return { status: "error", conflict: false, registration: null, conflictingScriptUrl: null };
+  }
+
+  const inspected = inspectRootRegistration(reg, SW_URL);
+  if (swContainer === undefined) {
+    lastKnownSwScopeConflict = inspected.conflict;
+  }
+  return inspected;
+}
+
+/** Inspects whether a foreign SW (such as Monetag /sw.js) occupies root scope. */
+export async function detectPushScopeConflict(
+  swContainer?: ServiceWorkerContainerLike | null,
+): Promise<boolean> {
+  const checked = await inspectRootPushRegistration(swContainer);
+  return checked.conflict;
+}
+
+/**
+ * Single centralized service worker registration gate.
+ * Reuses an existing `/push-sw.js` root registration, preserves any foreign root
+ * worker untouched without overwriting or unregistering it, and only registers
+ * `/push-sw.js` when no conflicting registration occupies `"/"`.
+ */
+export async function ensurePushWorkerRegistration(
+  swContainer?: ServiceWorkerContainerLike | null,
+): Promise<EnsurePushWorkerResult> {
+  const container = resolveSwContainer(swContainer);
+  if (!container) {
+    return {
+      status: "unsupported",
+      conflict: false,
+      registration: null,
+      reused: false,
+      registered: false,
+      conflictingScriptUrl: null,
+    };
+  }
+
+  const inspected = await inspectRootPushRegistration(container);
+  if (inspected.status === "conflict") {
+    return {
+      status: "conflict",
+      conflict: true,
+      registration: null,
+      reused: false,
+      registered: false,
+      conflictingScriptUrl: inspected.conflictingScriptUrl,
+    };
+  }
+  if (inspected.status === "reusable") {
+    return {
+      status: "ready",
+      conflict: false,
+      registration: inspected.registration,
+      reused: true,
+      registered: false,
+      conflictingScriptUrl: null,
+    };
+  }
+  if (inspected.status === "unsupported" || inspected.status === "error") {
+    return {
+      status: "unavailable",
+      conflict: false,
+      registration: null,
+      reused: false,
+      registered: false,
+      conflictingScriptUrl: null,
+    };
+  }
+
+  const registered = await container.register(SW_URL, { scope: "/" });
+  const postCheck = inspectRootRegistration(registered, SW_URL);
+  if (postCheck.status === "conflict") {
+    if (swContainer === undefined) {
+      lastKnownSwScopeConflict = true;
+    }
+    return {
+      status: "conflict",
+      conflict: true,
+      registration: null,
+      reused: false,
+      registered: false,
+      conflictingScriptUrl: postCheck.conflictingScriptUrl,
+    };
+  }
+
+  return {
+    status: "ready",
+    conflict: false,
+    registration: registered,
+    reused: false,
+    registered: true,
+    conflictingScriptUrl: null,
+  };
+}
+
+/** Registers the messaging service worker only when root scope is free of foreign workers. */
+export async function registerPushWorker(swContainer?: ServiceWorkerContainerLike | null) {
+  const result = await ensurePushWorkerRegistration(swContainer);
+  return result.registration;
+}
+
+export type InspectDevicePushDeps = {
+  swContainer?: ServiceWorkerContainerLike | null;
+  enabled: boolean;
+  userAgent?: string;
+  getHealth?: (args: { data: { endpoint: string | null } }) => Promise<{
+    pushConfigured: boolean;
+    currentDeviceActive: boolean;
+    totalUserDevices: number;
+  }>;
+  saveSubscription?: (args: {
+    data: { endpoint: string; p256dh: string; auth: string; userAgent?: string };
+  }) => Promise<unknown>;
+};
+
+/** Inspects device SW ownership, local subscription, and server subscription health safely. */
+export async function inspectDevicePushState(deps: InspectDevicePushDeps) {
+  const ensured = await ensurePushWorkerRegistration(deps.swContainer).catch(
+    (): EnsurePushWorkerResult => ({
+      status: "unavailable",
+      conflict: false,
+      registration: null,
+      reused: false,
+      registered: false,
+      conflictingScriptUrl: null,
+    }),
+  );
+
+  const conflict = ensured.conflict;
+  const reg = conflict ? null : ensured.registration;
+  const existing =
+    !conflict && reg?.pushManager
+      ? await reg.pushManager.getSubscription().catch(() => null)
+      : null;
+  const localSubscribed = Boolean(existing);
+
+  let pushConfigured = true;
+  let serverRegistered: boolean | null = null;
+  let totalUserDevices = 0;
+
+  if (deps.enabled) {
+    try {
+      const getHealth = deps.getHealth ?? getPushSubscriptionHealth;
+      const health = await getHealth({
+        data: { endpoint: existing?.endpoint ?? null },
+      });
+      pushConfigured = health.pushConfigured;
+      serverRegistered = health.currentDeviceActive;
+      totalUserDevices = health.totalUserDevices;
+
+      // Keep active subscriptions synced when valid locally, non-conflicting, and active on server.
+      if (!conflict && existing && health.currentDeviceActive) {
         const json = existing.toJSON();
         if (json.keys?.p256dh && json.keys?.auth && existing.endpoint) {
-          await savePushSubscription({
+          const save = deps.saveSubscription ?? savePushSubscription;
+          await save({
             data: {
               endpoint: existing.endpoint,
               p256dh: json.keys.p256dh,
               auth: json.keys.auth,
-              userAgent: navigator.userAgent.slice(0, 400),
+              userAgent: (deps.userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "")).slice(0, 400),
             },
           }).catch(() => undefined);
         }
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    } catch {
+      // Leave serverRegistered null on transient network error.
+    }
+  }
+
+  return {
+    swScopeConflict: conflict,
+    reusedRegistration: ensured.reused,
+    registeredNewWorker: ensured.registered,
+    localSubscribed,
+    pushConfigured,
+    serverRegistered,
+    totalUserDevices,
+  };
+}
+
+export type PerformPushSubscribeDeps = {
+  forceFreshEndpoint: boolean;
+  swContainer?: ServiceWorkerContainerLike | null;
+  getPermission?: () => NotificationPermission;
+  requestPermission?: () => Promise<NotificationPermission>;
+  getPublicKey?: () => Promise<{ publicKey: string | null }>;
+  saveSubscription?: (args: {
+    data: { endpoint: string; p256dh: string; auth: string; userAgent?: string };
+  }) => Promise<unknown>;
+  userAgent?: string;
+};
+
+/**
+ * Subscribes or reconnects the current device through the non-displacing SW guard.
+ * Refuses to displace any foreign root worker or return success while push is unavailable.
+ */
+export async function performPushSubscribeOrReconnect(deps: PerformPushSubscribeDeps) {
+  const swContainer = resolveSwContainer(deps.swContainer);
+  if (!swContainer) {
+    throw new Error("Push notifications aren't supported on this browser.");
+  }
+
+  const currentPermission =
+    deps.getPermission?.() ??
+    (typeof Notification !== "undefined" ? Notification.permission : "denied");
+  if (currentPermission === "denied") {
+    throw new Error("Notifications are blocked in browser settings. Enable site notifications first.");
+  }
+
+  // Never request notification permission or mutate subscriptions when a foreign SW owns root scope.
+  const preCheck = await inspectRootPushRegistration(swContainer);
+  if (preCheck.conflict) {
+    throw new Error(PUSH_UNAVAILABLE_CONFLICT_MESSAGE);
+  }
+
+  const permission =
+    currentPermission === "granted"
+      ? "granted"
+      : await (deps.requestPermission
+          ? deps.requestPermission()
+          : Notification.requestPermission());
+  if (permission !== "granted") {
+    throw new Error("Notification permission was not granted.");
+  }
+
+  const ensured = await ensurePushWorkerRegistration(swContainer);
+  if (ensured.conflict) {
+    throw new Error(PUSH_UNAVAILABLE_CONFLICT_MESSAGE);
+  }
+  if (!ensured.registration) {
+    throw new Error("Push alerts could not be started on this browser.");
+  }
+
+  const readyReg = await swContainer.ready.catch(() => ensured.registration);
+  const postReadyCheck = await inspectRootPushRegistration(swContainer);
+  if (postReadyCheck.conflict) {
+    throw new Error(PUSH_UNAVAILABLE_CONFLICT_MESSAGE);
+  }
+  const activeReg = readyReg ?? ensured.registration;
+  if (!activeReg.pushManager) {
+    throw new Error("Push alerts could not be started on this browser.");
+  }
+
+  const getKey = deps.getPublicKey ?? getPushPublicKey;
+  const { publicKey } = await getKey();
+  if (!publicKey) {
+    const err = new Error("Push notifications are not configured on the server yet.");
+    (err as Error & { pushNotConfigured?: boolean }).pushNotConfigured = true;
+    throw err;
+  }
+
+  let sub = await activeReg.pushManager.getSubscription();
+  if (deps.forceFreshEndpoint && sub) {
+    await sub.unsubscribe().catch(() => undefined);
+    sub = null;
+  }
+
+  if (!sub) {
+    sub = await activeReg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey),
+    });
+  }
+
+  const save = deps.saveSubscription ?? savePushSubscription;
+  await save({
+    data: {
+      endpoint: sub.endpoint,
+      p256dh: bufferToBase64Url(sub.getKey("p256dh")),
+      auth: bufferToBase64Url(sub.getKey("auth")),
+      userAgent: (deps.userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "")).slice(0, 400),
+    },
+  });
+
+  const finalCheck = await inspectRootPushRegistration(swContainer);
+  if (finalCheck.conflict) {
+    throw new Error(PUSH_UNAVAILABLE_CONFLICT_MESSAGE);
+  }
+
+  return {
+    permission: "granted" as const,
+    subscribed: true,
+    serverRegistered: true,
+    swScopeConflict: false,
+    pushConfigured: true,
+  };
+}
+
+export function usePushNotifications(
+  enabled: boolean,
+  autoScanRemindersEnabled = true,
+) {
+  const [supported, setSupported] = useState(false);
+  const [iosNeedsInstall, setIosNeedsInstall] = useState(false);
+  const [permission, setPermission] = useState<NotificationPermission | "unsupported">("unsupported");
+  const [subscribed, setSubscribed] = useState(false);
+  const [serverRegistered, setServerRegistered] = useState<boolean | null>(null);
+  const [pushConfigured, setPushConfigured] = useState(true);
+  const [swScopeConflict, setSwScopeConflict] = useState(false);
+  const [totalUserDevices, setTotalUserDevices] = useState(0);
+  const [busy, setBusy] = useState(false);
+
+  const inspectDeviceState = useCallback(async () => {
+    if (!pushSupported()) return;
+    const snapshot = await inspectDevicePushState({ enabled });
+    lastKnownSwScopeConflict = snapshot.swScopeConflict;
+    setSwScopeConflict(snapshot.swScopeConflict);
+    setSubscribed(snapshot.localSubscribed);
+    if (!enabled) return;
+    setPushConfigured(snapshot.pushConfigured);
+    setServerRegistered(snapshot.serverRegistered);
+    setTotalUserDevices(snapshot.totalUserDevices);
   }, [enabled]);
 
-  const enable = useCallback(async () => {
+  useEffect(() => {
+    const env = pushEnvironment();
+    setIosNeedsInstall(env.iosNeedsInstall);
+    if (!env.supported) return;
+    setSupported(true);
+    setPermission(Notification.permission);
+    if (!enabled) return;
+    void inspectDeviceState();
+  }, [enabled, inspectDeviceState]);
+
+  const subscribeOrReconnect = useCallback(async (forceFreshEndpoint: boolean) => {
     if (!pushSupported()) throw new Error("Push notifications aren't supported on this browser.");
+    if (Notification.permission === "denied") {
+      setPermission("denied");
+      throw new Error("Notifications are blocked in browser settings. Enable site notifications first.");
+    }
     setBusy(true);
     try {
-      const perm = await Notification.requestPermission();
-      setPermission(perm);
-      if (perm !== "granted") throw new Error("Notification permission was not granted.");
-
-      const reg = await registerPushWorker();
-      if (!reg) throw new Error("Service worker registration failed.");
-      await navigator.serviceWorker.ready;
-
-      const { publicKey } = await getPushPublicKey();
-      if (!publicKey) throw new Error("Push is not configured on the server yet.");
-
-      const sub =
-        (await reg.pushManager.getSubscription()) ??
-        (await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(publicKey),
-        }));
-
-      await savePushSubscription({
-        data: {
-          endpoint: sub.endpoint,
-          p256dh: bufferToBase64Url(sub.getKey("p256dh")),
-          auth: bufferToBase64Url(sub.getKey("auth")),
-          userAgent: navigator.userAgent.slice(0, 400),
-        },
-      });
-      setSubscribed(true);
+      const result = await performPushSubscribeOrReconnect({ forceFreshEndpoint });
+      lastKnownSwScopeConflict = false;
+      setPermission(result.permission);
+      setPushConfigured(result.pushConfigured);
+      setSubscribed(result.subscribed);
+      setServerRegistered(result.serverRegistered);
+      setSwScopeConflict(false);
+    } catch (err) {
+      if (typeof Notification !== "undefined") {
+        setPermission(Notification.permission);
+      }
+      if ((err as Error & { pushNotConfigured?: boolean })?.pushNotConfigured) {
+        setPushConfigured(false);
+      }
+      const checked = await inspectRootPushRegistration().catch(() => null);
+      if (checked?.conflict) {
+        lastKnownSwScopeConflict = true;
+        setSwScopeConflict(true);
+        setSubscribed(false);
+      }
+      throw err;
     } finally {
       setBusy(false);
     }
   }, []);
+
+  const enable = useCallback(() => subscribeOrReconnect(false), [subscribeOrReconnect]);
+
+  const reconnect = useCallback(async () => {
+    if (!autoScanRemindersEnabled) {
+      throw new Error("Scan reminder alerts are turned off in Preferences.");
+    }
+    const forceFresh = subscribed && serverRegistered === false;
+    await subscribeOrReconnect(forceFresh);
+  }, [autoScanRemindersEnabled, subscribed, serverRegistered, subscribeOrReconnect]);
 
   const disable = useCallback(async () => {
     setBusy(true);
     try {
-      const reg = await navigator.serviceWorker.getRegistration(SW_URL);
-      const sub = await reg?.pushManager.getSubscription();
-      if (sub) {
-        await removePushSubscription({ data: { endpoint: sub.endpoint } }).catch(() => undefined);
-        await sub.unsubscribe();
+      const inspected = await inspectRootPushRegistration();
+      if (!inspected.conflict && inspected.status === "reusable" && inspected.registration.pushManager) {
+        const sub = await inspected.registration.pushManager.getSubscription();
+        if (sub) {
+          await removePushSubscription({ data: { endpoint: sub.endpoint } }).catch(() => undefined);
+          await sub.unsubscribe();
+        }
       }
       setSubscribed(false);
+      setServerRegistered(false);
     } finally {
       setBusy(false);
     }
   }, []);
 
-  return { supported, permission, subscribed, busy, enable, disable };
+  const health = classifyDevicePushHealth({
+    supported,
+    iosNeedsInstall,
+    permission,
+    localSubscribed: subscribed,
+    serverRegistered,
+    pushConfigured,
+    autoScanRemindersEnabled,
+    swScopeConflict,
+  });
+
+  return {
+    supported,
+    iosNeedsInstall,
+    permission,
+    subscribed,
+    serverRegistered,
+    pushConfigured,
+    swScopeConflict,
+    totalUserDevices,
+    status: health.status as DevicePushHealthStatus,
+    reconnectNeeded: health.reconnectNeeded,
+    busy,
+    enable,
+    reconnect,
+    disable,
+    refreshHealth: inspectDeviceState,
+  };
 }

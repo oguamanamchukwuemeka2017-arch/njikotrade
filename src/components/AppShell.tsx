@@ -61,7 +61,7 @@ export function AppShell({
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { data: profile } = useMyProfile();
   const { data: watches = [] } = useActiveWatches();
-  const { data: notifications = [] } = useNotifications();
+  const { data: notifications = [], isLoading: notificationsLoading } = useNotifications();
   const markRead = useMarkNotificationsRead();
   useWatchDueChime();
   useSignupBonusClaim();
@@ -90,8 +90,10 @@ export function AppShell({
 
   // Chime + toast once when a new unread reminder notification arrives while active.
   useEffect(() => {
-    if (!notifications.length) return;
+    if (notificationsLoading) return;
     const isInitial = !notifSnapshotReadyRef.current;
+    notifSnapshotReadyRef.current = true;
+    if (!notifications.length) return;
     const fresh = collectFreshReminderNotifications(
       notifications,
       seenNotifIdsRef.current,
@@ -104,7 +106,6 @@ export function AppShell({
           (profile as any)?.auto_scan_reminders !== false,
       },
     );
-    notifSnapshotReadyRef.current = true;
     if (!fresh.length) return;
     void playWatchChime();
     vibrateAlert();
@@ -113,7 +114,7 @@ export function AppShell({
       fresh.length > 1 ? `${fresh.length} new reminders` : first.title,
       { description: first.body, duration: 10_000 },
     );
-  }, [notifications, profile]);
+  }, [notifications, notificationsLoading, profile]);
 
   // Browsers block programmatic audio until a user gesture; keep resume alive after background wake.
   useEffect(() => {

@@ -15,6 +15,12 @@ type SubscriptionRow = {
   auth: string;
 };
 
+export function isPushConfigured(): boolean {
+  const publicKey = process.env["VAPID_PUBLIC_KEY"];
+  const privateKey = process.env["VAPID_PRIVATE_KEY"];
+  return Boolean(publicKey && privateKey);
+}
+
 function vapid() {
   const publicKey = process.env["VAPID_PUBLIC_KEY"];
   const privateKey = process.env["VAPID_PRIVATE_KEY"];
@@ -59,7 +65,9 @@ export type PushSendSummary = {
   permanentFailed: number;
   transientFailed: number;
   authFailed: number;
+  payloadRejected?: number;
   gonePruned: number;
+  configError?: string | null;
 };
 
 /**
@@ -73,7 +81,15 @@ export async function dispatchPushSubscriptions(
   pruneDeadIds?: (ids: string[]) => Promise<void>,
 ): Promise<PushSendSummary> {
   if (!subs.length) {
-    return { sent: 0, failed: 0, permanentFailed: 0, transientFailed: 0, authFailed: 0, gonePruned: 0 };
+    return {
+      sent: 0,
+      failed: 0,
+      permanentFailed: 0,
+      transientFailed: 0,
+      authFailed: 0,
+      payloadRejected: 0,
+      gonePruned: 0,
+    };
   }
 
   let sent = 0;
@@ -81,6 +97,7 @@ export async function dispatchPushSubscriptions(
   let permanentFailed = 0;
   let transientFailed = 0;
   let authFailed = 0;
+  let payloadRejected = 0;
   const dead: string[] = [];
 
   await Promise.all(
@@ -93,6 +110,7 @@ export async function dispatchPushSubscriptions(
           failed += 1;
           if (isEndpointGoneStatus(res.status)) dead.push(row.id);
           if (isAuthConfigPushStatus(res.status)) authFailed += 1;
+          if (res.status === 400 || res.status === 413) payloadRejected += 1;
           if (isPermanentPushStatus(res.status)) permanentFailed += 1;
           else transientFailed += 1;
           if (!isEndpointGoneStatus(res.status)) {
@@ -115,7 +133,15 @@ export async function dispatchPushSubscriptions(
     await pruneDeadIds(dead);
   }
 
-  return { sent, failed, permanentFailed, transientFailed, authFailed, gonePruned: dead.length };
+  return {
+    sent,
+    failed,
+    permanentFailed,
+    transientFailed,
+    authFailed,
+    payloadRejected,
+    gonePruned: dead.length,
+  };
 }
 
 /**

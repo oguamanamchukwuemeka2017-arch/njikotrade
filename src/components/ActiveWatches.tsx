@@ -80,6 +80,8 @@ export function useActiveWatches() {
  */
 export function useWatchDueChime() {
   const { data: watches = [] } = useActiveWatches();
+  const { data: profile } = useMyProfile();
+  const remindersEnabled = (profile as any)?.auto_scan_reminders !== false;
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -88,6 +90,7 @@ export function useWatchDueChime() {
   }, []);
 
   useEffect(() => {
+    if (!remindersEnabled) return;
     const now = Date.now();
     const due = watches.filter((w) => new Date(w.remind_at).getTime() <= now);
     const fresh = due.filter((w) => claimChimeKey(`watch:${w.id}`));
@@ -107,7 +110,7 @@ export function useWatchDueChime() {
         duration: 10_000,
       },
     );
-  }, [watches]);
+  }, [watches, remindersEnabled]);
 }
 
 export function ActiveWatchesList({

@@ -4,6 +4,7 @@
  */
 import type { FeedTrade } from "@/lib/feed";
 import { suggestedLot } from "@/lib/lot-size";
+import { resolveDisplayScore } from "@/lib/result-display";
 import { binaryExpiryLabel } from "@/lib/scan-shared";
 
 const BG = "#0B0F14";
@@ -107,15 +108,16 @@ export async function renderSignalCard(
   ctx.fillStyle = MUTED;
   ctx.font = font(700, 26);
   ctx.fillText("AI CONFIDENCE", W - 112, 468);
+  const displayScore = resolveDisplayScore(trade);
   ctx.fillStyle = ACCENT;
   ctx.font = font(900, 92);
-  ctx.fillText(`${trade.score ?? 0}/100`, W - 112, 548);
+  ctx.fillText(`${displayScore}/100`, W - 112, 548);
   ctx.textAlign = "left";
 
   if (isBinary) {
     // Binary card: expiry + confidence instead of entry / stop / target.
     const expiry = binaryExpiryLabel(trade.timeframe);
-    const conf = `${Math.max(0, Math.min(100, Math.round(Number(trade.score ?? 0))))}/100`;
+    const conf = `${displayScore}/100`;
     let by = 646;
     for (const [label, value, color] of [
       ["EXPIRY TIME", expiry, "#FFFFFF"],

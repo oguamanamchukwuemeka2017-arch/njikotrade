@@ -27,7 +27,7 @@ import { UnpublishPostButton } from "@/components/UnpublishPostButton";
 import { renderSignalCard } from "@/lib/signal-card";
 import { computeLotSize } from "@/lib/lot-size";
 import { latestEntryLine } from "@/lib/latest-entry";
-import { hasResultValue, resultValue, resultRewardRatio, showPendingResult } from "@/lib/result-display";
+import { hasResultValue, resultValue, resultRewardRatio, resolveDisplayScore, showPendingResult } from "@/lib/result-display";
 import { OUTCOME_PLATFORM_LABELS, resolveTradeOutcomeDisplay } from "@/lib/trade-outcomes";
 import { useAdNetworks, usePostAdUnlockStatus, useClaimPostAdUnlock, playRewardedAd } from "@/lib/ads";
 
@@ -98,7 +98,7 @@ export function TradeCard({
   const qc = useQueryClient();
   const isMine = !!session?.user.id && !!trade.user_id && session.user.id === trade.user_id;
   const unlockedBase = isUnlocked || isMine;
-  const confidence = trade.score ?? 0;
+  const confidence = resolveDisplayScore(trade);
   const handle = creator?.handle ? `@${creator.handle}` : "@trader";
   const avatar = creator?.avatar_url || avatarFor(creator?.handle || trade.user_id);
   const followMut = useFollowMutation();

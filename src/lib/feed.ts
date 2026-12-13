@@ -6,7 +6,7 @@ import { expiresAt } from "@/lib/expiry";
 
 /** Shared column list so feed and profile cards get identical trade shapes. */
 export const FEED_TRADE_COLUMNS =
-  "id,user_id,market,pair,timeframe,entry,sl,tp,tp1,tp2,tp3,status,score,unlock_cost,likes_count,comments_count,trade_type,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at,execution_state,execution_updated_at,user_outcome,outcome_target,outcome_platform,outcome_provenance,outcome_reported_at,verification_method,settlement_note,settlement_proof_path";
+  "id,user_id,market,pair,timeframe,entry,sl,tp,tp1,tp2,tp3,status,score,confidence_pct,unlock_cost,likes_count,comments_count,trade_type,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at,execution_state,execution_updated_at,user_outcome,outcome_target,outcome_platform,outcome_provenance,outcome_reported_at,verification_method,settlement_note,settlement_proof_path";
 
 export type FeedTrade = {
   id: string;
@@ -22,6 +22,7 @@ export type FeedTrade = {
   tp3?: number | null;
   status: string;
   score: number | null;
+  confidence_pct?: number | null;
   unlock_cost: number;
   likes_count: number;
   comments_count: number;

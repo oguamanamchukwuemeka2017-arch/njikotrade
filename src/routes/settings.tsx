@@ -11,6 +11,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { usePushNotifications, pushEnvironment } from "@/lib/push";
+import {
+  describeTestPushOutcome,
+  PUSH_UNAVAILABLE_CONFLICT_MESSAGE,
+} from "@/lib/push-health";
 import { sendTestPush } from "@/lib/push.functions";
 import { ShareReferralButton } from "@/components/ShareReferralButton";
 import { CommunitySection } from "@/components/CommunityLinks";
@@ -139,10 +143,24 @@ function CommunityOutcomeRemindersRow() {
   );
 }
 
-/** Real device push toggle — subscribes this browser/phone to Web Push. */
+/** Real device push toggle & per-device reconnection — preserves other devices cleanly. */
 function PushRow() {
   const session = useSession();
-  const { supported, permission, subscribed, busy, enable, disable } = usePushNotifications(Boolean(session));
+  const { data: profile } = useMyProfile();
+  const autoScanReminders = (profile as any)?.auto_scan_reminders !== false;
+  const {
+    supported,
+    permission,
+    subscribed,
+    status,
+    reconnectNeeded,
+    swScopeConflict,
+    busy,
+    enable,
+    reconnect,
+    disable,
+    refreshHealth,
+  } = usePushNotifications(Boolean(session), autoScanReminders);
   const [env, setEnv] = useState({ supported: false, iosNeedsInstall: false });
   useEffect(() => setEnv(pushEnvironment()), []);
 
@@ -151,12 +169,20 @@ function PushRow() {
     : !session
       ? "Sign in to enable device alerts"
       : !supported
-    ? "Not supported on this browser"
-    : permission === "denied"
-      ? "Blocked in browser settings"
-      : subscribed
-        ? "On — alerts reach your lock screen"
-        : "Off — alerts only show inside the app";
+        ? "Not supported on this browser"
+        : !autoScanReminders
+          ? "Paused — scan reminders are turned off below"
+          : permission === "denied"
+            ? "Blocked in browser settings"
+            : status === "server_not_configured"
+              ? "Server push configuration unavailable"
+              : swScopeConflict || status === "sw_conflict"
+                ? PUSH_UNAVAILABLE_CONFLICT_MESSAGE
+                : reconnectNeeded
+                  ? "This device's subscription expired or is missing — tap Reconnect notifications"
+                  : subscribed
+                    ? "On — alerts reach your lock screen using OS default notification sound"
+                    : "Off — alerts chime only while NjikoTrade is open";
 
   return (
     <>
@@ -165,26 +191,64 @@ function PushRow() {
         hint={hint}
         right={
           <Switch
-            checked={subscribed}
-            disabled={!supported || busy || permission === "denied" || !session}
+            checked={subscribed && !reconnectNeeded && !swScopeConflict}
+            disabled={
+              !supported ||
+              busy ||
+              permission === "denied" ||
+              !session ||
+              !autoScanReminders ||
+              swScopeConflict
+            }
             aria-label="Toggle push notifications"
             onCheckedChange={(v) =>
-              (v ? enable() : disable())
-                .then(() => toast.success(v ? "Push notifications enabled" : "Push notifications disabled"))
-                .catch((err) => toast.error(err instanceof Error ? err.message : "Could not update notifications"))
+              (v ? (reconnectNeeded ? reconnect() : enable()) : disable())
+                .then(() =>
+                  toast.success(
+                    v ? "Push notifications enabled on this device" : "Push notifications disabled",
+                  ),
+                )
+                .catch((err) =>
+                  toast.error(err instanceof Error ? err.message : "Could not update notifications"),
+                )
             }
           />
         }
       />
-      {(subscribed || (supported && permission === "granted")) && (
-        <div className="px-4 py-3">
+      {(subscribed || (supported && permission === "granted")) && autoScanReminders && !swScopeConflict && (
+        <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+          {reconnectNeeded && (
+            <Button
+              size="sm"
+              variant="neon"
+              className="h-8 rounded-full text-[11px]"
+              disabled={busy}
+              onClick={() =>
+                reconnect()
+                  .then(() => toast.success("Notifications reconnected on this device"))
+                  .catch((err) =>
+                    toast.error(
+                      err instanceof Error ? err.message : "Could not reconnect notifications",
+                    ),
+                  )
+              }
+            >
+              {busy ? "Reconnecting…" : "Reconnect notifications"}
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"
             className="h-8 rounded-full text-[11px]"
+            disabled={busy}
             onClick={() =>
               sendTestPush({ data: undefined })
-                .then((r) => toast.success(`Test sent to ${r.sent} device${r.sent === 1 ? "" : "s"}`))
+                .then((r) => {
+                  const outcome = describeTestPushOutcome({ ...r, swScopeConflict });
+                  if (outcome.ok) toast.success(outcome.message);
+                  else toast.error(outcome.message);
+                  void refreshHealth();
+                })
                 .catch(() => toast.error("Could not send test notification"))
             }
           >

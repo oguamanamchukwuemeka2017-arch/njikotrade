@@ -3,6 +3,7 @@
  * promotes the platform wherever it lands on social.
  */
 import type { FeedTrade } from "@/lib/feed";
+import { resolveDisplayScore } from "@/lib/result-display";
 
 const BRAND = "NjikoTrade";
 const SITE = "njikotrade.com";
@@ -20,7 +21,9 @@ function loadImage(url: string): Promise<HTMLImageElement> {
 
 export function watermarkCaption(trade: FeedTrade, handle?: string) {
   const parts = [`${trade.pair} · ${trade.timeframe}`];
-  if (trade.score != null) parts.push(`AI grade ${trade.score}/100`);
+  if (trade.confidence_pct != null || trade.score != null) {
+    parts.push(`AI grade ${resolveDisplayScore(trade)}/100`);
+  }
   if (handle) parts.push(handle.startsWith("@") ? handle : `@${handle}`);
   return parts.join("  •  ");
 }

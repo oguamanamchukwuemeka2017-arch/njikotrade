@@ -4,6 +4,7 @@ import { Link2, Share2, Image as ImageIcon, Loader2, MessageCircle, Send, Twitte
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import type { FeedTrade } from "@/lib/feed";
 import { resolveChartUrl } from "@/lib/chart-storage";
+import { resolveDisplayScore } from "@/lib/result-display";
 import { watermarkChart } from "@/lib/watermark";
 
 export function shareUrlFor(tradeId: string) {
@@ -11,7 +12,7 @@ export function shareUrlFor(tradeId: string) {
 }
 
 export function shareTextFor(trade: FeedTrade, handle: string) {
-  return `${handle} · ${trade.pair} ${trade.timeframe} — AI-graded ${trade.score ?? 0}/100 on NjikoTrade`;
+  return `${handle} · ${trade.pair} ${trade.timeframe} — AI-graded ${resolveDisplayScore(trade)}/100 on NjikoTrade`;
 }
 
 async function fetchChartFile(trade: FeedTrade, handle: string): Promise<File | null> {
