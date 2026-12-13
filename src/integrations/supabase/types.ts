@@ -255,6 +255,7 @@ export type Database = {
           description: string | null
           id: string
           reference: string | null
+          scan_job_id: string | null
           type: string
           user_id: string
         }
@@ -265,6 +266,7 @@ export type Database = {
           description?: string | null
           id?: string
           reference?: string | null
+          scan_job_id?: string | null
           type: string
           user_id: string
         }
@@ -275,6 +277,7 @@ export type Database = {
           description?: string | null
           id?: string
           reference?: string | null
+          scan_job_id?: string | null
           type?: string
           user_id?: string
         }
@@ -1057,6 +1060,108 @@ export type Database = {
           },
         ]
       }
+      scan_credit_charges: {
+        Row: {
+          completed_at: string | null
+          cost_credits: number
+          created_at: string
+          debit_status: string
+          debit_tx_id: string | null
+          free_scan_consumed: boolean
+          free_scan_restored: boolean
+          id: string
+          idempotency_key: string | null
+          purchased_credits_deducted: number
+          referral_credits_deducted: number
+          refund_reason: string | null
+          refund_status: string
+          refund_tx_id: string | null
+          refunded_at: string | null
+          refunded_purchased_credits: number
+          refunded_referral_credits: number
+          refunded_subscription_credits: number
+          refunded_wallet_credits: number
+          scan_job_id: string | null
+          subscription_credits_deducted: number
+          subscription_daily_credits_snapshot: number | null
+          subscription_expires_at_snapshot: string | null
+          subscription_next_refill_at_snapshot: string | null
+          subscription_plan_snapshot: string | null
+          subscription_refill_on_snapshot: string | null
+          subscription_tx_id_snapshot: string | null
+          trade_id: string | null
+          updated_at: string
+          user_id: string
+          wallet_credits_deducted: number
+        }
+        Insert: {
+          completed_at?: string | null
+          cost_credits?: number
+          created_at?: string
+          debit_status?: string
+          debit_tx_id?: string | null
+          free_scan_consumed?: boolean
+          free_scan_restored?: boolean
+          id?: string
+          idempotency_key?: string | null
+          purchased_credits_deducted?: number
+          referral_credits_deducted?: number
+          refund_reason?: string | null
+          refund_status?: string
+          refund_tx_id?: string | null
+          refunded_at?: string | null
+          refunded_purchased_credits?: number
+          refunded_referral_credits?: number
+          refunded_subscription_credits?: number
+          refunded_wallet_credits?: number
+          scan_job_id?: string | null
+          subscription_credits_deducted?: number
+          subscription_daily_credits_snapshot?: number | null
+          subscription_expires_at_snapshot?: string | null
+          subscription_next_refill_at_snapshot?: string | null
+          subscription_plan_snapshot?: string | null
+          subscription_refill_on_snapshot?: string | null
+          subscription_tx_id_snapshot?: string | null
+          trade_id?: string | null
+          updated_at?: string
+          user_id: string
+          wallet_credits_deducted?: number
+        }
+        Update: {
+          completed_at?: string | null
+          cost_credits?: number
+          created_at?: string
+          debit_status?: string
+          debit_tx_id?: string | null
+          free_scan_consumed?: boolean
+          free_scan_restored?: boolean
+          id?: string
+          idempotency_key?: string | null
+          purchased_credits_deducted?: number
+          referral_credits_deducted?: number
+          refund_reason?: string | null
+          refund_status?: string
+          refund_tx_id?: string | null
+          refunded_at?: string | null
+          refunded_purchased_credits?: number
+          refunded_referral_credits?: number
+          refunded_subscription_credits?: number
+          refunded_wallet_credits?: number
+          scan_job_id?: string | null
+          subscription_credits_deducted?: number
+          subscription_daily_credits_snapshot?: number | null
+          subscription_expires_at_snapshot?: string | null
+          subscription_next_refill_at_snapshot?: string | null
+          subscription_plan_snapshot?: string | null
+          subscription_refill_on_snapshot?: string | null
+          subscription_tx_id_snapshot?: string | null
+          trade_id?: string | null
+          updated_at?: string
+          user_id?: string
+          wallet_credits_deducted?: number
+        }
+        Relationships: []
+      }
       scan_field_map: {
         Row: {
           id: string
@@ -1080,8 +1185,10 @@ export type Database = {
           attempts: number
           created_at: string
           error_code: string | null
+          execution_token: string | null
           finished_at: string | null
           id: string
+          idempotency_key: string | null
           input: Json
           result: Json | null
           started_at: string | null
@@ -1094,8 +1201,10 @@ export type Database = {
           attempts?: number
           created_at?: string
           error_code?: string | null
+          execution_token?: string | null
           finished_at?: string | null
           id?: string
+          idempotency_key?: string | null
           input: Json
           result?: Json | null
           started_at?: string | null
@@ -1108,8 +1217,10 @@ export type Database = {
           attempts?: number
           created_at?: string
           error_code?: string | null
+          execution_token?: string | null
           finished_at?: string | null
           id?: string
+          idempotency_key?: string | null
           input?: Json
           result?: Json | null
           started_at?: string | null
@@ -1904,6 +2015,17 @@ export type Database = {
         Returns: undefined
       }
       attach_referral: { Args: { _code: string }; Returns: Json }
+      authorize_scan_job_debit: {
+        Args: {
+          _cost: number
+          _description?: string | null
+          _execution_token?: string | null
+          _idempotency_key?: string | null
+          _job_id: string | null
+          _user_id: string
+        }
+        Returns: Json
+      }
       award_social_task: {
         Args: {
           _fingerprint: string
@@ -2094,6 +2216,17 @@ export type Database = {
       mark_demo_scan_seen: { Args: never; Returns: undefined }
       onboarding_ad_status: { Args: never; Returns: Json }
       onboarding_funnel: { Args: never; Returns: Json }
+      persist_completed_scan_trade: {
+        Args: {
+          _charge_id: string | null
+          _execution_token: string | null
+          _job_id: string | null
+          _job_result?: Json | null
+          _trade: Json
+          _user_id: string
+        }
+        Returns: Json
+      }
       post_ad_unlock_limit: {
         Args: { _day: string; _tz_offset_min: number }
         Returns: number
@@ -2102,9 +2235,24 @@ export type Database = {
         Args: { _day: string; _tz_offset_min?: number }
         Returns: Json
       }
+      reconcile_stale_scan_jobs: {
+        Args: { _limit?: number; _stale_after_seconds?: number }
+        Returns: Json
+      }
       recompute_creator_stats: {
         Args: { _user_id: string }
         Returns: undefined
+      }
+      refund_failed_scan_job: {
+        Args: {
+          _charge_id?: string | null
+          _force_stale_timeout?: boolean
+          _job_id: string | null
+          _mark_error_code?: string | null
+          _reason?: string | null
+          _user_id: string
+        }
+        Returns: Json
       }
       refund_scan_credits: {
         Args: { _amount: number; _description: string; _user_id: string }

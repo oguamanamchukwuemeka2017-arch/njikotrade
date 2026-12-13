@@ -5,7 +5,7 @@ import { AnalyzeInput } from "@/lib/scan-schemas";
 import { isActionableBias, MANAGEMENT_SCAN_FEE, normalizePair, TRADE_TYPE_COSTS } from "@/lib/scan-shared";
 import { evaluateScanEntitlement } from "@/lib/scan-entitlement";
 import { tryParseJson } from "@/lib/json-utils";
-import { selectReusableRecentJob } from "@/lib/scan-lifecycle";
+import { matchesIdempotentScanInput, selectReusableRecentJob } from "@/lib/scan-lifecycle";
 
 const JobIdInput = z.object({ job_id: z.string().uuid() });
 
@@ -56,44 +56,88 @@ export const recordPriorOutcome = createServerFn({ method: "POST" })
 /** Synchronous grading path (used when the chart could not be persisted to storage). */
 export const analyzeChart = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data: unknown) => AnalyzeInput.parse(data))
+  .inputValidator((data: unknown) =>
+    AnalyzeInput.extend({
+      client_request_id: z.string().min(8).max(100).optional(),
+    }).parse(data),
+  )
   .handler(async ({ data, context }) => {
     const { runAnalysis } = await import("@/lib/scan-engine.server");
-    return runAnalysis(data, { supabase: context.supabase, userId: context.userId });
+    const { client_request_id: clientRequestId, ...scanInput } = data;
+    return runAnalysis(scanInput, {
+      supabase: context.supabase,
+      userId: context.userId,
+      clientRequestId: clientRequestId?.trim() || null,
+    });
   });
 
 /** Queue a scan. Returns immediately so a slow grading call never blocks the request. */
 export const enqueueScan = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((data: unknown) =>
-    AnalyzeInput.omit({ image_base64: true }).extend({ image_path: z.string().min(1).max(300) }).parse(data),
+    AnalyzeInput.omit({ image_base64: true })
+      .extend({
+        image_path: z.string().min(1).max(300),
+        client_request_id: z.string().min(8).max(100).optional(),
+      })
+      .parse(data),
   )
   .handler(async ({ data, context }) => {
-    const cutoffIso = new Date(Date.now() - 4 * 60_000).toISOString();
-    const { data: recentJobs } = await context.supabase
-      .from("scan_jobs")
-      .select("id,status,trade_id,error_code,input,created_at,started_at")
-      .eq("user_id", context.userId)
-      .gte("created_at", cutoffIso)
-      .filter("input->>image_path", "eq", data.image_path)
-      .order("created_at", { ascending: false })
-      .limit(3);
-
-    const candidate = selectReusableRecentJob(recentJobs ?? [], {
-      pair: data.pair,
-      timeframe: data.timeframe,
-      trade_type: data.trade_type,
-      scan_mode: data.scan_mode,
-    });
-
-    if (candidate.action === "reuse" && candidate.job) {
-      return { job_id: candidate.job.id as string, reused: true };
+    const clientRequestId = data.client_request_id?.trim() || null;
+    let idempotencyColumnSupported = true;
+    if (clientRequestId) {
+      const { data: existingByKey, error: keyLookupErr } = await context.supabase
+        .from("scan_jobs")
+        .select("id,status,trade_id,error_code,input,created_at,started_at")
+        .eq("user_id", context.userId)
+        .eq("idempotency_key", clientRequestId)
+        .maybeSingle();
+      if (
+        keyLookupErr &&
+        (keyLookupErr.code === "42703" || /idempotency_key|schema cache/i.test(keyLookupErr.message ?? ""))
+      ) {
+        idempotencyColumnSupported = false;
+      } else if (existingByKey) {
+        if (!matchesIdempotentScanInput(existingByKey.input, data)) {
+          throw new Error("idempotency_key_input_mismatch");
+        }
+        if (
+          existingByKey.status === "running" ||
+          (existingByKey.status === "error" && existingByKey.error_code === "timeout" && !existingByKey.trade_id)
+        ) {
+          const { recoverScanJobWithAdmin } = await import("@/lib/scan-recovery.server");
+          await recoverScanJobWithAdmin(existingByKey, context.userId).catch(() => undefined);
+        }
+        return { job_id: existingByKey.id as string, reused: true };
+      }
     }
-    if (candidate.action === "recover_then_reuse" && candidate.job) {
-      const { recoverScanJobWithAdmin } = await import("@/lib/scan-recovery.server");
-      const recovered = await recoverScanJobWithAdmin(candidate.job, context.userId);
-      if (recovered.recovered && recovered.status === "done") {
+    if (!clientRequestId || !idempotencyColumnSupported) {
+      const cutoffIso = new Date(Date.now() - 4 * 60_000).toISOString();
+      const { data: recentJobs } = await context.supabase
+        .from("scan_jobs")
+        .select("id,status,trade_id,error_code,input,created_at,started_at")
+        .eq("user_id", context.userId)
+        .gte("created_at", cutoffIso)
+        .filter("input->>image_path", "eq", data.image_path)
+        .order("created_at", { ascending: false })
+        .limit(3);
+
+      const candidate = selectReusableRecentJob(recentJobs ?? [], {
+        pair: data.pair,
+        timeframe: data.timeframe,
+        trade_type: data.trade_type,
+        scan_mode: data.scan_mode,
+      });
+
+      if (candidate.action === "reuse" && candidate.job) {
         return { job_id: candidate.job.id as string, reused: true };
+      }
+      if (candidate.action === "recover_then_reuse" && candidate.job) {
+        const { recoverScanJobWithAdmin } = await import("@/lib/scan-recovery.server");
+        const recovered = await recoverScanJobWithAdmin(candidate.job, context.userId);
+        if (recovered.recovered && recovered.status === "done") {
+          return { job_id: candidate.job.id as string, reused: true };
+        }
       }
     }
 
@@ -106,12 +150,35 @@ export const enqueueScan = createServerFn({ method: "POST" })
       throw new Error("subscription_required");
     }
 
+    const { client_request_id: _omitReqId, ...jobInput } = data;
     const { data: row, error } = await context.supabase
       .from("scan_jobs")
-      .insert({ user_id: context.userId, input: data as any, status: "queued" })
+      .insert({
+        user_id: context.userId,
+        input: jobInput as any,
+        status: "queued",
+        ...(clientRequestId && idempotencyColumnSupported ? { idempotency_key: clientRequestId } : {}),
+      })
       .select("id")
       .single();
-    if (error) throw error;
+
+    if (error) {
+      if (clientRequestId && (error.code === "23505" || /duplicate key/i.test(error.message ?? ""))) {
+        const { data: dupRow } = await context.supabase
+          .from("scan_jobs")
+          .select("id,input")
+          .eq("user_id", context.userId)
+          .eq("idempotency_key", clientRequestId)
+          .maybeSingle();
+        if (dupRow?.id) {
+          if (!matchesIdempotentScanInput(dupRow.input, data)) {
+            throw new Error("idempotency_key_input_mismatch");
+          }
+          return { job_id: dupRow.id as string, reused: true };
+        }
+      }
+      throw error;
+    }
     return { job_id: row.id as string, reused: false };
   });
 
@@ -138,7 +205,18 @@ export const getScanJob = createServerFn({ method: "POST" })
       .eq("user_id", context.userId)
       .maybeSingle();
     if (error) throw error;
-    if (!row) return { id: data.job_id, status: null, result: null, trade_id: null, error_code: null, scanned_at: null };
+    if (!row) {
+      return {
+        id: data.job_id,
+        status: null,
+        result: null,
+        trade_id: null,
+        error_code: null,
+        scanned_at: null,
+        refund_confirmed: false,
+        refund_status: null,
+      };
+    }
 
     if (row.status === "done" && row.trade_id) {
       const { data: trade } = await context.supabase
@@ -153,6 +231,8 @@ export const getScanJob = createServerFn({ method: "POST" })
         trade_id: row.trade_id,
         error_code: row.error_code,
         scanned_at: trade?.scanned_at ?? null,
+        refund_confirmed: false,
+        refund_status: "not_eligible_completed",
       };
     }
 
@@ -171,7 +251,32 @@ export const getScanJob = createServerFn({ method: "POST" })
           trade_id: recovered.trade_id,
           error_code: recovered.error_code,
           scanned_at: recovered.scanned_at,
+          recovered: recovered.status === "done",
+          refund_confirmed:
+            recovered.status === "error" ? Boolean(recovered.refund_confirmed) : false,
+          refund_status:
+            recovered.status === "error"
+              ? (recovered.refund_status ?? null)
+              : "not_eligible_completed",
         };
+      }
+    }
+
+    let refundConfirmed = false;
+    let refundStatus: string | null = null;
+    if (row.status === "error") {
+      const { data: charge, error: chargeErr } = await context.supabase
+        .from("scan_credit_charges")
+        .select("debit_status,refund_status,free_scan_restored,refunded_wallet_credits,refunded_subscription_credits")
+        .eq("scan_job_id", row.id)
+        .maybeSingle();
+      if (!chargeErr && charge) {
+        refundStatus = charge.refund_status ?? null;
+        const anyRestored =
+          Boolean(charge.free_scan_restored) ||
+          Number(charge.refunded_wallet_credits ?? 0) > 0 ||
+          Number(charge.refunded_subscription_credits ?? 0) > 0;
+        refundConfirmed = charge.debit_status === "refunded" && anyRestored;
       }
     }
 
@@ -182,6 +287,8 @@ export const getScanJob = createServerFn({ method: "POST" })
       trade_id: row.trade_id,
       error_code: row.error_code,
       scanned_at: null,
+      refund_confirmed: refundConfirmed,
+      refund_status: refundStatus,
     };
   });
 

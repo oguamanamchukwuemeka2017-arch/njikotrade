@@ -35,6 +35,8 @@ export type ScanRecoveryResult =
       result: null;
       error_code: "timeout";
       scanned_at: null;
+      refund_confirmed?: boolean;
+      refund_status?: string | null;
     }
   | {
       recovered: false;
@@ -95,6 +97,10 @@ export async function recoverCompletedScanJob(args: {
     result: Record<string, any> | null;
     error_code: string | null;
   }) => Promise<void>;
+  refundStaleTimeout?: () => Promise<{
+    confirmed?: boolean;
+    refund_status?: string | null;
+  } | null>;
 }): Promise<ScanRecoveryResult> {
   const { job, userId } = args;
   const shouldInspectSavedTrade =
@@ -153,6 +159,15 @@ export async function recoverCompletedScanJob(args: {
     const startedMs = Date.parse(job.started_at);
     const nowMs = args.nowMs ?? Date.now();
     if (Number.isFinite(startedMs) && nowMs - startedMs > STALE_RUNNING_JOB_MS) {
+      let refundConfirmed = false;
+      let refundStatus: string | null = null;
+      if (args.refundStaleTimeout) {
+        const ref = await args.refundStaleTimeout().catch(() => null);
+        if (ref) {
+          refundConfirmed = Boolean(ref.confirmed);
+          refundStatus = (ref.refund_status as string | null) ?? null;
+        }
+      }
       await args
         .persistReconciliation({
           status: "error",
@@ -168,6 +183,8 @@ export async function recoverCompletedScanJob(args: {
         result: null,
         error_code: "timeout",
         scanned_at: null,
+        refund_confirmed: refundConfirmed,
+        refund_status: refundStatus,
       };
     }
   }
@@ -224,6 +241,7 @@ export async function recoverScanJobWithAdmin(
       return rows.find((row) => matchesScanJobInputsAndIdentity(row, job)) ?? null;
     },
     persistReconciliation: async (patch) => {
+      const nowIso = new Date().toISOString();
       let query = supabaseAdmin
         .from("scan_jobs")
         .update({
@@ -231,7 +249,7 @@ export async function recoverScanJobWithAdmin(
           trade_id: patch.trade_id,
           result: patch.result,
           error_code: patch.error_code,
-          finished_at: new Date().toISOString(),
+          finished_at: nowIso,
         })
         .eq("id", job.id)
         .eq("user_id", userId);
@@ -239,6 +257,68 @@ export async function recoverScanJobWithAdmin(
         query = query.eq("status", "running");
       }
       await query;
+
+      if (patch.status === "done" && patch.trade_id) {
+        await supabaseAdmin
+          .from("scan_credit_charges")
+          .update({
+            debit_status: "completed",
+            refund_status: "not_eligible_completed",
+            trade_id: patch.trade_id,
+            completed_at: nowIso,
+          })
+          .eq("scan_job_id", job.id)
+          .eq("user_id", userId)
+          .eq("debit_status", "debited");
+      }
+    },
+    refundStaleTimeout: async () => {
+      const { data, error } = await supabaseAdmin.rpc("refund_failed_scan_job", {
+        _job_id: job.id,
+        _user_id: userId,
+        _reason: "Scan timed out before completion",
+        _charge_id: null,
+        _mark_error_code: "timeout",
+        _force_stale_timeout: true,
+      });
+      if (error || !data || typeof data !== "object") return null;
+      return {
+        confirmed: Boolean((data as any).confirmed),
+        refund_status: ((data as any).refund_status as string | null) ?? null,
+      };
     },
   });
+}
+
+export type ReconcileBatchSummary = {
+  skipped_busy: boolean;
+  scanned: number;
+  recovered_completed: number;
+  refunded: number;
+  skipped: number;
+};
+
+/**
+ * Bounded reconciliation entrypoint (`reconcile_stale_scan_jobs`) that heals
+ * stranded saved trades and idempotently refunds genuinely interrupted scans
+ * even when no new user scan triggers `claim_scan_job`.
+ */
+export async function reconcileStaleScanJobsBatch(opts?: {
+  limit?: number;
+  staleAfterSeconds?: number;
+}): Promise<ReconcileBatchSummary | null> {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const { data, error } = await supabaseAdmin.rpc("reconcile_stale_scan_jobs", {
+    _limit: opts?.limit ?? 25,
+    _stale_after_seconds: opts?.staleAfterSeconds ?? 210,
+  });
+  if (error || !data || typeof data !== "object") return null;
+  const r = data as Record<string, any>;
+  return {
+    skipped_busy: Boolean(r.skipped_busy),
+    scanned: Number(r.scanned ?? 0),
+    recovered_completed: Number(r.recovered_completed ?? 0),
+    refunded: Number(r.refunded ?? 0),
+    skipped: Number(r.skipped ?? 0),
+  };
 }

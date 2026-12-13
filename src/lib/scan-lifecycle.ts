@@ -77,7 +77,117 @@ export function describeScanProgressHeader(phase: ScanPhase): string {
   }
 }
 
-export function formatScanErrorMessage(codeOrMessage: string, cost = 0): string {
+export type ScanErrorMeta = {
+  refundConfirmed?: boolean;
+  refundStatus?: string | null;
+};
+
+export const PENDING_SCAN_REQUEST_KEY = "njiko:pending-scan-request";
+const PENDING_SCAN_REQUEST_MAX_AGE_MS = 10 * 60_000;
+
+export type PendingScanRequestSnapshot = {
+  clientRequestId: string;
+  inputSignature: string;
+  jobId?: string | null;
+  savedAt: number;
+};
+
+export function matchesIdempotentScanInput(
+  existingInput: unknown,
+  nextInput: unknown,
+): boolean {
+  if (!existingInput || !nextInput || typeof existingInput !== "object" || typeof nextInput !== "object") {
+    return false;
+  }
+  const ex = existingInput as Record<string, any>;
+  const nx = nextInput as Record<string, any>;
+  const normPair = (v: unknown) => String(v ?? "").trim().toUpperCase();
+  const normStr = (v: unknown) => String(v ?? "").trim();
+  return (
+    normPair(ex.pair) === normPair(nx.pair) &&
+    normStr(ex.timeframe) === normStr(nx.timeframe) &&
+    normStr(ex.trade_type) === normStr(nx.trade_type) &&
+    normStr(ex.scan_mode || "entry") === normStr(nx.scan_mode || "entry") &&
+    normStr(ex.market) === normStr(nx.market) &&
+    normStr(ex.image_path) === normStr(nx.image_path) &&
+    normStr(ex.binary_timer) === normStr(nx.binary_timer)
+  );
+}
+
+export function loadOrCreatePendingScanRequest(
+  inputSignature: string,
+  nowMs = Date.now(),
+): PendingScanRequestSnapshot {
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.sessionStorage.getItem(PENDING_SCAN_REQUEST_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<PendingScanRequestSnapshot>;
+        if (
+          parsed?.clientRequestId &&
+          parsed.inputSignature === inputSignature &&
+          typeof parsed.savedAt === "number" &&
+          nowMs - parsed.savedAt <= PENDING_SCAN_REQUEST_MAX_AGE_MS
+        ) {
+          return {
+            clientRequestId: parsed.clientRequestId,
+            inputSignature,
+            jobId: typeof parsed.jobId === "string" ? parsed.jobId : null,
+            savedAt: parsed.savedAt,
+          };
+        }
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  const created: PendingScanRequestSnapshot = {
+    clientRequestId: createClientRequestId(),
+    inputSignature,
+    jobId: null,
+    savedAt: nowMs,
+  };
+  savePendingScanRequest(created);
+  return created;
+}
+
+export function savePendingScanRequest(snapshot: PendingScanRequestSnapshot) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(PENDING_SCAN_REQUEST_KEY, JSON.stringify(snapshot));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function clearPendingScanRequest(expectedClientRequestId?: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    if (expectedClientRequestId) {
+      const raw = window.sessionStorage.getItem(PENDING_SCAN_REQUEST_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<PendingScanRequestSnapshot>;
+        if (parsed?.clientRequestId && parsed.clientRequestId !== expectedClientRequestId) return;
+      }
+    }
+    window.sessionStorage.removeItem(PENDING_SCAN_REQUEST_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function createClientRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export function formatScanErrorMessage(
+  codeOrMessage: string,
+  cost = 0,
+  meta?: ScanErrorMeta,
+): string {
   const msg = String(codeOrMessage || "");
   if (msg.includes("subscription_required")) {
     return "All 3 free onboarding scans used — subscribe or fund your wallet to continue";
@@ -87,26 +197,52 @@ export function formatScanErrorMessage(codeOrMessage: string, cost = 0): string 
       ? `Not enough credits (${cost} CR needed) — top up in Wallet`
       : "Not enough credits — top up in Wallet";
   }
+
+  const confirmed = meta?.refundConfirmed === true;
+  const refundStatus = meta?.refundStatus ?? null;
+  let restoredNote: string;
+  if (refundStatus === "free_scan_not_restored") {
+    restoredNote = " Your prior free onboarding scan allowance is expired or no longer eligible for restoration.";
+  } else if (refundStatus === "sub_expired_not_restored") {
+    restoredNote = " No wallet credits were deducted, and the prior daily subscription allowance has already expired or rolled over.";
+  } else if (!confirmed) {
+    restoredNote = " If credits or a free scan were deducted for this attempt, restoration is pending reconciliation — check Wallet before retrying.";
+  } else if (refundStatus === "free_scan_restored") {
+    restoredNote = " Your free onboarding scan was restored.";
+  } else if (refundStatus === "partial_wallet_only_sub_expired") {
+    restoredNote = " Your refundable wallet credits were restored (the prior daily subscription allowance has already rolled over or expired).";
+  } else if (refundStatus === "partial_sub_capped") {
+    restoredNote = " A partial refund was applied up to your active daily subscription cap.";
+  } else {
+    restoredNote = " Your credits were restored.";
+  }
+
+  if (msg.includes("idempotency_key_input_mismatch")) {
+    return "Your scan inputs changed before submission completed. Please submit again.";
+  }
+
   if (msg.includes("ai_overloaded")) {
-    return "The AI service is temporarily overloaded. This scan could not be completed — please try again in a minute.";
+    return `The AI service is temporarily overloaded and could not complete this scan.${restoredNote} Please try again in a minute.`;
   }
   if (msg.includes("ai_credits_exhausted")) {
-    return "The AI service is temporarily unavailable. This scan could not be completed — please try again later.";
+    return `The AI service is temporarily unavailable.${restoredNote} Please try again later.`;
   }
   if (msg.includes("ai_rate_limited")) {
-    return "The AI service is temporarily busy. Please try again in a moment.";
+    return `The AI service is temporarily busy.${restoredNote} Please try again in a moment.`;
   }
   if (msg.includes("connection_interrupted")) {
-    return "Your connection dropped before the result finished loading. If your scan completed on the server, reopening Scan will recover it automatically without charging you again.";
+    return "Your connection dropped while awaiting the result. Reopen Scan or check your journal — any completed result or credit restoration will reconcile automatically.";
   }
   if (msg.includes("timeout") || msg.includes("scan_timeout")) {
-    return "This scan took longer than expected and did not finish in time. Please check your journal before retrying.";
+    return confirmed || refundStatus === "sub_expired_not_restored" || refundStatus === "free_scan_not_restored"
+      ? `This scan timed out before completing.${restoredNote} Please try again.`
+      : "This scan took longer than expected and is awaiting reconciliation. Check your journal or Wallet before retrying.";
   }
   if (msg.includes("analysis_failed")) {
-    return "Analysis could not be completed. Please try again.";
+    return `Analysis could not be completed.${restoredNote} Please try again.`;
   }
   if (msg.includes("chart_unavailable")) {
-    return "Your chart upload expired before analysis started. Please re-attach the chart and try again.";
+    return "Your chart upload expired before analysis started. No credits were spent — please re-attach the chart and try again.";
   }
   // Avoid leaking raw stack traces or internal upstream diagnostics.
   if (/(fetch|network|econn|502|503|504|syntaxerror|unexpected token|postgres|pgrst)/i.test(msg)) {
@@ -232,6 +368,9 @@ export type QueuedJobPollResponse = {
   result?: any;
   error_code?: string | null;
   scanned_at?: string | null;
+  recovered?: boolean;
+  refund_confirmed?: boolean;
+  refund_status?: string | null;
 };
 
 export type QueuedScanLoopDeps = {
@@ -251,6 +390,16 @@ export type QueuedScanLoopDeps = {
   }>;
 };
 
+export class ScanLifecycleError extends Error {
+  refundConfirmed?: boolean;
+  refundStatus?: string | null;
+  constructor(code: string, meta?: { refundConfirmed?: boolean; refundStatus?: string | null }) {
+    super(code);
+    this.refundConfirmed = meta?.refundConfirmed;
+    this.refundStatus = meta?.refundStatus ?? null;
+  }
+}
+
 /**
  * Coordinates queued scan execution + resilient polling across dropped HTTP
  * responses, running one final recovery lookup before throwing a bounded timeout
@@ -261,6 +410,7 @@ export async function runQueuedScanLoop(deps: QueuedScanLoopDeps): Promise<{
   scan_job_id: string | null;
   result: any;
   scanned_at?: string;
+  recovered?: boolean;
 }> {
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
@@ -282,7 +432,7 @@ export async function runQueuedScanLoop(deps: QueuedScanLoopDeps): Promise<{
       consecutivePollFailures += 1;
       deps.onPhaseChange?.("reconnecting");
       if (consecutivePollFailures >= 8) {
-        throw new Error("connection_interrupted");
+        throw new ScanLifecycleError("connection_interrupted");
       }
       await sleep(3000);
       continue;
@@ -294,6 +444,7 @@ export async function runQueuedScanLoop(deps: QueuedScanLoopDeps): Promise<{
         scan_job_id: deps.jobId,
         result: state.result,
         scanned_at: state.scanned_at ?? undefined,
+        recovered: Boolean(state.recovered || hadTransportDrop || deps.startInPolling),
       };
     }
 
@@ -305,7 +456,10 @@ export async function runQueuedScanLoop(deps: QueuedScanLoopDeps): Promise<{
           scan_job_id: inlineRes.scan_job_id ?? null,
         };
       }
-      throw new Error(state.error_code || "analysis_failed");
+      throw new ScanLifecycleError(state.error_code || "analysis_failed", {
+        refundConfirmed: Boolean(state.refund_confirmed),
+        refundStatus: state.refund_status ?? null,
+      });
     }
 
     if (state?.status === "queued") {
@@ -327,10 +481,14 @@ export async function runQueuedScanLoop(deps: QueuedScanLoopDeps): Promise<{
       scan_job_id: deps.jobId,
       result: finalState.result,
       scanned_at: finalState.scanned_at ?? undefined,
+      recovered: true,
     };
   }
   if (finalState?.status === "error" && finalState.error_code) {
-    throw new Error(finalState.error_code);
+    throw new ScanLifecycleError(finalState.error_code, {
+      refundConfirmed: Boolean(finalState.refund_confirmed),
+      refundStatus: finalState.refund_status ?? null,
+    });
   }
-  throw new Error(hadTransportDrop ? "connection_interrupted" : "timeout");
+  throw new ScanLifecycleError(hadTransportDrop ? "connection_interrupted" : "timeout");
 }

@@ -68,10 +68,13 @@ import { resolveScanReminderState, useScanReminderController } from "@/lib/scan-
 import { getSavedScanForView } from "@/lib/scan-reminders.functions";
 import {
   clearActiveScanJob,
+  clearPendingScanRequest,
   formatScanErrorMessage,
   loadActiveScanJob,
+  loadOrCreatePendingScanRequest,
   runQueuedScanLoop,
   saveActiveScanJob,
+  savePendingScanRequest,
   type ScanPhase,
 } from "@/lib/scan-lifecycle";
 import {
@@ -203,6 +206,8 @@ function Scan() {
   const [scanPhase, setScanPhase] = useState<ScanPhase>("analyzing");
   const [resumingJob, setResumingJob] = useState(false);
   const resumeAttemptedRef = useRef<string | null>(null);
+  const pendingClientRequestIdRef = useRef<string | null>(null);
+  const [recoveredNotice, setRecoveredNotice] = useState(false);
   const priorCallFn = useServerFn(getPriorCallForPair);
   const recordOutcomeFn = useServerFn(recordPriorOutcome);
   const [outcomeAsk, setOutcomeAsk] = useState<{ trade_id: string; pair: string } | null>(null);
@@ -364,19 +369,55 @@ function Scan() {
         pay_with: "credits" as const,
         ...(userLot && userLot > 0 ? { user_lot_size: userLot } : {}),
       };
+      const inputSignature = [
+        common.market,
+        common.pair,
+        common.timeframe,
+        common.trade_type,
+        common.scan_mode,
+        common.binary_timer ?? "",
+        imagePath ?? "",
+        fileData.base64.slice(0, 64),
+        String(fileData.base64.length),
+      ].join("|");
+      const pendingReq = loadOrCreatePendingScanRequest(inputSignature);
+      const clientRequestId = pendingReq.clientRequestId;
+      pendingClientRequestIdRef.current = clientRequestId;
 
-      // No stored chart (upload failed) → run inline as a fallback.
+      // No stored chart (upload failed) → run inline as a fallback with direct idempotency key.
       if (!imagePath) {
-        const inlineRes = await analyzeFn({
-          data: { ...common, image_base64: fileData.base64, image_path: null },
-        });
-        return { ...inlineRes, scan_job_id: null as string | null };
+        try {
+          const inlineRes = await analyzeFn({
+            data: { ...common, image_base64: fileData.base64, image_path: null, client_request_id: clientRequestId },
+          });
+          clearPendingScanRequest(clientRequestId);
+          pendingClientRequestIdRef.current = null;
+          return { ...inlineRes, scan_job_id: null as string | null };
+        } catch (err) {
+          clearPendingScanRequest(clientRequestId);
+          pendingClientRequestIdRef.current = null;
+          throw err;
+        }
       }
 
       // Queued path: grading runs behind a concurrency limit, and the result
       // survives a dropped connection because it's persisted on the job row.
       setScanPhase("submitting");
-      const { job_id } = await enqueueFn({ data: { ...common, image_path: imagePath } });
+      let job_id: string;
+      try {
+        const queued = await enqueueFn({
+          data: { ...common, image_path: imagePath, client_request_id: clientRequestId },
+        });
+        job_id = queued.job_id;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "";
+        if (errMsg.includes("idempotency_key_input_mismatch") || !/fetch|network|timeout|abort/i.test(errMsg)) {
+          clearPendingScanRequest(clientRequestId);
+          pendingClientRequestIdRef.current = null;
+        }
+        throw err;
+      }
+      savePendingScanRequest({ ...pendingReq, jobId: job_id, savedAt: Date.now() });
       saveActiveScanJob({
         jobId: job_id,
         pair: common.pair,
@@ -396,24 +437,34 @@ function Scan() {
           },
           onChartUnavailable: async () => {
             const inlineRes = await analyzeFn({
-              data: { ...common, image_base64: fileData.base64, image_path: null },
+              data: {
+                ...common,
+                image_base64: fileData.base64,
+                image_path: null,
+                client_request_id: `${clientRequestId}:direct`,
+              },
             });
             return { ...inlineRes, scan_job_id: null as string | null };
           },
         });
         setQueued(false);
         clearActiveScanJob(job_id);
+        clearPendingScanRequest(clientRequestId);
+        pendingClientRequestIdRef.current = null;
         return {
           trade_id: res.trade_id,
           scan_job_id: res.scan_job_id,
           result: res.result as AnalyzeResult,
           scanned_at: res.scanned_at,
+          recovered: Boolean(res.recovered),
         };
       } catch (err) {
         setQueued(false);
         const msg = err instanceof Error ? err.message : "";
         if (!msg.includes("connection_interrupted") && !msg.includes("timeout")) {
           clearActiveScanJob(job_id);
+          clearPendingScanRequest(clientRequestId);
+          pendingClientRequestIdRef.current = null;
         }
         throw err;
       }
@@ -449,8 +500,11 @@ function Scan() {
       .then((res) => {
         if (cancelled) return;
         clearActiveScanJob(targetJobId);
+        clearPendingScanRequest();
+        pendingClientRequestIdRef.current = null;
         if (stored?.pair) setPair(stored.pair);
         if (stored?.timeframe) setTimeframe(stored.timeframe);
+        setRecoveredNotice(true);
         setResult({
           id: res.trade_id,
           scanJobId: res.scan_job_id ?? targetJobId,
@@ -468,8 +522,16 @@ function Scan() {
         const msg = String(e?.message || "");
         if (!msg.includes("connection_interrupted")) {
           clearActiveScanJob(targetJobId);
+          clearPendingScanRequest();
+          pendingClientRequestIdRef.current = null;
         }
-        setError(formatScanErrorMessage(msg, cost));
+        setError(
+          formatScanErrorMessage(msg, cost, {
+            refundConfirmed: e?.refundConfirmed,
+            refundStatus: e?.refundStatus,
+          }),
+        );
+        qc.invalidateQueries({ queryKey: ["profile", "me"] });
       })
       .finally(() => {
         if (!cancelled) {
@@ -487,6 +549,7 @@ function Scan() {
     try {
       const res = await analyze.mutateAsync();
       const scanJobId = (res as { scan_job_id?: string | null }).scan_job_id ?? null;
+      setRecoveredNotice(Boolean((res as { recovered?: boolean }).recovered));
       setResult({ id: res.trade_id, scanJobId, data: res.result, scannedAt: res.scanned_at });
       void navigate({
         replace: true,
@@ -506,7 +569,12 @@ function Scan() {
         setError(formatScanErrorMessage(msg, cost));
         openTopUpSheet({ needed: cost, reason: `This scan costs ${cost} CR.` });
       } else {
-        setError(formatScanErrorMessage(msg, cost));
+        setError(
+          formatScanErrorMessage(msg, cost, {
+            refundConfirmed: e?.refundConfirmed,
+            refundStatus: e?.refundStatus,
+          }),
+        );
       }
       qc.invalidateQueries({ queryKey: ["profile", "me"] });
     }
@@ -603,6 +671,9 @@ function Scan() {
 
   const reset = () => {
     clearActiveScanJob();
+    clearPendingScanRequest();
+    pendingClientRequestIdRef.current = null;
+    setRecoveredNotice(false);
     dismissedUrlTradeRef.current = urlTradeId ?? result?.id ?? null;
     setResult(null);
     void navigate({ replace: true, search: {} });
@@ -658,6 +729,11 @@ function Scan() {
         >
           <ArrowLeft className="h-3.5 w-3.5" /> Back to scan
         </button>
+        {recoveredNotice && (
+          <div className="mt-2 rounded-xl border border-primary/40 bg-primary/10 px-3 py-2 text-[11px] font-medium text-primary">
+            Recovered your completed scan result — no extra charge.
+          </div>
+        )}
         {isMgmt ? (
           <ManagementResultView
             data={result.data as any}

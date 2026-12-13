@@ -138,6 +138,7 @@ describe("Phase 8D: Client disconnect, polling, and saved trade recovery", () =>
       scan_job_id: "job-123",
       result: { trade_bias: "Buy", score: 78 },
       scanned_at: "2026-12-13T01:00:00.000Z",
+      recovered: true,
     });
     expect(phases).toContain("reconnecting");
   });
@@ -295,6 +296,8 @@ describe("Phase 8D: Client disconnect, polling, and saved trade recovery", () =>
       result: null,
       error_code: "timeout",
       scanned_at: null,
+      refund_confirmed: false,
+      refund_status: null,
     });
     expect(orphanPatches[0]).toMatchObject({ status: "error", error_code: "timeout" });
 

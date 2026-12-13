@@ -170,12 +170,254 @@ export type EngineCtx = {
   supabase: any;
   userId: string;
   scanJobId?: string | null;
+  executionToken?: string | null;
+  clientRequestId?: string | null;
   onAnalysisPersisted?: (out: {
     trade_id: string;
     result: AnalyzeResult;
     scanned_at: string;
   }) => Promise<void>;
 };
+
+const FENCING_ABORT_CODES = new Set([
+  "job_already_refunded",
+  "job_already_terminal",
+  "job_already_done",
+  "job_not_running",
+  "missing_execution_token",
+  "stale_execution_token",
+  "direct_scan_in_progress",
+  "missing_charge_id",
+  "charge_job_mismatch_or_missing",
+  "charge_not_authorized",
+  "missing_authorized_charge",
+  "charge_not_found",
+  "charge_already_refunded",
+  "job_already_error_or_refunded",
+]);
+
+function isMissingRpcError(err: any): boolean {
+  return Boolean(
+    err &&
+      (err.code === "42883" ||
+        err.code === "PGRST202" ||
+        /authorize_scan_job_debit|persist_completed_scan_trade|refund_failed_scan_job|schema cache/i.test(
+          err.message ?? "",
+        )),
+  );
+}
+
+async function authorizeScanDebit(args: {
+  supabaseAdmin: any;
+  userSupabase: any;
+  jobId: string | null;
+  userId: string;
+  cost: number;
+  description: string;
+  executionToken: string | null;
+  clientRequestId?: string | null;
+  profile: any;
+}): Promise<{
+  alreadyCompleted?: boolean;
+  completedTradeId?: string | null;
+  chargeId: string | null;
+  usedFreeScan: boolean;
+  freeScansLeft: number | null;
+  freeScansUsed: number | null;
+  freeScansLimit: number | null;
+}> {
+  const { data: authRes, error: authErr } = await args.supabaseAdmin.rpc(
+    "authorize_scan_job_debit",
+    {
+      _job_id: args.jobId,
+      _user_id: args.userId,
+      _cost: args.cost,
+      _description: args.description,
+      _execution_token: args.executionToken,
+      _idempotency_key: args.jobId ? null : (args.clientRequestId ?? null),
+    },
+  );
+
+  if (!authErr && authRes && typeof authRes === "object") {
+    if (authRes.already_completed && authRes.trade_id) {
+      return {
+        alreadyCompleted: true,
+        completedTradeId: String(authRes.trade_id),
+        chargeId: (authRes.charge_id as string | null) ?? null,
+        usedFreeScan: false,
+        freeScansLeft: null,
+        freeScansUsed: null,
+        freeScansLimit: null,
+      };
+    }
+    if (authRes.blocked) {
+      if (authRes.reason === "job_already_done" && authRes.trade_id) {
+        return {
+          alreadyCompleted: true,
+          completedTradeId: String(authRes.trade_id),
+          chargeId: (authRes.charge_id as string | null) ?? null,
+          usedFreeScan: false,
+          freeScansLeft: null,
+          freeScansUsed: null,
+          freeScansLimit: null,
+        };
+      }
+      throw new Error(authRes.reason || "job_already_terminal");
+    }
+    if (authRes.ok) {
+      return {
+        chargeId: (authRes.charge_id as string | null) ?? null,
+        usedFreeScan: Boolean(authRes.used_free_scan),
+        freeScansLeft: authRes.remaining != null ? Number(authRes.remaining) : null,
+        freeScansUsed: authRes.used != null ? Number(authRes.used) : null,
+        freeScansLimit: authRes.limit != null ? Number(authRes.limit) : null,
+      };
+    }
+  }
+
+  if (authErr && !isMissingRpcError(authErr)) {
+    if (/insufficient_credits/i.test(authErr.message ?? "")) {
+      throw new Error("subscription_required");
+    }
+    throw authErr;
+  }
+
+  // Legacy/mock compatibility fallback when 0021 RPC is absent.
+  let usedFreeScan = false;
+  let freeScansLeft: number | null = null;
+  let freeScansUsed: number | null = null;
+  let freeScansLimit: number | null = null;
+
+  const { data: freeRes, error: freeErr } = await args.supabaseAdmin.rpc(
+    "consume_onboarding_free_scan",
+    { _user_id: args.userId },
+  );
+  if (freeErr) throw freeErr;
+  const freePayload = freeRes as { ok?: boolean; remaining?: number; used?: number; limit?: number } | null;
+  if (freePayload?.ok) {
+    usedFreeScan = true;
+    freeScansLeft = Number(freePayload.remaining ?? 0);
+    freeScansUsed = Number(freePayload.used ?? 1);
+    freeScansLimit = Number(freePayload.limit ?? 3);
+  }
+
+  if (!usedFreeScan) {
+    if ((args.profile as any)?.subscription_plan || (args.profile as any)?.subscription_expires_at) {
+      const { error: syncErr } = await args.supabaseAdmin.rpc("sync_subscription_refill", {
+        _user_id: args.userId,
+      });
+      if (
+        syncErr &&
+        syncErr.code !== "42883" &&
+        syncErr.code !== "PGRST202" &&
+        !/sync_subscription_refill|schema cache/i.test(syncErr.message ?? "")
+      ) {
+        console.error("sync_subscription_refill error", syncErr.message);
+      }
+    }
+    const { error: deductErr } = await args.userSupabase.rpc("deduct_scan_credits", {
+      _amount: args.cost,
+      _description: args.description,
+    });
+    if (deductErr) {
+      if (/insufficient_credits/i.test(deductErr.message)) {
+        throw new Error("subscription_required");
+      }
+      throw deductErr;
+    }
+  }
+
+  return { chargeId: null, usedFreeScan, freeScansLeft, freeScansUsed, freeScansLimit };
+}
+
+async function refundScanCharge(args: {
+  supabaseAdmin: any;
+  jobId: string | null;
+  chargeId: string | null;
+  userId: string;
+  cost: number;
+  usedFreeScan: boolean;
+  reason: string;
+  errorCode?: string | null;
+}): Promise<{ refundConfirmed: boolean; refundStatus: string | null }> {
+  try {
+    const { data: rpcRes, error: rpcErr } = await args.supabaseAdmin.rpc(
+      "refund_failed_scan_job",
+      {
+        _job_id: args.jobId,
+        _user_id: args.userId,
+        _reason: args.reason,
+        _charge_id: args.chargeId,
+        _mark_error_code: args.errorCode ?? null,
+        _force_stale_timeout: false,
+      },
+    );
+    if (!rpcErr && rpcRes && typeof rpcRes === "object") {
+      return {
+        refundConfirmed: Boolean(rpcRes.confirmed),
+        refundStatus: (rpcRes.refund_status as string | null) ?? (rpcRes.reason as string | null) ?? null,
+      };
+    }
+    if (rpcErr && !isMissingRpcError(rpcErr)) {
+      console.error("refund_failed_scan_job error", rpcErr);
+      return { refundConfirmed: false, refundStatus: null };
+    }
+    if (args.usedFreeScan) {
+      const { error } = await args.supabaseAdmin.rpc("restore_free_scan", { _user_id: args.userId });
+      return { refundConfirmed: !error, refundStatus: !error ? "free_scan_restored" : null };
+    }
+    const { error } = await args.supabaseAdmin.rpc("refund_scan_credits", {
+      _user_id: args.userId,
+      _amount: args.cost,
+      _description: `Refund · ${args.reason}`,
+    });
+    return { refundConfirmed: !error, refundStatus: !error ? "refunded" : null };
+  } catch (e) {
+    console.error("refund failed", e);
+    return { refundConfirmed: false, refundStatus: null };
+  }
+}
+
+async function persistCompletedTradeAtomically(args: {
+  supabaseAdmin: any;
+  jobId: string | null;
+  chargeId: string | null;
+  userId: string;
+  executionToken: string | null;
+  tradeRow: Record<string, any>;
+  jobResult: any;
+}): Promise<{ tradeId: string; jobCompletedAtomically: boolean }> {
+  const { data: rpcRes, error: rpcErr } = await args.supabaseAdmin.rpc(
+    "persist_completed_scan_trade",
+    {
+      _job_id: args.jobId,
+      _charge_id: args.chargeId,
+      _user_id: args.userId,
+      _execution_token: args.executionToken,
+      _trade: args.tradeRow,
+      _job_result: args.jobResult,
+    },
+  );
+  if (!rpcErr && rpcRes && typeof rpcRes === "object") {
+    if (rpcRes.aborted) {
+      throw new Error(rpcRes.reason || "job_already_refunded");
+    }
+    if (rpcRes.ok && rpcRes.trade_id) {
+      return { tradeId: rpcRes.trade_id as string, jobCompletedAtomically: Boolean(args.jobId) };
+    }
+  }
+  if (rpcErr && !isMissingRpcError(rpcErr)) {
+    throw rpcErr;
+  }
+
+  const { data: inserted, error: insertErr } = await args.supabaseAdmin
+    .from("trades")
+    .insert(args.tradeRow)
+    .select("id")
+    .single();
+  if (insertErr) throw insertErr;
+  return { tradeId: inserted.id as string, jobCompletedAtomically: false };
+}
 
 /**
  * Binary-options grading instruction. These platforms (Quotex, IQ Option,
@@ -286,53 +528,38 @@ export async function runAnalysis(
           }
         : null;
 
-    // Phase 2 onboarding: up to 3 free scans per eligible account, enforced
-    // server-side. Once exhausted, require an active paid entitlement (subscription
-    // daily credits or wallet credits) — no client-side ad/daily-refill bypasses.
-    let usedFreeScan = false;
-    let freeScansLeft: number | null = null;
-    let freeScansUsed: number | null = null;
-    let freeScansLimit: number | null = null;
-
-    const { data: freeRes, error: freeErr } = await supabaseAdmin.rpc("consume_onboarding_free_scan", {
-      _user_id: ctx.userId,
+    // Phase 2 + 8D-2 onboarding/paid authorization: atomically consume 1 eligible
+    // onboarding free scan or deduct subscription/wallet credits under job lock.
+    const debit = await authorizeScanDebit({
+      supabaseAdmin,
+      userSupabase: ctx.supabase,
+      jobId: ctx.scanJobId ?? null,
+      userId: ctx.userId,
+      cost,
+      description: `AI ${data.trade_type} scan · ${data.pair} ${data.timeframe}`,
+      executionToken: ctx.executionToken ?? null,
+      clientRequestId: ctx.clientRequestId ?? null,
+      profile,
     });
-    if (freeErr) throw freeErr;
-    const freePayload = freeRes as { ok?: boolean; remaining?: number; used?: number; limit?: number } | null;
-    if (freePayload?.ok) {
-      usedFreeScan = true;
-      freeScansLeft = Number(freePayload.remaining ?? 0);
-      freeScansUsed = Number(freePayload.used ?? 1);
-      freeScansLimit = Number(freePayload.limit ?? 3);
-    }
-
-    if (!usedFreeScan) {
-      // Ensure any due daily subscription refill or expired plan is synced before debiting.
-      if ((profile as any).subscription_plan || (profile as any).subscription_expires_at) {
-        const { error: syncErr } = await supabaseAdmin.rpc("sync_subscription_refill", {
-          _user_id: ctx.userId,
-        });
-        if (
-          syncErr &&
-          syncErr.code !== "42883" &&
-          syncErr.code !== "PGRST202" &&
-          !/sync_subscription_refill|schema cache/i.test(syncErr.message ?? "")
-        ) {
-          console.error("sync_subscription_refill error", syncErr.message);
-        }
+    if (debit.alreadyCompleted && debit.completedTradeId) {
+      const { SAVED_TRADE_RECOVERY_SELECT } = await import("@/lib/scan-recovery.server");
+      const { buildSavedScanResultFromTradeRow } = await import("@/lib/scan-lifecycle");
+      const { data: savedTrade } = await supabaseAdmin
+        .from("trades")
+        .select(SAVED_TRADE_RECOVERY_SELECT)
+        .eq("id", debit.completedTradeId)
+        .eq("user_id", ctx.userId)
+        .maybeSingle();
+      if (savedTrade) {
+        return {
+          trade_id: debit.completedTradeId,
+          result: buildSavedScanResultFromTradeRow(savedTrade) as AnalyzeResult,
+          scanned_at: (savedTrade as any).scanned_at ?? scannedAt,
+        };
       }
-      // Deduct paid entitlement credits atomically (active subscription credits first, then wallet).
-      const { error: deductErr } = await ctx.supabase.rpc("deduct_scan_credits", {
-        _amount: cost,
-        _description: `AI ${data.trade_type} scan · ${data.pair} ${data.timeframe}`,
-      });
-      if (deductErr) {
-        if (/insufficient_credits/i.test(deductErr.message)) {
-          throw new Error("subscription_required");
-        }
-        throw deductErr;
-      }
+      throw new Error("job_already_done");
     }
+    const { chargeId, usedFreeScan, freeScansLeft, freeScansUsed, freeScansLimit } = debit;
 
 
     // Multiple simultaneous open positions are supported; a single legacy
@@ -561,25 +788,24 @@ export async function runAnalysis(
       JSON.stringify(priorScans) +
       "\n\nContext:\n";
 
-    const refund = async (reason: string) => {
-      try {
-        // These two RPCs are service_role-only: they are no longer callable by
-        // the user's own client, so they must go through the admin client here.
-        const { supabaseAdmin: admin } = await import("@/integrations/supabase/client.server");
-        if (usedFreeScan) {
-          await admin.rpc("restore_free_scan", { _user_id: ctx.userId });
-        } else {
-          await admin.rpc("refund_scan_credits", {
-            _user_id: ctx.userId,
-            _amount: cost,
-            _description: `Refund · ${reason}`,
-          });
-        }
-      } catch (e) {
-        console.error("refund failed", e);
+    let tradePersisted = false;
+    const refund = async (reason: string, errorCode?: string | null) => {
+      if (tradePersisted) {
+        return { refundConfirmed: false, refundStatus: "not_eligible_completed" };
       }
+      return refundScanCharge({
+        supabaseAdmin,
+        jobId: ctx.scanJobId ?? null,
+        chargeId,
+        userId: ctx.userId,
+        cost,
+        usedFreeScan,
+        reason,
+        errorCode,
+      });
     };
 
+    try {
     let parsed: AnalyzeResult | null = null;
     try {
       const dataUrl = `data:${data.image_mime};base64,${data.image_base64}`;
@@ -624,30 +850,38 @@ export async function runAnalysis(
       );
 
       if (!call.ok && call.status === 402) {
-        await refund("AI quota exhausted");
-        throw new Error("ai_credits_exhausted");
+        const ref = await refund("AI quota exhausted", "ai_credits_exhausted");
+        const e = new Error("ai_credits_exhausted");
+        Object.assign(e, ref);
+        throw e;
       }
       if (!call.ok && call.status === 429) {
-        await refund("AI rate-limited");
-        throw new Error("ai_rate_limited");
+        const ref = await refund("AI rate-limited", "ai_rate_limited");
+        const e = new Error("ai_rate_limited");
+        Object.assign(e, ref);
+        throw e;
       }
       if (!call.ok) {
         console.error("Gemini API error after retries", call.status, call.detail);
-        await refund(`Gemini API ${call.status}`);
-        // 5xx/timeouts are upstream capacity, not a bad chart — tell the user
-        // that so they retry instead of re-cropping their screenshot.
-        throw new Error(
+        const code =
           call.status === 0 || call.status === 408 || call.status >= 500
             ? "ai_overloaded"
-            : "analysis_failed",
-        );
+            : "analysis_failed";
+        const ref = await refund(`Gemini API ${call.status}`, code);
+        // 5xx/timeouts are upstream capacity, not a bad chart — tell the user
+        // that so they retry instead of re-cropping their screenshot.
+        const e = new Error(code);
+        Object.assign(e, ref);
+        throw e;
       }
       const body = call.body as any;
       const content = body?.choices?.[0]?.message?.content ?? "";
       parsed = tryParseJson(typeof content === "string" ? content : JSON.stringify(content));
       if (!parsed || typeof parsed !== "object") {
-        await refund("Malformed AI response");
-        throw new Error("analysis_failed");
+        const ref = await refund("Malformed AI response", "analysis_failed");
+        const e = new Error("analysis_failed");
+        Object.assign(e, ref);
+        throw e;
       }
       // Admin-configured aliasing: lets a custom master prompt emit its own
       // field names while the app's logic keeps reading canonical keys.
@@ -677,8 +911,10 @@ export async function runAnalysis(
       if (err?.message === "ai_overloaded") throw err;
       if (err?.message === "analysis_failed") throw err;
       console.error("analyze exception", err);
-      await refund("Unexpected error");
-      throw new Error("analysis_failed");
+      const ref = await refund("Unexpected error", "analysis_failed");
+      const wrapped = new Error("analysis_failed");
+      Object.assign(wrapped, ref);
+      throw wrapped;
     }
 
     // Normalise v14.2 output shape into the fields the app renders/persists.
@@ -1026,50 +1262,65 @@ export async function runAnalysis(
       parsed.position_key = positionKey;
       parsed.previous_actions = priorScans.map((p) => ({ action: p.action, at: p.at }));
 
-      const { data: mgmtRow, error: mgmtErr } = await supabaseAdmin
-        .from("trades")
-        .insert({
-          user_id: ctx.userId,
-          market: data.market,
-          pair: data.pair,
-          timeframe: data.timeframe,
-          trade_type: data.trade_type,
-          status: "OPEN",
-          shared: false,
-          scan_mode: "management",
+      const mgmtTradeRow = {
+        user_id: ctx.userId,
+        market: data.market,
+        pair: data.pair,
+        timeframe: data.timeframe,
+        trade_type: data.trade_type,
+        status: "OPEN",
+        shared: false,
+        scan_mode: "management",
+        scanned_at: scannedAt,
+        scan_duration_ms: Date.now() - scanStarted,
+        scan_audit: {
+          account_type,
+          active_model: parsed.active_model ?? null,
+          prompt_version: promptVersion,
+          scan_job_id: ctx.scanJobId ?? null,
+          ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
+          reminder_sources: buildReminderSourceSnapshot(parsed, "trade_management"),
+        },
+        position_key: positionKey,
+        open_position: { ...position, positions } as any,
+        detected_position: positions as any,
+        direction: position.direction === "Sell" ? "short" : "long",
+        entry: typeof position.entry === "number" ? position.entry : null,
+        sl: typeof position.sl === "number" ? position.sl : null,
+        tp: typeof position.tp === "number" ? position.tp : null,
+        confidence_pct: typeof parsed.confidence_pct === "number" ? parsed.confidence_pct : null,
+        risk_assessment: parsed.risk_assessment ?? null,
+        management_action: parsed.recommended_action,
+        management_new_sl: parsed.new_sl,
+        management_reasoning: parsed.management_reasoning ?? null,
+        management_invalidation: parsed.invalidation_level ?? null,
+        management_next_check: parsed.next_check_trigger ?? null,
+        image_url: data.image_path ?? null,
+      };
+      const persistedMgmt = await persistCompletedTradeAtomically({
+        supabaseAdmin,
+        jobId: ctx.scanJobId ?? null,
+        chargeId,
+        userId: ctx.userId,
+        executionToken: ctx.executionToken ?? null,
+        tradeRow: mgmtTradeRow,
+        jobResult: parsed,
+      });
+      tradePersisted = true;
+      if (ctx.onAnalysisPersisted) {
+        await ctx.onAnalysisPersisted({
+          trade_id: persistedMgmt.tradeId,
+          result: parsed,
           scanned_at: scannedAt,
-          scan_duration_ms: Date.now() - scanStarted,
-          scan_audit: {
-            account_type,
-            active_model: parsed.active_model ?? null,
-            prompt_version: promptVersion,
-            scan_job_id: ctx.scanJobId ?? null,
-            reminder_sources: buildReminderSourceSnapshot(parsed, "trade_management"),
-          },
-          position_key: positionKey,
-          open_position: { ...position, positions } as any,
-          detected_position: (positions as any),
-          direction: position.direction === "Sell" ? "short" : "long",
-          entry: typeof position.entry === "number" ? position.entry : null,
-          sl: typeof position.sl === "number" ? position.sl : null,
-          tp: typeof position.tp === "number" ? position.tp : null,
-          confidence_pct: typeof parsed.confidence_pct === "number" ? parsed.confidence_pct : null,
-          risk_assessment: parsed.risk_assessment ?? null,
-          management_action: parsed.recommended_action,
-          management_new_sl: parsed.new_sl,
-          management_reasoning: parsed.management_reasoning ?? null,
-          management_invalidation: parsed.invalidation_level ?? null,
-          management_next_check: parsed.next_check_trigger ?? null,
-          image_url: data.image_path ?? null,
-        })
-        .select("id")
-        .single();
-      if (mgmtErr) throw mgmtErr;
-      {
+        });
+      }
+      try {
         const { settleReferralAfterScan } = await import("@/lib/referral.server");
         await settleReferralAfterScan(ctx.userId);
+      } catch {
+        // Non-critical referral settlement must never fail a persisted scan.
       }
-      return { trade_id: mgmtRow.id as string, result: parsed, scanned_at: scannedAt };
+      return { trade_id: persistedMgmt.tradeId, result: parsed, scanned_at: scannedAt };
     }
 
     // Deterministic lot-size math — computed in code, not taken from the AI's own recommendation.
@@ -1210,89 +1461,95 @@ export async function runAnalysis(
             : { ...existing, risk_profile: riskFlags };
     }
 
-    // Persist trade row via service_role so authoritative TP targets and scan_audit remain protected from client INSERT tampering.
-    const { data: inserted, error: insertErr } = await supabaseAdmin
-      .from("trades")
-      .insert({
-        user_id: ctx.userId,
-        market: data.market,
-        pair: normalizePair(data.pair) || data.pair.trim().toUpperCase(),
-        timeframe: data.timeframe,
-        trade_type: data.trade_type,
-        status: "graded",
-        scanned_at: scannedAt,
-        scan_duration_ms: Date.now() - scanStarted,
-        scan_audit: {
-          account_type, active_model: parsed.active_model ?? null, prompt_version: promptVersion,
-          kill_zone: (parsed as any).kill_zone ?? (parsed as any).killzone ?? data.session_context ?? null,
-          entry_order_type: parsed.entry_order_type ?? parsed.pending_order_type ?? null,
-          entry_zone_low: parsed.entry_zone_low ?? parsed.entry ?? parsed.pending_entry ?? null,
-          entry_zone_high: parsed.entry_zone_high ?? parsed.entry ?? parsed.pending_entry ?? null,
-          tp1: parsed.tp1 ?? null, tp2: parsed.tp2 ?? parsed.take_profit ?? parsed.pending_take_profit ?? null, tp3: parsed.tp3 ?? null,
-          safety_check_reason: safetyReason, safety_original_reason: originalSafetyReason,
-          retry_used: safetyRetryUsed, safety_downgraded: safetyDowngraded,
-          reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
-          scan_job_id: ctx.scanJobId ?? null,
-          reminder_sources: buildReminderSourceSnapshot(parsed, isBinary ? "binary" : "entry"),
-        },
-        shared: false,
-        entry: typeof parsed.entry === "number" ? parsed.entry : null,
-        sl: typeof parsed.stop_loss === "number" ? parsed.stop_loss : null,
-        tp: typeof parsed.take_profit === "number" ? parsed.take_profit : null,
-        tp1: typeof parsed.tp1 === "number" ? parsed.tp1 : null,
-        tp2:
-          typeof parsed.tp2 === "number"
-            ? parsed.tp2
-            : typeof parsed.take_profit === "number"
-              ? parsed.take_profit
-              : typeof parsed.pending_take_profit === "number"
-                ? parsed.pending_take_profit
-                : null,
-        tp3: typeof parsed.tp3 === "number" ? parsed.tp3 : null,
-        pending_order_type: parsed.pending_order_type ?? null,
-        pending_entry: parsed.pending_entry ?? null,
-        pending_sl: parsed.pending_stop_loss ?? null,
-        pending_tp: parsed.pending_take_profit ?? null,
-        pending_lot_size: parsed.pending_lot_size ?? null,
-        // Direction was never persisted for entry scans, so every shared card
-        // fell back to the column default. Read it from the AI bias, and from
-        // the TP/SL geometry when the bias wording is unusual.
-        direction: (() => {
-          if (isBinary) return parsed.binary_direction === "DOWN" ? "short" : "long";
-          const bias = String(parsed.trade_bias ?? "").toLowerCase();
-          if (/sell|short|bear/.test(bias)) return "short";
-          if (/buy|long|bull/.test(bias)) return "long";
-          const e = parsed.entry, t = parsed.take_profit, s = parsed.stop_loss;
-          if (typeof e === "number" && typeof t === "number") return t < e ? "short" : "long";
-          if (typeof e === "number" && typeof s === "number") return s > e ? "short" : "long";
-          return "long";
-        })(),
-        score: typeof parsed.score === "number" ? Math.round(parsed.score) : null,
-        gates: parsed.gates ?? null,
-        gates_passed: typeof parsed.gates_passed === "number" ? parsed.gates_passed : null,
-        invalidation_triggered: !!parsed.invalidation_triggered,
-        invalidation_reason: parsed.invalidation_reason ?? null,
-        confidence_pct: typeof parsed.confidence_pct === "number" ? parsed.confidence_pct : null,
-        trade_bias: parsed.trade_bias ?? null,
-        risk_reward_ratio:
-          typeof parsed.risk_reward_ratio === "number" ? parsed.risk_reward_ratio : null,
-        risk_assessment: parsed.risk_assessment ?? null,
-        prop_firm_notes: account_type === "prop_firm" ? parsed.prop_firm_notes ?? null : null,
-        overall_rationale: parsed.overall_rationale ?? null,
-        flags: (parsed.flags ?? null) as any,
-        image_url: data.image_path ?? null,
-        // Kept for pending setups so the posted card can extend its validity
-        // window when the scan implies a longer natural recheck horizon.
-        management_next_check:
-          typeof (parsed as any).next_check_trigger === "string"
-            ? (parsed as any).next_check_trigger
-            : null,
-      })
-      .select("id")
-      .single();
-    if (insertErr) throw insertErr;
+    const tradeRow = {
+      user_id: ctx.userId,
+      market: data.market,
+      pair: normalizePair(data.pair) || data.pair.trim().toUpperCase(),
+      timeframe: data.timeframe,
+      trade_type: data.trade_type,
+      status: "graded",
+      scanned_at: scannedAt,
+      scan_duration_ms: Date.now() - scanStarted,
+      scan_audit: {
+        account_type,
+        active_model: parsed.active_model ?? null,
+        prompt_version: promptVersion,
+        kill_zone: (parsed as any).kill_zone ?? (parsed as any).killzone ?? data.session_context ?? null,
+        entry_order_type: parsed.entry_order_type ?? parsed.pending_order_type ?? null,
+        entry_zone_low: parsed.entry_zone_low ?? parsed.entry ?? parsed.pending_entry ?? null,
+        entry_zone_high: parsed.entry_zone_high ?? parsed.entry ?? parsed.pending_entry ?? null,
+        tp1: parsed.tp1 ?? null,
+        tp2: parsed.tp2 ?? parsed.take_profit ?? parsed.pending_take_profit ?? null,
+        tp3: parsed.tp3 ?? null,
+        safety_check_reason: safetyReason,
+        safety_original_reason: originalSafetyReason,
+        retry_used: safetyRetryUsed,
+        safety_downgraded: safetyDowngraded,
+        reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
+        scan_job_id: ctx.scanJobId ?? null,
+        ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
+        reminder_sources: buildReminderSourceSnapshot(parsed, isBinary ? "binary" : "entry"),
+      },
+      shared: false,
+      entry: typeof parsed.entry === "number" ? parsed.entry : null,
+      sl: typeof parsed.stop_loss === "number" ? parsed.stop_loss : null,
+      tp: typeof parsed.take_profit === "number" ? parsed.take_profit : null,
+      tp1: typeof parsed.tp1 === "number" ? parsed.tp1 : null,
+      tp2:
+        typeof parsed.tp2 === "number"
+          ? parsed.tp2
+          : typeof parsed.take_profit === "number"
+            ? parsed.take_profit
+            : typeof parsed.pending_take_profit === "number"
+              ? parsed.pending_take_profit
+              : null,
+      tp3: typeof parsed.tp3 === "number" ? parsed.tp3 : null,
+      pending_order_type: parsed.pending_order_type ?? null,
+      pending_entry: parsed.pending_entry ?? null,
+      pending_sl: parsed.pending_stop_loss ?? null,
+      pending_tp: parsed.pending_take_profit ?? null,
+      pending_lot_size: parsed.pending_lot_size ?? null,
+      direction: (() => {
+        if (isBinary) return parsed.binary_direction === "DOWN" ? "short" : "long";
+        const bias = String(parsed.trade_bias ?? "").toLowerCase();
+        if (/sell|short|bear/.test(bias)) return "short";
+        if (/buy|long|bull/.test(bias)) return "long";
+        const e = parsed.entry, t = parsed.take_profit, s = parsed.stop_loss;
+        if (typeof e === "number" && typeof t === "number") return t < e ? "short" : "long";
+        if (typeof e === "number" && typeof s === "number") return s > e ? "short" : "long";
+        return "long";
+      })(),
+      score: typeof parsed.score === "number" ? Math.round(parsed.score) : null,
+      gates: parsed.gates ?? null,
+      gates_passed: typeof parsed.gates_passed === "number" ? parsed.gates_passed : null,
+      invalidation_triggered: !!parsed.invalidation_triggered,
+      invalidation_reason: parsed.invalidation_reason ?? null,
+      confidence_pct: typeof parsed.confidence_pct === "number" ? parsed.confidence_pct : null,
+      trade_bias: parsed.trade_bias ?? null,
+      risk_reward_ratio:
+        typeof parsed.risk_reward_ratio === "number" ? parsed.risk_reward_ratio : null,
+      risk_assessment: parsed.risk_assessment ?? null,
+      prop_firm_notes: account_type === "prop_firm" ? parsed.prop_firm_notes ?? null : null,
+      overall_rationale: parsed.overall_rationale ?? null,
+      flags: (parsed.flags ?? null) as any,
+      image_url: data.image_path ?? null,
+      management_next_check:
+        typeof (parsed as any).next_check_trigger === "string"
+          ? (parsed as any).next_check_trigger
+          : null,
+    };
 
-    const tradeId = inserted.id as string;
+    const persistedEntry = await persistCompletedTradeAtomically({
+      supabaseAdmin,
+      jobId: ctx.scanJobId ?? null,
+      chargeId,
+      userId: ctx.userId,
+      executionToken: ctx.executionToken ?? null,
+      tradeRow,
+      jobResult: parsed,
+    });
+    tradePersisted = true;
+    const tradeId = persistedEntry.tradeId;
 
     // Remember this call so the next scan on the same pair can ask the user
     // how it played out (and feed that back to the model).
@@ -1403,11 +1660,26 @@ export async function runAnalysis(
     }
 
     {
-      // First completed scan releases any pending referral reward.
-      const { settleReferralAfterScan } = await import("@/lib/referral.server");
-      await settleReferralAfterScan(ctx.userId);
+      try {
+        // First completed scan releases any pending referral reward.
+        const { settleReferralAfterScan } = await import("@/lib/referral.server");
+        await settleReferralAfterScan(ctx.userId);
+      } catch {
+        // Non-critical referral settlement must never trigger scan failure.
+      }
     }
     return { trade_id: tradeId, result: parsed, scanned_at: scannedAt };
+    } catch (postDebitErr: any) {
+      if (tradePersisted) {
+        throw postDebitErr;
+      }
+      const msg = typeof postDebitErr?.message === "string" ? postDebitErr.message : "analysis_failed";
+      if (!FENCING_ABORT_CODES.has(msg) && postDebitErr?.refundConfirmed === undefined) {
+        const ref = await refund(`Scan failed (${msg})`, msg);
+        Object.assign(postDebitErr, ref);
+      }
+      throw postDebitErr;
+    }
 }
 
 /**
@@ -1534,6 +1806,16 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
   if (claimErr) throw claimErr;
   if (claimed !== true) return { status: "queued" as const };
 
+  const { data: claimedRow, error: tokErr } = await ctx.supabase
+    .from("scan_jobs")
+    .select("execution_token")
+    .eq("id", jobId)
+    .maybeSingle();
+  const executionToken =
+    tokErr && (tokErr.code === "42703" || /execution_token|schema cache/i.test(tokErr.message ?? ""))
+      ? null
+      : ((claimedRow?.execution_token as string | null) ?? null);
+
   type PersistedScanResult = { result: any; trade_id: string; scanned_at: string };
   let persistedDone = false;
   let persistedOut: PersistedScanResult | null = null;
@@ -1590,6 +1872,7 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
       {
         ...ctx,
         scanJobId: jobId,
+        executionToken,
         onAnalysisPersisted: async (saved) => {
           const marked = await finish("done", saved.result as any, saved.trade_id, null);
           if (marked) {
@@ -1626,6 +1909,43 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
       return { status: "done" as const, result: null, trade_id: null, scanned_at: null };
     }
     const code = typeof err?.message === "string" ? err.message : "analysis_failed";
+    if (FENCING_ABORT_CODES.has(code)) {
+      const { recoverScanJobWithAdmin } = await import("@/lib/scan-recovery.server");
+      const recovered = await recoverScanJobWithAdmin(job, ctx.userId);
+      if (recovered.recovered && recovered.status === "done") {
+        return {
+          status: "done" as const,
+          result: recovered.result,
+          trade_id: recovered.trade_id,
+          scanned_at: recovered.scanned_at,
+        };
+      }
+      return {
+        status: "error" as const,
+        error_code: "timeout",
+        refund_confirmed: code === "job_already_refunded" || code === "charge_already_refunded",
+        refund_status: code === "job_already_refunded" || code === "charge_already_refunded" ? "refunded" : null,
+      };
+    }
+
+    let refundConfirmed = Boolean(err?.refundConfirmed);
+    let refundStatus: string | null = (err?.refundStatus as string | null) ?? null;
+    if (err?.refundConfirmed === undefined) {
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const ref = await refundScanCharge({
+        supabaseAdmin,
+        jobId,
+        chargeId: null,
+        userId: ctx.userId,
+        cost: 0,
+        usedFreeScan: false,
+        reason: `Scan failed (${code})`,
+        errorCode: code,
+      });
+      refundConfirmed = ref.refundConfirmed;
+      refundStatus = ref.refundStatus;
+    }
+
     await finish("error", null, null, code);
     // Only bin the upload when a retry could never help. Deleting it after a
     // transient upstream failure is what turned a single "Analysis failed"
@@ -1640,6 +1960,11 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
         // cleanup is best-effort; the 5-minute sweep catches leftovers
       }
     }
-    return { status: "error" as const, error_code: code };
+    return {
+      status: "error" as const,
+      error_code: code,
+      refund_confirmed: refundConfirmed,
+      refund_status: refundStatus,
+    };
   }
 }
