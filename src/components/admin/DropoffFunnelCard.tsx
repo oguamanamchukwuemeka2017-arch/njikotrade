@@ -27,19 +27,21 @@ export function DropoffFunnelCard() {
   const steps = data
     ? [
         { k: "Registered", v: data.registered },
-        { k: "Tried demo / first scan", v: data.tried },
+        { k: "Tried scan / legacy demo", v: data.tried },
         { k: "2+ scans", v: data.two_plus },
         { k: "Visited pricing", v: data.visited_pricing },
-        { k: "Paid", v: data.paid },
+        { k: "Legacy top-up paid", v: data.paid },
       ]
     : [];
   const pct = (n: number) => (data && data.registered > 0 ? Math.round((n / data.registered) * 100) : 0);
 
   return (
     <div className="rounded-2xl border border-border/60 bg-card p-4">
-      <div className="text-sm font-bold">Drop-off funnel</div>
+      <div className="text-sm font-bold">Drop-off funnel (Legacy top-up conversion)</div>
       <div className="text-[11px] text-muted-foreground">
-        Where users leave, from sign-up to first payment. Pricing visits are tracked from today onward.
+        Incomplete legacy metric: counts <code className="font-mono">topup</code> credit packs only and excludes
+        subscription purchases until Phase 9C updates the underlying queries (“Tried” includes legacy{" "}
+        <code className="font-mono">demo_scan</code> events).
       </div>
       {isLoading || !data ? (
         <div className="mt-3 flex h-10 items-center justify-center text-muted-foreground">

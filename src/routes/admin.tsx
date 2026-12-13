@@ -2,17 +2,17 @@ import { PaymentMethodsCard } from "@/components/admin/PaymentMethodsCard";
 import { ScanAuditPanel } from "@/components/admin/ScanAuditPanel";
 import { ScanStatsPanel } from "@/components/admin/ScanStatsPanel";
 import { DropoffFunnelCard } from "@/components/admin/DropoffFunnelCard";
+import { OnboardingFunnelCard } from "@/components/admin/OnboardingFunnelCard";
+import { MinStopCard } from "@/components/admin/MinStopCard";
+import { UnresolvedTradesCard } from "@/components/admin/UnresolvedTradesCard";
+import { AdminNavShell, ADMIN_SECTIONS, type AdminSectionId } from "@/components/admin/AdminNavShell";
+import { SecuritySettingsSection } from "@/components/admin/SecuritySettingsSection";
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  Activity, Users, LineChart as LineChartIcon, Server, Brain, Settings as SettingsIcon,
-  ArrowLeft, Search, Check, X, RotateCw, ShieldOff, Lock, Plus, Pencil, Loader2, Eye, EyeOff, Trash2,
-  GraduationCap, Coins, Share2, Banknote, PieChart,
+  Server, Search, Check, X, RotateCw, ShieldOff, Lock, Plus, Pencil, Loader2, Eye, EyeOff, Trash2,
 } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+import { AdminActionConfirmDialog } from "@/components/admin/AdminConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -22,6 +22,8 @@ import { useSession } from "@/lib/session";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { expiresAt } from "@/lib/expiry";
+import { usePaymentFlags } from "@/lib/payment-flags";
+import { resolveTradeOutcomeDisplay } from "@/lib/trade-outcomes";
 import { FieldMapCard } from "@/components/admin/FieldMapCard";
 import { VideoLibraryCard } from "@/components/admin/VideoLibraryCard";
 import { MonetizationCard } from "@/components/admin/MonetizationCard";
@@ -44,24 +46,10 @@ export const Route = createFileRoute("/admin")({
   component: Admin,
 });
 
-const tabs = [
-  { k: "Metrics", icon: Activity },
-  { k: "Users", icon: Users },
-  { k: "Trades", icon: LineChartIcon },
-  { k: "Scan stats", icon: PieChart },
-  { k: "Provider", icon: Server },
-  { k: "AI", icon: Brain },
-  { k: "Videos", icon: GraduationCap },
-  { k: "Money", icon: Coins },
-  { k: "Payouts", icon: Banknote },
-  { k: "Community", icon: Share2 },
-  { k: "Settings", icon: SettingsIcon },
-] as const;
-
-type TabKey = (typeof tabs)[number]["k"];
+export { ADMIN_SECTIONS, type AdminSectionId };
 
 function Admin() {
-  const [tab, setTab] = useState<TabKey>("Metrics");
+  const [section, setSection] = useState<AdminSectionId>("overview");
   const session = useSession();
   const uid = session?.user.id;
   const isAdminQ = useQuery({
@@ -85,60 +73,72 @@ function Admin() {
     return <Gate title="Access denied" body="Your account does not have the admin role." />;
   }
 
-  return <AdminPinGate uid={uid}>{renderAdminBody(tab, setTab)}</AdminPinGate>;
+  return <AdminPinGate uid={uid}>{renderAdminBody(section, setSection)}</AdminPinGate>;
 }
 
-function renderAdminBody(tab: TabKey, setTab: (t: TabKey) => void) {
+export function AdminSectionContent({ section }: { section: AdminSectionId }) {
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <div className="mx-auto w-full max-w-md px-4 pb-16">
-        <header className="sticky top-0 z-20 -mx-4 flex items-center gap-3 border-b border-border/60 bg-background/90 px-4 py-3 backdrop-blur">
-          <Link to="/" className="grid h-9 w-9 place-items-center rounded-full border border-border/60 bg-card">
-            <ArrowLeft className="h-4 w-4" />
-          </Link>
-          <div className="min-w-0">
-            <div className="truncate text-sm font-black">Admin panel</div>
-            <div className="truncate text-[10px] uppercase tracking-widest text-muted-foreground">Ops & moderation</div>
-          </div>
-          <span className="ml-auto rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-[10px] font-bold text-primary">ADMIN</span>
-        </header>
-
-        <nav className="mt-4 -mx-4 flex gap-2 overflow-x-auto px-4">
-          {tabs.map((t) => {
-            const Icon = t.icon;
-            const active = tab === t.k;
-            return (
-              <button
-                key={t.k}
-                onClick={() => setTab(t.k)}
-                className={cn(
-                  "flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold",
-                  active
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : "border-border/60 bg-card text-muted-foreground",
-                )}
-              >
-                <Icon className="h-3.5 w-3.5" /> {t.k}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="mt-4">
-          {tab === "Metrics" && <Metrics />}
-          {tab === "Users" && <UsersTab />}
-          {tab === "Trades" && <TradesTab />}
-          {tab === "Scan stats" && <ScanStatsPanel />}
-          {tab === "Provider" && <Provider />}
-          {tab === "AI" && <AiTab />}
-          {tab === "Videos" && <VideoLibraryCard />}
-          {tab === "Money" && <MonetizationCard />}
-          {tab === "Payouts" && <PayoutsCard />}
-          {tab === "Community" && <CommunityLinksCard />}
-          {tab === "Settings" && <SettingsTab />}
+    <>
+      {section === "overview" && <Metrics />}
+      {section === "customers" && <UsersTab showMakeAdmin={false} />}
+      {section === "finance" && (
+        <div className="space-y-4">
+          <PaymentMethodsCard />
+          <CreatorRevenueShareCard />
+          <PayoutsCard />
         </div>
-      </div>
-    </div>
+      )}
+      {section === "growth" && (
+        <div className="space-y-4">
+          <DropoffFunnelCard />
+          <OnboardingFunnelCard />
+        </div>
+      )}
+      {section === "ai-trading" && (
+        <div className="space-y-4">
+          <ScanStatsPanel />
+          <ScanAuditPanel />
+          <MinStopCard />
+          <FieldMapCard />
+          <AiTab />
+        </div>
+      )}
+      {section === "community" && (
+        <div className="space-y-4">
+          <TradesTab />
+          <UnresolvedTradesCard />
+          <CommunityLinksCard />
+          <div className="space-y-2">
+            <div className="px-1 text-xs font-bold uppercase tracking-widest text-muted-foreground">
+              Follow &amp; Earn links
+            </div>
+            <SocialLinksCard />
+          </div>
+        </div>
+      )}
+      {section === "academy" && <VideoLibraryCard />}
+      {section === "monetization" && <MonetizationCard />}
+      {section === "integrations" && (
+        <div className="space-y-4">
+          <Provider />
+          <ProviderConfigCard provider="korapay" label="Korapay" />
+          <ProviderConfigCard provider="paystack" label="Paystack" />
+          <BlockBeeConfigCard />
+          <CryptoConfigCard />
+          <GeminiKeyCard />
+        </div>
+      )}
+      {section === "system-health" && <StorageUsageCard />}
+      {section === "security" && <SecuritySettingsSection />}
+    </>
+  );
+}
+
+export function renderAdminBody(section: AdminSectionId, setSection: (s: AdminSectionId) => void) {
+  return (
+    <AdminNavShell activeSection={section} onSelectSection={setSection}>
+      <AdminSectionContent section={section} />
+    </AdminNavShell>
   );
 }
 
@@ -370,9 +370,9 @@ function StorageUsageCard() {
         />
       </div>
       <p className="mt-3 text-[11px] text-muted-foreground">
-        Raw scan screenshots are deleted automatically 5 minutes after the result, immediately on a failed
-        scan, and a daily sweep removes anything older than 24 hours. Images on trades shared to the feed are
-        never deleted.
+        Failed scan uploads are deleted inline during failed scan handling. Automated scheduled cleanup sweeps
+        (5-minute and 24-hour cron sweeps) are not currently active on Cloudflare Cron; shared community trade images
+        are excluded from deletion.
       </p>
     </div>
   );
@@ -407,20 +407,28 @@ function Metrics() {
     <div className="space-y-3">
       <div className="grid grid-cols-2 gap-2">
         <Stat k="Total users" v={m ? fmt(m.users) : "…"} />
-        <Stat k="Credits purchased" v={m ? fmt(m.creditsPurchased) : "…"} />
+        <Stat
+          k="Legacy top-up credits (CR)"
+          v={m ? `${fmt(m.creditsPurchased)} CR` : "…"}
+          sub="Incomplete legacy metric (excludes subscriptions until Phase 9C)"
+        />
         <Stat k="Trades logged" v={m ? fmt(m.trades) : "…"} />
         <Stat k="Shared to feed" v={m ? fmt(m.shared) : "…"} sub={m && m.trades > 0 ? `${Math.round((m.shared / m.trades) * 100)}% share rate` : undefined} />
       </div>
-      <DropoffFunnelCard />
-      <ScanAuditPanel />
-      <StorageUsageCard />
       <div className="rounded-2xl border border-border/60 bg-card p-4">
         <div className="text-sm font-bold">Top creators</div>
+        <div className="mt-0.5 text-[11px] text-muted-foreground">
+          Anomalous historical ROI values require investigation (sensitive to legacy risk-per-trade settings); stored
+          profile stats are shown unchanged.
+        </div>
         {!m || m.top.length === 0 ? (
           <div className="mt-3 text-xs text-muted-foreground">No creators yet.</div>
         ) : (
           <div className="mt-3 space-y-2">
-            {m.top.map((t, i) => (
+            {m.top.map((t, i) => {
+              const roiVal = Number(t.roi ?? 0);
+              const isAnomalousRoi = Math.abs(roiVal) >= 500;
+              return (
               <div key={t.id} className="grid grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-3">
                 <div className="grid h-6 w-6 place-items-center rounded-full bg-secondary text-[11px] font-black">{i + 1}</div>
                 {t.avatar_url ? (
@@ -428,10 +436,20 @@ function Metrics() {
                 ) : (
                   <div className="h-8 w-8 rounded-full border border-border/60 bg-secondary" />
                 )}
-                <div className="min-w-0 truncate text-sm font-semibold">@{t.handle}</div>
-                <div className="text-xs font-bold text-primary">{Number(t.roi ?? 0).toFixed(1)}%</div>
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold">@{t.handle}</div>
+                  {isAnomalousRoi && (
+                    <span className="inline-block rounded-full border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[9px] font-bold text-warning">
+                      Anomalous ROI · review
+                    </span>
+                  )}
+                </div>
+                <div className={cn("text-xs font-bold", isAnomalousRoi ? "text-warning" : "text-primary")}>
+                  {roiVal.toFixed(1)}%
+                </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -439,9 +457,16 @@ function Metrics() {
   );
 }
 
-function UsersTab() {
+type PendingUserAction =
+  | { kind: "adjust"; user_id: string; handle: string; delta: 100 | -100 }
+  | { kind: "reset_free_scans"; user_id: string; handle: string }
+  | { kind: "make_admin"; user_id: string; handle: string };
+
+export function UsersTab({ showMakeAdmin = true }: { showMakeAdmin?: boolean } = {}) {
   const qc = useQueryClient();
   const [q, setQ] = useState("");
+  const [pendingAction, setPendingAction] = useState<PendingUserAction | null>(null);
+  const inFlightRef = useRef(false);
   const usersQ = useQuery({
     queryKey: ["admin", "users", q],
     queryFn: async () => {
@@ -450,6 +475,10 @@ function UsersTab() {
       return (data as any[]) ?? [];
     },
   });
+  const finishAction = () => {
+    inFlightRef.current = false;
+    setPendingAction(null);
+  };
   const adjust = useMutation({
     mutationFn: async (vars: { user_id: string; delta: number }) => {
       const { error } = await supabase.rpc("adjust_credits", {
@@ -459,6 +488,7 @@ function UsersTab() {
     },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin", "users"] }); toast.success("Balance updated"); },
     onError: (e: Error) => toast.error(e.message),
+    onSettled: finishAction,
   });
   const resetFreeScans = useMutation({
     mutationFn: async (user_id: string) => {
@@ -467,6 +497,7 @@ function UsersTab() {
     },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin", "users"] }); toast.success("3 free scans granted"); },
     onError: (e: Error) => toast.error(e.message),
+    onSettled: finishAction,
   });
   const makeAdmin = useMutation({
     mutationFn: async (user_id: string) => {
@@ -475,7 +506,20 @@ function UsersTab() {
     },
     onSuccess: () => toast.success("Admin role granted"),
     onError: (e: Error) => toast.error(e.message),
+    onSettled: finishAction,
   });
+  const actionBusy = adjust.isPending || resetFreeScans.isPending || makeAdmin.isPending;
+  const confirmUserAction = () => {
+    if (!pendingAction || inFlightRef.current || actionBusy) return;
+    inFlightRef.current = true;
+    if (pendingAction.kind === "adjust") {
+      adjust.mutate({ user_id: pendingAction.user_id, delta: pendingAction.delta });
+    } else if (pendingAction.kind === "reset_free_scans") {
+      resetFreeScans.mutate(pendingAction.user_id);
+    } else {
+      makeAdmin.mutate(pendingAction.user_id);
+    }
+  };
   // Posting access and payout approval are deliberately separate switches.
   const setFlags = useMutation({
     mutationFn: async (vars: { user_id: string; creator?: boolean; payout?: boolean }) => {
@@ -576,39 +620,148 @@ function UsersTab() {
               </div>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
-              <Button variant="neon" size="sm" className="rounded-full" disabled={adjust.isPending}
-                onClick={() => adjust.mutate({ user_id: u.id, delta: 100 })}>+ 100 CR</Button>
-              <Button variant="secondary" size="sm" className="rounded-full" disabled={adjust.isPending}
-                onClick={() => adjust.mutate({ user_id: u.id, delta: -100 })}>− 100 CR</Button>
-              <Button variant="outline" size="sm" className="rounded-full" disabled={resetFreeScans.isPending}
-                onClick={() => resetFreeScans.mutate(u.id)}>Reset 3 Free Scans</Button>
-              <Button variant="outline" size="sm" className="rounded-full" disabled={makeAdmin.isPending}
-                onClick={() => makeAdmin.mutate(u.id)}>Make admin</Button>
+              <Button variant="neon" size="sm" className="rounded-full" disabled={actionBusy}
+                onClick={() => !actionBusy && setPendingAction({ kind: "adjust", user_id: u.id, handle: u.handle, delta: 100 })}>+ 100 CR</Button>
+              <Button variant="secondary" size="sm" className="rounded-full" disabled={actionBusy}
+                onClick={() => !actionBusy && setPendingAction({ kind: "adjust", user_id: u.id, handle: u.handle, delta: -100 })}>− 100 CR</Button>
+              <Button variant="outline" size="sm" className="rounded-full" disabled={actionBusy}
+                onClick={() => !actionBusy && setPendingAction({ kind: "reset_free_scans", user_id: u.id, handle: u.handle })}>Reset 3 Free Scans</Button>
+              {showMakeAdmin && (
+                <Button variant="outline" size="sm" className="rounded-full" disabled={actionBusy}
+                  onClick={() => !actionBusy && setPendingAction({ kind: "make_admin", user_id: u.id, handle: u.handle })}>Make admin</Button>
+              )}
 
             </div>
           </div>
         ))}
       </div>
+      <AdminActionConfirmDialog
+        open={pendingAction !== null}
+        onOpenChange={(open) => {
+          if (!open && !inFlightRef.current && !actionBusy) setPendingAction(null);
+        }}
+        title={
+          pendingAction?.kind === "adjust"
+            ? pendingAction.delta > 0
+              ? "Add 100 credits?"
+              : "Remove 100 credits?"
+            : pendingAction?.kind === "reset_free_scans"
+              ? "Reset three free scans?"
+              : "Grant admin role?"
+        }
+        targetLabel={pendingAction ? `@${pendingAction.handle} (${pendingAction.user_id})` : undefined}
+        actionDescription={
+          pendingAction?.kind === "adjust"
+            ? pendingAction.delta > 0
+              ? "Credits this user's balance by +100 CR via adjust_credits."
+              : "Deducts 100 CR from this user's balance via adjust_credits."
+            : pendingAction?.kind === "reset_free_scans"
+              ? "Resets this user's onboarding free scan allowance to 3 scans via admin_reset_free_scans."
+              : "Grants full admin privileges to this account via grant_admin_role."
+        }
+        confirmLabel={
+          pendingAction?.kind === "adjust"
+            ? pendingAction.delta > 0
+              ? "Add 100 CR"
+              : "Remove 100 CR"
+            : pendingAction?.kind === "reset_free_scans"
+              ? "Reset 3 Free Scans"
+              : "Grant admin role"
+        }
+        destructive={
+          pendingAction?.kind === "make_admin" ||
+          (pendingAction?.kind === "adjust" && pendingAction.delta < 0)
+        }
+        pending={actionBusy}
+        onConfirm={confirmUserAction}
+      />
     </div>
   );
 }
 
-function TradesTab() {
+export type AdminTradeFilter = "All" | "OPEN" | "PENDING" | "WIN" | "LOSS" | "BE" | "VOID";
+
+export type AdminModerationTradeRow = {
+  id: string;
+  user_id: string;
+  market: string;
+  pair: string;
+  timeframe: string;
+  trade_type: string;
+  status: string;
+  score: number | null;
+  created_at: string;
+  shared: boolean;
+  settled_at: string | null;
+  execution_state?: string | null;
+  user_outcome?: string | null;
+  outcome_target?: string | null;
+  outcome_provenance?: string | null;
+  settlement_verified?: boolean | null;
+  verification_method?: string | null;
+};
+
+export function filterAdminTrades<T extends AdminModerationTradeRow>(
+  rows: T[],
+  filter: AdminTradeFilter,
+): T[] {
+  if (filter === "All") return rows;
+  return rows.filter((t) => {
+    const display = resolveTradeOutcomeDisplay(t);
+    const statusUpper = String(t.status ?? "").toUpperCase();
+    if (filter === "WIN" || filter === "LOSS" || filter === "BE" || filter === "VOID") {
+      return display.isFinal && display.badgeKey === filter;
+    }
+    if (filter === "OPEN") {
+      return (
+        !display.isFinal &&
+        (statusUpper === "OPEN" ||
+          display.executionState === "IN_TRADE" ||
+          (String(t.execution_state ?? "").toUpperCase() === "OPEN" && statusUpper !== "PENDING"))
+      );
+    }
+    return !display.isFinal && statusUpper === "PENDING" && display.executionState !== "IN_TRADE";
+  });
+}
+
+type PendingTradeOverride = {
+  id: string;
+  pair: string;
+  timeframe: string;
+  currentStatus: string;
+  nextStatus: "WIN" | "LOSS" | "VOID" | "PENDING";
+};
+
+export function TradesTab() {
   const qc = useQueryClient();
-  const [filter, setFilter] = useState<"All" | "WIN" | "LOSS" | "VOID" | "PENDING">("All");
-  const filters: { label: string; k: typeof filter }[] = [
-    { label: "All", k: "All" }, { label: "Won", k: "WIN" }, { label: "Lost", k: "LOSS" }, { label: "Void", k: "VOID" }, { label: "Pending", k: "PENDING" },
+  const [filter, setFilter] = useState<AdminTradeFilter>("All");
+  const [pendingOverride, setPendingOverride] = useState<PendingTradeOverride | null>(null);
+  const inFlightRef = useRef(false);
+  const filters: { label: string; k: AdminTradeFilter }[] = [
+    { label: "All", k: "All" },
+    { label: "OPEN", k: "OPEN" },
+    { label: "PENDING", k: "PENDING" },
+    { label: "WIN", k: "WIN" },
+    { label: "LOSS", k: "LOSS" },
+    { label: "BE", k: "BE" },
+    { label: "VOID", k: "VOID" },
   ];
   const tradesQ = useQuery({
     queryKey: ["admin", "trades", filter],
     queryFn: async () => {
       let q = supabase.from("trades")
-        .select("id,user_id,market,pair,timeframe,trade_type,status,score,created_at,shared,settled_at")
+        .select("id,user_id,market,pair,timeframe,trade_type,status,score,created_at,shared,settled_at,execution_state,user_outcome,outcome_target,outcome_provenance,settlement_verified,verification_method")
         .order("created_at", { ascending: false }).limit(50);
-      if (filter !== "All") q = q.eq("status", filter);
+      if (filter === "WIN" || filter === "LOSS" || filter === "BE" || filter === "VOID") {
+        q = q.or(`status.eq.${filter},user_outcome.eq.${filter}`);
+      } else if (filter === "OPEN") {
+        q = q.or("status.eq.OPEN,execution_state.eq.IN_TRADE");
+      } else if (filter === "PENDING") {
+        q = q.eq("status", "PENDING");
+      }
       const { data, error } = await q;
       if (error) throw error;
-      return data ?? [];
+      return filterAdminTrades((data ?? []) as AdminModerationTradeRow[], filter);
     },
   });
   const setStatus = useMutation({
@@ -618,19 +771,16 @@ function TradesTab() {
     },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin", "trades"] }); toast.success("Status updated"); },
     onError: (e: Error) => toast.error(e.message),
-  });
-  const clearOld = useMutation({
-    mutationFn: async () => {
-      const { data, error } = await supabase.rpc("admin_delete_trades_before_today");
-      if (error) throw error;
-      return (data as number) ?? 0;
+    onSettled: () => {
+      inFlightRef.current = false;
+      setPendingOverride(null);
     },
-    onSuccess: (n) => {
-      qc.invalidateQueries();
-      toast.success(`Deleted ${n} test trade${n === 1 ? "" : "s"}`);
-    },
-    onError: (e: Error) => toast.error(e.message),
   });
+  const confirmTradeOverride = () => {
+    if (!pendingOverride || inFlightRef.current || setStatus.isPending) return;
+    inFlightRef.current = true;
+    setStatus.mutate({ id: pendingOverride.id, status: pendingOverride.nextStatus });
+  };
   return (
     <div>
       <div className="flex flex-wrap items-center gap-2">
@@ -646,35 +796,6 @@ function TradesTab() {
             {f.label}
           </button>
         ))}
-        <AlertDialog>
-          <AlertDialogTrigger asChild>
-            <button
-              disabled={clearOld.isPending}
-              className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-destructive/50 bg-destructive/10 px-3 py-1 text-[11px] font-bold text-destructive disabled:opacity-60"
-            >
-              {clearOld.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-              Clear all test trades
-            </button>
-          </AlertDialogTrigger>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Delete all trades before today?</AlertDialogTitle>
-              <AlertDialogDescription>
-                This permanently deletes every trade created before today, along with their likes,
-                comments, unlocks and alerts. Today's trades are kept. This cannot be undone.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={() => clearOld.mutate()}
-                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              >
-                Yes, delete them
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
       </div>
       <div className="mt-3 space-y-2">
         {tradesQ.isLoading && <div className="text-xs text-muted-foreground">Loading trades…</div>}
@@ -682,14 +803,20 @@ function TradesTab() {
         {(tradesQ.data ?? []).map((t) => {
           const needsSettling =
             !t.settled_at && Date.now() >= expiresAt(t.created_at, t.trade_type, t.timeframe);
+          const display = resolveTradeOutcomeDisplay(t);
+          const executionLabel = t.execution_state ?? display.executionState;
           return (
           <div key={t.id} className={cn(
             "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-2xl border bg-card p-3",
             needsSettling ? "border-warning/60 bg-warning/5" : "border-border/60",
           )}>
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-sm font-bold">{t.pair} <span className="text-[10px] font-normal text-muted-foreground">· {t.status}</span></span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="truncate text-sm font-bold">{t.pair} · {t.timeframe}</span>
+                <span className="rounded-full border border-border/60 bg-secondary px-1.5 py-0.5 text-[9px] font-bold uppercase text-foreground">
+                  {display.badgeLabel}
+                </span>
+                <span className="text-[10px] text-muted-foreground">({t.status})</span>
                 {needsSettling && (
                   <span className="shrink-0 rounded-full border border-warning/50 bg-warning/15 px-1.5 py-0.5 text-[9px] font-bold uppercase text-warning">
                     Expired · unsettled
@@ -697,32 +824,113 @@ function TradesTab() {
                 )}
               </div>
               <div className="truncate text-[11px] text-muted-foreground">{t.trade_type} · {t.market} · score {t.score ?? "—"} · {new Date(t.created_at).toLocaleString()}</div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span
+                  className={cn(
+                    "rounded-full border px-1.5 py-0.5 font-semibold",
+                    display.isVerified
+                      ? "border-success/40 bg-success/10 text-success"
+                      : display.isUserReported
+                        ? "border-warning/40 bg-warning/10 text-warning"
+                        : "border-border/60 bg-secondary text-muted-foreground",
+                  )}
+                >
+                  {display.isVerified
+                    ? "Verified"
+                    : display.isUserReported
+                      ? "Creator-reported"
+                      : "Unsettled"}
+                </span>
+                <span className="rounded-full border border-border/60 bg-background/60 px-1.5 py-0.5 text-muted-foreground">
+                  Execution: {executionLabel}
+                </span>
+                {t.user_outcome && (
+                  <span className="rounded-full border border-border/60 bg-background/60 px-1.5 py-0.5 text-muted-foreground">
+                    Reported: {t.user_outcome}
+                  </span>
+                )}
+                {display.outcomeTarget && (
+                  <span className="rounded-full border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-semibold text-primary">
+                    Target: {display.outcomeTarget}
+                  </span>
+                )}
+                {t.outcome_provenance && (
+                  <span className="rounded-full border border-border/60 bg-background/60 px-1.5 py-0.5 text-muted-foreground">
+                    Provenance: {t.outcome_provenance}
+                  </span>
+                )}
+              </div>
             </div>
             <div className="flex gap-1">
-              <button title="Win" disabled={setStatus.isPending} onClick={() => setStatus.mutate({ id: t.id, status: "WIN" })}
+              <button title="Win" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "WIN" })}
                 className="grid h-8 w-8 place-items-center rounded-full bg-success/15 text-success"><Check className="h-4 w-4" /></button>
-              <button title="Loss" disabled={setStatus.isPending} onClick={() => setStatus.mutate({ id: t.id, status: "LOSS" })}
+              <button title="Loss" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "LOSS" })}
                 className="grid h-8 w-8 place-items-center rounded-full bg-destructive/15 text-destructive"><X className="h-4 w-4" /></button>
-              <button title="Void" disabled={setStatus.isPending} onClick={() => setStatus.mutate({ id: t.id, status: "VOID" })}
+              <button title="Void" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "VOID" })}
                 className="grid h-8 w-8 place-items-center rounded-full bg-muted text-muted-foreground"><RotateCw className="h-4 w-4" /></button>
-              <button title="Pending" disabled={setStatus.isPending} onClick={() => setStatus.mutate({ id: t.id, status: "PENDING" })}
+              <button title="Pending" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "PENDING" })}
                 className="grid h-8 w-8 place-items-center rounded-full bg-secondary text-secondary-foreground text-[10px] font-black">P</button>
             </div>
           </div>
           );
         })}
       </div>
+      <AdminActionConfirmDialog
+        open={pendingOverride !== null}
+        onOpenChange={(open) => {
+          if (!open && !inFlightRef.current && !setStatus.isPending) setPendingOverride(null);
+        }}
+        title={pendingOverride ? `Set trade status to ${pendingOverride.nextStatus}?` : "Override trade status?"}
+        targetLabel={pendingOverride ? `${pendingOverride.pair} ${pendingOverride.timeframe} (${pendingOverride.id})` : undefined}
+        actionDescription={
+          pendingOverride
+            ? `Overrides this trade's admin-reviewed status from ${pendingOverride.currentStatus} to ${pendingOverride.nextStatus} via set_trade_status.`
+            : "Overrides trade status via set_trade_status."
+        }
+        confirmLabel={pendingOverride ? `Set ${pendingOverride.nextStatus}` : "Confirm"}
+        destructive={pendingOverride?.nextStatus === "LOSS" || pendingOverride?.nextStatus === "VOID"}
+        pending={setStatus.isPending}
+        onConfirm={confirmTradeOverride}
+      />
     </div>
+  );
+}
+
+function StatusPill({
+  label,
+  tone = "neutral",
+}: {
+  label: string;
+  tone?: "active" | "warning" | "neutral";
+}) {
+  return (
+    <span
+      className={cn(
+        "rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide",
+        tone === "active"
+          ? "border-primary/40 bg-primary/10 text-primary"
+          : tone === "warning"
+            ? "border-warning/40 bg-warning/10 text-warning"
+            : "border-border/60 bg-secondary text-muted-foreground",
+      )}
+    >
+      {label}
+    </span>
   );
 }
 
 function Provider() {
   return (
-    <div className="rounded-2xl border border-dashed border-border/60 bg-card p-6 text-center">
-      <Server className="mx-auto h-8 w-8 text-muted-foreground" />
-      <div className="mt-3 text-sm font-bold">No provider connected</div>
-      <div className="mt-1 text-[11px] text-muted-foreground">
-        Connect a market-data provider to enable auto-settlement of shared trades. Nothing is wired up yet.
+    <div className="rounded-2xl border border-dashed border-border/60 bg-card p-5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-sm font-bold">
+          <Server className="h-4 w-4 text-muted-foreground" /> Market-data provider
+        </div>
+        <StatusPill label="Not connected" tone="neutral" />
+      </div>
+      <div className="mt-2 text-[11px] text-muted-foreground">
+        No provider connected. Connect a market-data provider to enable auto-settlement of shared trades. Nothing is
+        wired up yet.
       </div>
     </div>
   );
@@ -808,8 +1016,6 @@ function AiTab() {
 
   return (
     <div className="space-y-3">
-      <GeminiKeyCard />
-      <FieldMapCard />
       {active ? (
         <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
           <div className="flex items-center justify-between">
@@ -902,8 +1108,64 @@ function AiTab() {
   );
 }
 
-function SettingsTab() {
-  return <SettingsTabBody />;
+function CreatorRevenueShareCard() {
+  const qc = useQueryClient();
+  const settingsQ = useQuery({
+    queryKey: ["platform_settings"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("platform_settings")
+        .select("creator_revenue_share_pct")
+        .eq("id", true)
+        .maybeSingle();
+      if (error) throw error;
+      return data;
+    },
+  });
+  const [share, setShare] = useState<string>("");
+  useEffect(() => {
+    if (settingsQ.data?.creator_revenue_share_pct != null) {
+      setShare(String(settingsQ.data.creator_revenue_share_pct));
+    }
+  }, [settingsQ.data]);
+  const saveShare = useMutation({
+    mutationFn: async () => {
+      const pct = Number(share);
+      if (!Number.isFinite(pct) || pct < 0 || pct > 100) throw new Error("Enter 0–100");
+      const { error } = await supabase
+        .from("platform_settings")
+        .update({ creator_revenue_share_pct: Math.round(pct), updated_at: new Date().toISOString() })
+        .eq("id", true);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      toast.success("Revenue share updated");
+      qc.invalidateQueries({ queryKey: ["platform_settings"] });
+    },
+    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Update failed"),
+  });
+  return (
+    <div className="rounded-2xl border border-border/60 bg-card p-4">
+      <div className="text-sm font-bold">Creator revenue share</div>
+      <div className="text-[11px] text-muted-foreground">
+        Share percentage stored in platform settings for creator payouts.
+      </div>
+      <div className="mt-3 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-xl border border-border/60 bg-background/40 px-3 py-2 text-[11px]">
+        <span className="text-[10px] uppercase tracking-widest text-muted-foreground">Share %</span>
+        <Input
+          type="number"
+          min={0}
+          max={100}
+          value={share}
+          onChange={(e) => setShare(e.target.value)}
+          className="h-8 text-right font-mono text-[11px]"
+        />
+        <Button size="sm" variant="hero" onClick={() => saveShare.mutate()} disabled={saveShare.isPending}>
+          {saveShare.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Save"}
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 function GeminiKeyCard() {
@@ -966,11 +1228,22 @@ function GeminiKeyCard() {
     }
   };
 
+  const geminiBadge = statusQ.isLoading
+    ? { label: "Checking config…", tone: "neutral" as const }
+    : statusQ.data?.source === "admin" || saved
+      ? { label: "Configured provider · custom key", tone: "active" as const }
+      : statusQ.data?.source === "env"
+        ? { label: "Configured provider · default env", tone: "active" as const }
+        : { label: "Not configured", tone: "warning" as const };
+
   return (
     <div className="rounded-2xl border border-border/60 bg-card p-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-sm font-bold">Gemini API key</div>
-        {cfgQ.isLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" /> : null}
+        <div className="flex items-center gap-2">
+          <StatusPill label={geminiBadge.label} tone={geminiBadge.tone} />
+          {cfgQ.isLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" /> : null}
+        </div>
       </div>
       <div className="mt-2 grid grid-cols-2 gap-2">
         <Field label="In use" value={statusQ.data ? (statusQ.data.source === "admin" ? "Custom key" : statusQ.data.source === "env" ? "Default env key" : "None") : "…"} />
@@ -1006,95 +1279,10 @@ function GeminiKeyCard() {
         ) : null}
       </div>
       <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">
-        Scans use this custom key when set, otherwise the default environment key. Switching takes effect within ~15s and never
-        interrupts in-flight scans or charges credits.
+        Configured provider uses this custom key when set, otherwise the default environment key. Switching takes effect
+        within ~15s and never interrupts in-flight scans. Live API reachability is not auto-polled; use Test connection
+        to check manually.
       </p>
-    </div>
-  );
-}
-
-function SettingsTabBody() {
-  const qc = useQueryClient();
-  const settingsQ = useQuery({
-    queryKey: ["platform_settings"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("platform_settings")
-        .select("creator_revenue_share_pct")
-        .eq("id", true)
-        .maybeSingle();
-      if (error) throw error;
-      return data;
-    },
-  });
-  const [share, setShare] = useState<string>("");
-  useEffect(() => {
-    if (settingsQ.data?.creator_revenue_share_pct != null) {
-      setShare(String(settingsQ.data.creator_revenue_share_pct));
-    }
-  }, [settingsQ.data]);
-  const saveShare = useMutation({
-    mutationFn: async () => {
-      const pct = Number(share);
-      if (!Number.isFinite(pct) || pct < 0 || pct > 100) throw new Error("Enter 0–100");
-      const { error } = await supabase
-        .from("platform_settings")
-        .update({ creator_revenue_share_pct: Math.round(pct), updated_at: new Date().toISOString() })
-        .eq("id", true);
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      toast.success("Revenue share updated");
-      qc.invalidateQueries({ queryKey: ["platform_settings"] });
-    },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Update failed"),
-  });
-  return (
-    <div className="space-y-3">
-      <PaymentMethodsCard />
-      <ProviderConfigCard provider="korapay" label="Korapay" />
-      <ProviderConfigCard provider="paystack" label="Paystack" />
-      <BlockBeeConfigCard />
-      <CryptoConfigCard />
-      <SocialLinksCard />
-
-      <div className="rounded-2xl border border-border/60 bg-card p-4">
-        <div className="flex items-center justify-between">
-          <div className="text-sm font-bold">Ads configuration</div>
-          <Switch defaultChecked />
-        </div>
-        <div className="mt-3 space-y-2 text-[11px]">
-          <Field label="Publisher ID" value="ca-pub-88452317…" />
-          <Field label="Banner slot" value="banner_home_v1" />
-          <Field label="In-feed slot" value="feed_native_v2" />
-          <ToggleRow label="Show in trade feed" />
-          <ToggleRow label="Show on free picks" defaultChecked />
-        </div>
-      </div>
-
-      <div className="rounded-2xl border border-border/60 bg-card p-4">
-        <div className="flex items-center justify-between">
-          <div className="text-sm font-bold">Monetization</div>
-          <Switch defaultChecked />
-        </div>
-        <div className="mt-3 space-y-2 text-[11px]">
-          <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-xl border border-border/60 bg-background/40 px-3 py-2">
-            <span className="text-[10px] uppercase tracking-widest text-muted-foreground">Creator revenue share</span>
-            <Input
-              type="number"
-              min={0}
-              max={100}
-              value={share}
-              onChange={(e) => setShare(e.target.value)}
-              className="h-8 text-right font-mono text-[11px]"
-            />
-            <Button size="sm" variant="hero" onClick={() => saveShare.mutate()} disabled={saveShare.isPending}>
-              {saveShare.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Save"}
-            </Button>
-          </div>
-          <Field label="Min cash payout" value="₦10,000" />
-        </div>
-      </div>
     </div>
   );
 }
@@ -1110,6 +1298,7 @@ function Field({ label, value, muted }: { label: string; value: string; muted?: 
 
 function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paystack"; label: string }) {
   const qc = useQueryClient();
+  const paymentFlags = usePaymentFlags();
   const cfgQ = useQuery({
     queryKey: ["payment_provider_config", provider],
     queryFn: async () => {
@@ -1163,12 +1352,28 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
   const mismatch = activeSecret.length > 0 && !activeSecret.startsWith(expectedPrefix);
   const missingActive = activeSecret.length === 0;
 
+  const isPaystackDisabled = provider === "paystack" && paymentFlags.data?.usd_enabled === false;
+  const providerStatus =
+    provider === "korapay"
+      ? { label: "Active · previously verified", tone: "active" as const }
+      : isPaystackDisabled
+        ? { label: "Disabled under current configuration", tone: "neutral" as const }
+        : { label: paymentFlags.data?.usd_enabled ? "Enabled in settings" : "Unverified", tone: "warning" as const };
+
   return (
     <div className="rounded-2xl border border-border/60 bg-card p-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-sm font-bold">{label} configuration</div>
-        {cfgQ.isLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" /> : null}
+        <div className="flex items-center gap-2">
+          <StatusPill label={providerStatus.label} tone={providerStatus.tone} />
+          {cfgQ.isLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" /> : null}
+        </div>
       </div>
+      {isPaystackDisabled && (
+        <p className="mt-1.5 text-[11px] text-muted-foreground">
+          USD Paystack checkout is currently disabled in platform payment settings.
+        </p>
+      )}
       <div className="mt-3 flex items-center justify-between rounded-xl border border-border/60 bg-background/40 p-3">
         <div>
           <div className="text-xs font-semibold">Environment</div>
@@ -1187,7 +1392,7 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
           </span>
         </div>
       ) : null}
-      {missingActive ? (
+      {missingActive && !isPaystackDisabled ? (
         <div className="mt-2 rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-[11px] leading-relaxed text-destructive">
           No {isLive ? "live" : "test"} secret key saved — the server will fall back to the environment secret, whose mode is unverified.
         </div>
@@ -1307,14 +1512,6 @@ function EditableField({
   );
 }
 
-function ToggleRow({ label, defaultChecked }: { label: string; defaultChecked?: boolean }) {
-  return (
-    <div className="flex items-center justify-between rounded-xl border border-border/60 bg-background/40 px-3 py-2">
-      <span className="text-xs font-semibold">{label}</span>
-      <Switch defaultChecked={defaultChecked} />
-    </div>
-  );
-}
 const SOCIAL_FIELDS = [
   { platform: "youtube", label: "YouTube", placeholder: "https://youtube.com/@njikotrade" },
   { platform: "instagram", label: "Instagram", placeholder: "https://instagram.com/njikotrade" },
@@ -1413,6 +1610,7 @@ function SocialLinksCard() {
 /** BlockBee — direct BEP-20 USDT subscription checkout. API key → secret_key_live. */
 function BlockBeeConfigCard() {
   const qc = useQueryClient();
+  const paymentFlags = usePaymentFlags();
   const cfgQ = useQuery({
     queryKey: ["payment_provider_config", "blockbee"],
     queryFn: async () => {
@@ -1432,12 +1630,21 @@ function BlockBeeConfigCard() {
     onSuccess: () => { toast.success("BlockBee settings saved"); qc.invalidateQueries({ queryKey: ["payment_provider_config", "blockbee"] }); },
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Save failed"),
   });
+  const blockBeeConfigured = Boolean(apiKey.trim() || cfgQ.data?.secret_key_live?.trim());
+  const blockBeeStatus = blockBeeConfigured
+    ? "Configured · live settlement unverified"
+    : "Unconfigured in admin · live settlement unverified";
+
   return (
     <div className="rounded-2xl border border-border/60 bg-card p-4">
-      <div className="text-sm font-bold">BlockBee (USDT BEP-20) configuration</div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-sm font-bold">BlockBee (USDT BEP-20) configuration</div>
+        <StatusPill label={blockBeeStatus} tone="warning" />
+      </div>
       <p className="mt-1 text-[11px] text-muted-foreground">
-        All USDT subscriptions use BlockBee direct BEP-20 deposits. Payment confirmations arrive automatically at
-        https://njikotrade.com/api/public/payments/blockbee — no dashboard setup needed.
+        All USDT subscriptions use BlockBee direct BEP-20 deposits. Callback settlement arrives at
+        https://njikotrade.com/api/public/payments/blockbee; live end-to-end settlement remains unverified here
+        {paymentFlags.data?.usdt_enabled === false ? " (USDT checkout currently disabled in payment settings)." : "."}
       </p>
       <div className="mt-2">
         <EditableField label="API key" value={apiKey} onChange={setApiKey} type="password" onSave={() => save.mutate()} saving={save.isPending} />
@@ -1500,13 +1707,16 @@ function CryptoConfigCard() {
   );
   return (
     <div className="rounded-2xl border border-border/60 bg-card p-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-sm font-bold">Crypto (USDT) configuration</div>
-        {cfgQ.isLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" /> : null}
+        <div className="flex items-center gap-2">
+          <StatusPill label="Legacy integration" tone="neutral" />
+          {cfgQ.isLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" /> : null}
+        </div>
       </div>
       <p className="mt-1 text-[11px] text-muted-foreground">
-        NOWPayments · USDT (network chosen on the payment page). Set the IPN callback URL in NOWPayments to
-        https://njikotrade.com/api/public/payments/crypto
+        NOWPayments · legacy integration retained for historical records (BlockBee handles active BEP-20 USDT
+        checkouts). Callback URL: https://njikotrade.com/api/public/payments/crypto
       </p>
       <div className="mt-3 flex items-center justify-between rounded-xl border border-border/60 bg-background/40 p-3">
         <div>

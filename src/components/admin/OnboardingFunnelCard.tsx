@@ -20,9 +20,11 @@ export function OnboardingFunnelCard() {
 
   return (
     <div className="rounded-2xl border border-border/60 bg-card p-4">
-      <div className="text-sm font-bold">Ad-funded onboarding funnel</div>
+      <div className="text-sm font-bold">Ad-funded onboarding funnel (Legacy)</div>
       <div className="text-[11px] text-muted-foreground">
-        New accounts that received the one-time 3-scan allowance, and how far they got.
+        Incomplete legacy metric tracking <code className="font-mono">onboarding_ad_scans_allowed</code>; excludes
+        current free-scan grants (<code className="font-mono">onboarding_free_scans_granted</code>) until Phase 9C
+        updates the underlying queries.
       </div>
       {isLoading || !data ? (
         <div className="mt-3 flex h-10 items-center justify-center text-muted-foreground">

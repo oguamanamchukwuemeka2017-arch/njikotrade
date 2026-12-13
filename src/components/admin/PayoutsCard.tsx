@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Check, X, AlertTriangle } from "lucide-react";
+import { Loader2, Check, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
@@ -19,18 +19,7 @@ type PayoutRow = {
   paid_at: string | null;
 };
 
-type UnresolvedRow = {
-  id: string;
-  handle: string;
-  pair: string;
-  timeframe: string;
-  trade_type: string;
-  created_at: string;
-  resolution_deadline_at: string | null;
-  unresolved_at: string | null;
-};
-
-/** Admin queues: manual payout requests and auto-flagged unresolved trades. */
+/** Admin queue: manual payout requests. */
 export function PayoutsCard() {
   const qc = useQueryClient();
   const [filter, setFilter] = useState<"pending" | "paid" | "rejected" | "all">("pending");
@@ -43,17 +32,6 @@ export function PayoutsCard() {
       });
       if (error) throw error;
       return (data as PayoutRow[]) ?? [];
-    },
-  });
-
-  const unresolvedQ = useQuery({
-    queryKey: ["admin", "unresolved"],
-    queryFn: async () => {
-      const { error: sweepErr } = await supabase.rpc("flag_unresolved_trades");
-      if (sweepErr) throw sweepErr;
-      const { data, error } = await supabase.rpc("admin_list_unresolved_trades");
-      if (error) throw error;
-      return (data as UnresolvedRow[]) ?? [];
     },
   });
 
@@ -145,40 +123,6 @@ export function PayoutsCard() {
                   </Button>
                 </div>
               )}
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="rounded-2xl border border-border/60 bg-card p-4">
-        <div className="flex items-center gap-1.5 text-sm font-bold">
-          <AlertTriangle className="h-4 w-4 text-warning" /> Unresolved trades
-        </div>
-        <div className="text-[11px] text-muted-foreground">
-          Past their review deadline with no Win / Loss / BE reported. They stay visible on the creator's record.
-        </div>
-        <div className="mt-3 space-y-2">
-          {unresolvedQ.isLoading && (
-            <div className="flex h-12 items-center justify-center text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
-            </div>
-          )}
-          {unresolvedQ.data?.length === 0 && (
-            <div className="text-[11px] text-muted-foreground">Nothing unresolved right now.</div>
-          )}
-          {(unresolvedQ.data ?? []).map((t) => (
-            <div key={t.id} className="flex items-center justify-between gap-3 rounded-xl border border-border/60 bg-background/40 p-3">
-              <div className="min-w-0">
-                <div className="truncate text-[12px] font-bold">
-                  {t.pair} · {t.timeframe}
-                </div>
-                <div className="truncate text-[10px] text-muted-foreground">
-                  @{t.handle} · posted {new Date(t.created_at).toLocaleString()}
-                </div>
-              </div>
-              <span className="shrink-0 rounded-full bg-warning/15 px-2 py-0.5 text-[10px] font-bold text-warning">
-                Unresolved
-              </span>
             </div>
           ))}
         </div>
