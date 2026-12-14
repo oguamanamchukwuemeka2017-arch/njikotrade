@@ -11,6 +11,11 @@ export const BLOCKBEE_REF_PREFIX = "ntbb_";
 const TICKER = "bep20/usdt";
 
 let cached: { key: string | null; at: number } | null = null;
+
+/** Clears cached BlockBee API key after admin update. */
+export function invalidateBlockbeeKeyCache() {
+  cached = null;
+}
 export async function blockbeeApiKey(): Promise<string | null> {
   if (!cached || Date.now() - cached.at > 30_000) {
     let key: string | null = null;

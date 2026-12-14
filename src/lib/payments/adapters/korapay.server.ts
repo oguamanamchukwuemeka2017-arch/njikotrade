@@ -177,6 +177,11 @@ function hmacMatches(key: string, candidate: string, signatureHex: string): bool
 
 let cached: { value: string | null; live: boolean; at: number } | null = null;
 
+/** Clears cached Korapay secret key after admin update. */
+export function invalidateKorapayKeyCache() {
+  cached = null;
+}
+
 /**
  * Admin-configured secret from the database, selected by the Environment flag:
  * `live = true` uses the live pair, `live = false` uses the test pair.

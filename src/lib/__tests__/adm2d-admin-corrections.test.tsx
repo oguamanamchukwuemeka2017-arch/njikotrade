@@ -111,6 +111,11 @@ vi.mock("@/lib/expiry", () => ({
   expiresAt: () => Date.now() + 60_000,
 }));
 
+vi.mock("@/lib/admin-credentials.functions", () => ({
+  getGeminiConfigSummary: vi.fn(), saveGeminiKeyConfig: vi.fn(), testSavedGeminiKey: vi.fn(),
+  getPaymentProviderSummary: vi.fn(), savePaymentProviderConfig: vi.fn(),
+}));
+
 vi.mock("@/lib/ai-config.functions", () => ({
   testGeminiKey: vi.fn(),
   geminiKeyStatus: vi.fn(),
@@ -305,10 +310,10 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
       usdt_enabled: true,
     });
     hookState.queryResults.set(JSON.stringify(["payment_provider_config", "blockbee"]), {
-      secret_key_live: "bb_live_1234",
+      hasSecretLive: true, secretLiveMasked: "bb_liv�1234",
     });
     hookState.queryResults.set(JSON.stringify(["gemini-key-status"]), { source: "env" });
-    hookState.queryResults.set(JSON.stringify(["ai_provider_config", "gemini"]), null);
+    hookState.queryResults.set(JSON.stringify(["ai_provider_config", "gemini"]), { customConfigured: false, customMasked: null });
     hookState.queryResults.set(JSON.stringify(["payment_provider_config", "korapay"]), { live: true });
     hookState.queryResults.set(JSON.stringify(["payment_provider_config", "paystack"]), null);
     hookState.queryResults.set(JSON.stringify(["payment_provider_config", "crypto"]), { live: false });
@@ -398,7 +403,7 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
       usdt_enabled: true,
     });
     hookState.queryResults.set(JSON.stringify(["payment_provider_config", "blockbee"]), {
-      secret_key_live: null,
+      hasSecretLive: false,
     });
     resetAllHarness();
     const updatedHtml = renderToStaticMarkup(

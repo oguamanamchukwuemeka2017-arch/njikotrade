@@ -13,6 +13,11 @@ const API = "https://api.paystack.co";
 
 let cached: { value: string | null; at: number } | null = null;
 
+/** Clears cached Paystack secret key after admin update. */
+export function invalidatePaystackKeyCache() {
+  cached = null;
+}
+
 /** Admin-saved key for the active Environment (Admin → Paystack); env var is the fallback. */
 async function secretKey(): Promise<string> {
   if (!cached || Date.now() - cached.at > 30_000) {

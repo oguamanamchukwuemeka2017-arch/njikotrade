@@ -29,7 +29,11 @@ import { VideoLibraryCard } from "@/components/admin/VideoLibraryCard";
 import { MonetizationCard } from "@/components/admin/MonetizationCard";
 import { CommunityLinksCard } from "@/components/admin/CommunityLinksCard";
 import { PayoutsCard } from "@/components/admin/PayoutsCard";
-import { testGeminiKey, geminiKeyStatus, refreshGeminiKey, GEMINI_KEY_ERROR } from "@/lib/ai-config.functions";
+import { testGeminiKey, geminiKeyStatus, GEMINI_KEY_ERROR } from "@/lib/ai-config.functions";
+import {
+  getGeminiConfigSummary, saveGeminiKeyConfig, testSavedGeminiKey,
+  getPaymentProviderSummary, savePaymentProviderConfig,
+} from "@/lib/admin-credentials.functions";
 
 export const Route = createFileRoute("/admin")({
   head: () => ({
@@ -1172,15 +1176,7 @@ function GeminiKeyCard() {
   const qc = useQueryClient();
   const cfgQ = useQuery({
     queryKey: ["ai_provider_config", "gemini"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("ai_provider_config")
-        .select("api_key, updated_at")
-        .eq("provider", "gemini")
-        .maybeSingle();
-      if (error) throw error;
-      return data;
-    },
+    queryFn: () => getGeminiConfigSummary({ data: undefined }),
   });
   const statusQ = useQuery({
     queryKey: ["gemini-key-status"],
@@ -1190,22 +1186,17 @@ function GeminiKeyCard() {
   const [key, setKey] = useState("");
   const [show, setShow] = useState(false);
   const [testing, setTesting] = useState(false);
-  useEffect(() => { setKey(cfgQ.data?.api_key ?? ""); }, [cfgQ.data]);
-
-  const saved = (cfgQ.data?.api_key ?? "").trim();
-  const masked = saved ? `${saved.slice(0, 6)}…${saved.slice(-4)}` : "none";
+  const saved = cfgQ.data?.customConfigured ? (cfgQ.data.customMasked ?? "configured") : "";
+  const masked = saved || "none";
 
   const save = useMutation({
     mutationFn: async (value: string | null) => {
       // Reject obviously-wrong keys before they can break live scans.
       if (value && !value.startsWith("AIzaSy")) throw new Error(GEMINI_KEY_ERROR);
-      const { error } = await supabase
-        .from("ai_provider_config")
-        .upsert({ provider: "gemini", api_key: value, updated_at: new Date().toISOString() }, { onConflict: "provider" });
-      if (error) throw error;
-      await refreshGeminiKey({ data: undefined });
+      await saveGeminiKeyConfig({ data: value ? { apiKey: value } : { remove: true } });
     },
     onSuccess: () => {
+      setKey("");
       toast.success("Gemini key updated — live within seconds");
       qc.invalidateQueries({ queryKey: ["ai_provider_config", "gemini"] });
       qc.invalidateQueries({ queryKey: ["gemini-key-status"] });
@@ -1215,11 +1206,12 @@ function GeminiKeyCard() {
 
   const test = async () => {
     const candidate = key.trim();
-    if (candidate.length < 10) { toast.error("Enter a key to test"); return; }
-    if (!candidate.startsWith("AIzaSy")) { toast.error(GEMINI_KEY_ERROR); return; }
+    if (candidate && !candidate.startsWith("AIzaSy")) { toast.error(GEMINI_KEY_ERROR); return; }
     setTesting(true);
     try {
-      const r = await testGeminiKey({ data: { api_key: candidate } });
+      const r = candidate
+        ? await testGeminiKey({ data: { api_key: candidate } })
+        : await testSavedGeminiKey({ data: undefined });
       r.ok ? toast.success("Connection OK — key is valid") : toast.error(r.detail);
     } catch (e: any) {
       toast.error(e?.message ?? "Test failed");
@@ -1255,15 +1247,15 @@ function GeminiKeyCard() {
           <Input
             type={show ? "text" : "password"}
             value={key}
-            placeholder="AIzaSy…"
+            placeholder={saved ? "Enter a new key to replace (write-only)" : "AIzaSy…"}
             onChange={(e) => setKey(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") save.mutate(key.trim() || null); }}
+            onKeyDown={(e) => { if (e.key === "Enter" && key.trim()) save.mutate(key.trim()); }}
             className="h-8 font-mono text-[11px]"
           />
           <Button size="sm" variant="ghost" onClick={() => setShow((s) => !s)} aria-label={show ? "Hide key" : "Show key"}>
             {show ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
           </Button>
-          <Button size="sm" variant="hero" onClick={() => save.mutate(key.trim() || null)} disabled={save.isPending}>
+          <Button size="sm" variant="hero" onClick={() => key.trim() ? save.mutate(key.trim()) : toast.error("Enter a new key to save")} disabled={save.isPending}>
             {save.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : saved ? "Update" : "Save"}
           </Button>
         </div>
@@ -1301,15 +1293,7 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
   const paymentFlags = usePaymentFlags();
   const cfgQ = useQuery({
     queryKey: ["payment_provider_config", provider],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("payment_provider_config")
-        .select("provider, public_key_test, secret_key_test, public_key_live, secret_key_live, webhook_url, live")
-        .eq("provider", provider)
-        .maybeSingle();
-      if (error) throw error;
-      return data;
-    },
+    queryFn: () => getPaymentProviderSummary({ data: { provider } }),
   });
 
   const [pkTest, setPkTest] = useState("");
@@ -1322,24 +1306,17 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
 
   useEffect(() => {
     if (!cfgQ.data) return;
-    setPkTest(cfgQ.data.public_key_test ?? "");
-    setSkTest(cfgQ.data.secret_key_test ?? "");
-    setPkLive(cfgQ.data.public_key_live ?? "");
-    setSkLive(cfgQ.data.secret_key_live ?? "");
-    setWebhookUrl(cfgQ.data.webhook_url ?? "");
+    setPkTest(cfgQ.data.publicKeyTest ?? "");
+    setPkLive(cfgQ.data.publicKeyLive ?? "");
+    setWebhookUrl(cfgQ.data.webhookUrl ?? "");
   }, [cfgQ.data]);
 
   const save = useMutation({
     mutationFn: async (patch: Record<string, string | boolean | null>) => {
-      const { error } = await supabase
-        .from("payment_provider_config")
-        .upsert(
-          { provider, ...patch, updated_at: new Date().toISOString() },
-          { onConflict: "provider" },
-        );
-      if (error) throw error;
+      await savePaymentProviderConfig({ data: { provider, ...patch } as any });
     },
     onSuccess: () => {
+      setSkTest(""); setSkLive("");
       toast.success(`${label} settings saved`);
       qc.invalidateQueries({ queryKey: ["payment_provider_config", provider] });
     },
@@ -1347,10 +1324,9 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
   });
 
   const isLive = Boolean(cfgQ.data?.live);
-  const activeSecret = (isLive ? cfgQ.data?.secret_key_live : cfgQ.data?.secret_key_test)?.trim() ?? "";
-  const expectedPrefix = isLive ? "sk_live_" : "sk_test_";
-  const mismatch = activeSecret.length > 0 && !activeSecret.startsWith(expectedPrefix);
-  const missingActive = activeSecret.length === 0;
+  const activeHas = isLive ? cfgQ.data?.hasSecretLive : cfgQ.data?.hasSecretTest;
+  const mismatch = Boolean(activeHas) && (isLive ? cfgQ.data?.secretLiveMatchesPrefix : cfgQ.data?.secretTestMatchesPrefix) === false;
+  const missingActive = !activeHas;
 
   const isPaystackDisabled = provider === "paystack" && paymentFlags.data?.usd_enabled === false;
   const providerStatus =
@@ -1406,16 +1382,16 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
           value={pkTest}
           onChange={setPkTest}
           placeholder="pk_test_…"
-          onSave={() => save.mutate({ public_key_test: pkTest.trim() || null })}
+          onSave={() => save.mutate({ publicKeyTest: pkTest.trim() || null })}
           saving={save.isPending}
         />
         <EditableField
           label="Secret key (test)"
           value={skTest}
           onChange={setSkTest}
-          placeholder="sk_test_…"
+          placeholder={cfgQ.data?.hasSecretTest ? `Saved ${cfgQ.data.secretTestMasked ?? ""} — enter new to replace` : "sk_test_…"}
           type={showTest ? "text" : "password"}
-          onSave={() => save.mutate({ secret_key_test: skTest.trim() || null })}
+          onSave={() => skTest.trim() ? save.mutate({ secretKeyTest: skTest.trim() }) : toast.error("Enter a new secret to replace the saved one")}
           saving={save.isPending}
           adornment={
             <Button
@@ -1438,16 +1414,16 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
           value={pkLive}
           onChange={setPkLive}
           placeholder="pk_live_…"
-          onSave={() => save.mutate({ public_key_live: pkLive.trim() || null })}
+          onSave={() => save.mutate({ publicKeyLive: pkLive.trim() || null })}
           saving={save.isPending}
         />
         <EditableField
           label="Secret key (live)"
           value={skLive}
           onChange={setSkLive}
-          placeholder="sk_live_…"
+          placeholder={cfgQ.data?.hasSecretLive ? `Saved ${cfgQ.data.secretLiveMasked ?? ""} — enter new to replace` : "sk_live_…"}
           type={showLive ? "text" : "password"}
-          onSave={() => save.mutate({ secret_key_live: skLive.trim() || null })}
+          onSave={() => skLive.trim() ? save.mutate({ secretKeyLive: skLive.trim() }) : toast.error("Enter a new secret to replace the saved one")}
           saving={save.isPending}
           adornment={
             <Button
@@ -1468,12 +1444,12 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
           value={webhookUrl}
           onChange={setWebhookUrl}
           placeholder={`https://njikotrade.com/api/public/payments/${provider}`}
-          onSave={() => save.mutate({ webhook_url: webhookUrl.trim() || null })}
+          onSave={() => save.mutate({ webhookUrl: webhookUrl.trim() || null })}
           saving={save.isPending}
         />
       </div>
       <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">
-        The payment server reads the pair matching the Environment toggle at runtime (cached ~30s). Keys are readable only by admins.
+        The payment server reads the pair matching the Environment toggle at runtime (cached ~30s). Secret keys are write-only and never sent to the browser.
       </p>
     </div>
   );
@@ -1613,24 +1589,18 @@ function BlockBeeConfigCard() {
   const paymentFlags = usePaymentFlags();
   const cfgQ = useQuery({
     queryKey: ["payment_provider_config", "blockbee"],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("payment_provider_config").select("secret_key_live").eq("provider", "blockbee").maybeSingle();
-      if (error) throw error;
-      return data;
-    },
+    queryFn: () => getPaymentProviderSummary({ data: { provider: "blockbee" } }),
   });
   const [apiKey, setApiKey] = useState("");
-  useEffect(() => { if (cfgQ.data) setApiKey(cfgQ.data.secret_key_live ?? ""); }, [cfgQ.data]);
   const save = useMutation({
     mutationFn: async () => {
-      const { error } = await supabase.from("payment_provider_config")
-        .upsert({ provider: "blockbee", secret_key_live: apiKey.trim() || null, live: true, updated_at: new Date().toISOString() }, { onConflict: "provider" });
-      if (error) throw error;
+      if (!apiKey.trim()) throw new Error("Enter a new API key to replace the saved one");
+      await savePaymentProviderConfig({ data: { provider: "blockbee", secretKeyLive: apiKey.trim(), live: true } });
     },
-    onSuccess: () => { toast.success("BlockBee settings saved"); qc.invalidateQueries({ queryKey: ["payment_provider_config", "blockbee"] }); },
+    onSuccess: () => { setApiKey(""); toast.success("BlockBee settings saved"); qc.invalidateQueries({ queryKey: ["payment_provider_config", "blockbee"] }); },
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Save failed"),
   });
-  const blockBeeConfigured = Boolean(apiKey.trim() || cfgQ.data?.secret_key_live?.trim());
+  const blockBeeConfigured = Boolean(cfgQ.data?.hasSecretLive);
   const blockBeeStatus = blockBeeConfigured
     ? "Configured · live settlement unverified"
     : "Unconfigured in admin · live settlement unverified";
@@ -1647,7 +1617,7 @@ function BlockBeeConfigCard() {
         {paymentFlags.data?.usdt_enabled === false ? " (USDT checkout currently disabled in payment settings)." : "."}
       </p>
       <div className="mt-2">
-        <EditableField label="API key" value={apiKey} onChange={setApiKey} type="password" onSave={() => save.mutate()} saving={save.isPending} />
+        <EditableField label={cfgQ.data?.hasSecretLive ? `API key (saved ${cfgQ.data.secretLiveMasked ?? ""})` : "API key"} value={apiKey} onChange={setApiKey} type="password" placeholder={cfgQ.data?.hasSecretLive ? "Enter new key to replace (write-only)" : undefined} onSave={() => save.mutate()} saving={save.isPending} />
       </div>
     </div>
   );
@@ -1658,15 +1628,7 @@ function CryptoConfigCard() {
   const qc = useQueryClient();
   const cfgQ = useQuery({
     queryKey: ["payment_provider_config", "crypto"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("payment_provider_config")
-        .select("public_key_test, secret_key_test, public_key_live, secret_key_live, public_key, live")
-        .eq("provider", "crypto")
-        .maybeSingle();
-      if (error) throw error;
-      return data;
-    },
+    queryFn: () => getPaymentProviderSummary({ data: { provider: "crypto" } }),
   });
   const [merchantId, setMerchantId] = useState("");
   const [apiTest, setApiTest] = useState("");
@@ -1675,33 +1637,31 @@ function CryptoConfigCard() {
   const [ipnLive, setIpnLive] = useState("");
   useEffect(() => {
     if (!cfgQ.data) return;
-    setMerchantId(cfgQ.data.public_key ?? "");
-    setApiTest(cfgQ.data.secret_key_test ?? "");
-    setIpnTest(cfgQ.data.public_key_test ?? "");
-    setApiLive(cfgQ.data.secret_key_live ?? "");
-    setIpnLive(cfgQ.data.public_key_live ?? "");
+    setMerchantId(cfgQ.data.publicKey ?? "");
   }, [cfgQ.data]);
   const save = useMutation({
     mutationFn: async (patch: Record<string, string | boolean | null>) => {
-      const { error } = await supabase
-        .from("payment_provider_config")
-        .upsert({ provider: "crypto", ...patch, updated_at: new Date().toISOString() }, { onConflict: "provider" });
-      if (error) throw error;
+      await savePaymentProviderConfig({ data: { provider: "crypto", ...patch } as any });
     },
     onSuccess: () => {
+      setApiTest(""); setIpnTest(""); setApiLive(""); setIpnLive("");
       toast.success("Crypto settings saved");
       qc.invalidateQueries({ queryKey: ["payment_provider_config", "crypto"] });
     },
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Save failed"),
   });
   const isLive = Boolean(cfgQ.data?.live);
-  const f = (label: string, v: string, set: (s: string) => void, col: string, secret = false) => (
+  const f = (label: string, v: string, set: (s: string) => void, col: string, secret = false, savedHint?: string | null) => (
     <EditableField
-      label={label}
+      label={savedHint ? `${label} (saved ${savedHint})` : label}
       value={v}
       onChange={set}
       type={secret ? "password" : "text"}
-      onSave={() => save.mutate({ [col]: v.trim() || null })}
+      placeholder={savedHint ? "Enter new value to replace (write-only)" : undefined}
+      onSave={() => {
+        if (secret && !v.trim()) { toast.error("Enter a new value to replace the saved one"); return; }
+        save.mutate({ [col]: v.trim() || null });
+      }}
       saving={save.isPending}
     />
   );
@@ -1726,13 +1686,13 @@ function CryptoConfigCard() {
         <Switch checked={isLive} onCheckedChange={(v) => save.mutate({ live: v })} />
       </div>
       <div className="mt-2 space-y-2">
-        {f("Merchant ID", merchantId, setMerchantId, "public_key")}
+        {f("Merchant ID", merchantId, setMerchantId, "publicKey")}
         <div className="pt-1 text-[10px] uppercase tracking-widest text-muted-foreground">Sandbox {isLive ? "" : "(active)"}</div>
-        {f("API key (sandbox)", apiTest, setApiTest, "secret_key_test", true)}
-        {f("IPN secret (sandbox)", ipnTest, setIpnTest, "public_key_test", true)}
+        {f("API key (sandbox)", apiTest, setApiTest, "secretKeyTest", true, cfgQ.data?.hasSecretTest ? cfgQ.data.secretTestMasked : null)}
+        {f("IPN secret (sandbox)", ipnTest, setIpnTest, "ipnSecretTest", true, cfgQ.data?.hasIpnTest ? cfgQ.data.ipnTestMasked : null)}
         <div className="pt-1 text-[10px] uppercase tracking-widest text-muted-foreground">Live {isLive ? "(active)" : ""}</div>
-        {f("API key (live)", apiLive, setApiLive, "secret_key_live", true)}
-        {f("IPN secret (live)", ipnLive, setIpnLive, "public_key_live", true)}
+        {f("API key (live)", apiLive, setApiLive, "secretKeyLive", true, cfgQ.data?.hasSecretLive ? cfgQ.data.secretLiveMasked : null)}
+        {f("IPN secret (live)", ipnLive, setIpnLive, "ipnSecretLive", true, cfgQ.data?.hasIpnLive ? cfgQ.data.ipnLiveMasked : null)}
       </div>
     </div>
   );

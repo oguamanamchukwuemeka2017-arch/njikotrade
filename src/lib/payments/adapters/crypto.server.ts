@@ -20,6 +20,11 @@ import type {
 type Cfg = { apiKey: string | null; ipnSecret: string | null; live: boolean };
 let cached: { value: Cfg; at: number } | null = null;
 
+/** Clears cached legacy NOWPayments credentials after admin update. */
+export function invalidateCryptoKeyCache() {
+  cached = null;
+}
+
 async function config(): Promise<Cfg> {
   if (!cached || Date.now() - cached.at > 30_000) {
     let value: Cfg = { apiKey: null, ipnSecret: null, live: true };

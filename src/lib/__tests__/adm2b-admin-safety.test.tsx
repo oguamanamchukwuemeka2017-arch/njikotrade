@@ -134,6 +134,11 @@ vi.mock("@/lib/expiry", () => ({
   expiresAt: () => Date.now() + 60_000,
 }));
 
+vi.mock("@/lib/admin-credentials.functions", () => ({
+  getGeminiConfigSummary: vi.fn(), saveGeminiKeyConfig: vi.fn(), testSavedGeminiKey: vi.fn(),
+  getPaymentProviderSummary: vi.fn(), savePaymentProviderConfig: vi.fn(),
+}));
+
 vi.mock("@/lib/ai-config.functions", () => ({
   testGeminiKey: vi.fn(),
   geminiKeyStatus: vi.fn(),
