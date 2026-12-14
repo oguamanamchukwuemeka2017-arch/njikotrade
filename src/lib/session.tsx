@@ -29,9 +29,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const start = async () => {
       // Native: pull the session back out of Capacitor Preferences before the
       // Supabase client reads storage — the WebView copy can be wiped while the
-      // app is backgrounded.
-      await restoreNativeSession();
-      if (!mounted) return;
+      // app is backgrounded. On web, subscribe immediately so OAuth callbacks
+      // never race listener registration.
+      if (isNativeApp()) {
+        await restoreNativeSession();
+        if (!mounted) return;
+      }
 
       // Register listener FIRST so we don't miss the INITIAL_SESSION event
       // fired synchronously by supabase-js after subscribe.

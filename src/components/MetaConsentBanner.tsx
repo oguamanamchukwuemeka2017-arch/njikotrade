@@ -24,7 +24,7 @@ export function MetaConsentBanner() {
   return (
     <aside
       aria-label="Marketing privacy preference"
-      className="fixed bottom-20 left-1/2 z-40 w-[calc(100%-1.5rem)] max-w-md -translate-x-1/2 rounded-2xl border border-border/80 bg-card/95 p-3.5 shadow-xl backdrop-blur"
+      className="pointer-events-auto w-full rounded-2xl border border-border/80 bg-card/95 p-3.5 shadow-xl backdrop-blur"
     >
       <div className="flex items-start gap-2.5">
         <Shield className="mt-0.5 h-4 w-4 shrink-0 text-primary" />

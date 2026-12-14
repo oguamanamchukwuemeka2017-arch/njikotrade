@@ -2,6 +2,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
+import { isGenuineNewOAuthSignupUser, markPendingOAuthRegistration } from "@/lib/meta-pixel";
 import { buildNativeAuthLinks, NATIVE_AUTH_CALLBACK } from "@/lib/native-oauth";
 
 export const Route = createFileRoute("/auth_/callback")({
@@ -33,9 +34,14 @@ export function AuthCallbackPage({ forceNative = false }: { forceNative?: boolea
     const native = forceNative || params.get("native") === "true";
     setIsNativeHandoff(native);
 
+    let active = true;
     let done = false;
-    const finish = (access_token: string, refresh_token: string) => {
-      if (done) return;
+    const finish = (
+      access_token: string,
+      refresh_token: string,
+      user?: Parameters<typeof isGenuineNewOAuthSignupUser>[0],
+    ) => {
+      if (done || !active) return;
       done = true;
       if (native) {
         const links = buildNativeAuthLinks(access_token, refresh_token);
@@ -45,30 +51,58 @@ export function AuthCallbackPage({ forceNative = false }: { forceNative?: boolea
         // ordinary web navigation or silently ignoring an unclaimed scheme.
         window.location.replace(links.intentLink);
       } else {
-        void navigate({ to: "/" });
+        if (user && isGenuineNewOAuthSignupUser(user)) {
+          markPendingOAuthRegistration(user.id!);
+        }
+        void navigate({ to: "/", replace: true });
       }
     };
 
-    // Tokens straight from the hash (fastest path).
+    // Tokens straight from the hash: preserve instant native handoff, while on web
+    // ensure supabase-js has persisted the session before clearing the callback route/hash.
     const hashParams = new URLSearchParams(rawHash);
     const at = hashParams.get("access_token");
     const rt = hashParams.get("refresh_token");
-    if (at && rt) finish(at, rt);
+    if (at && rt) {
+      if (native) {
+        finish(at, rt);
+      } else {
+        void (async () => {
+          let user: Parameters<typeof isGenuineNewOAuthSignupUser>[0] = null;
+          try {
+            const { data } = await supabase.auth.getSession();
+            user = data.session?.user ?? null;
+            if (!data.session) {
+              const { data: setData } = await supabase.auth.setSession({ access_token: at, refresh_token: rt });
+              user = setData.session?.user ?? null;
+            }
+          } catch {
+            /* listener / getSession below handles fallback */
+          }
+          finish(at, rt, user);
+        })();
+      }
+    }
 
     const errDesc = hashParams.get("error_description") ?? params.get("error_description");
     if (errDesc) setError(errDesc);
 
     // Otherwise wait for supabase-js to finish detecting the session.
     const { data: sub } = supabase.auth.onAuthStateChange((_e, session) => {
-      if (session) finish(session.access_token, session.refresh_token);
+      if (session && (native || !(at && rt))) {
+        finish(session.access_token, session.refresh_token, session.user);
+      }
     });
-    void supabase.auth.getSession().then(({ data }) => {
-      if (data.session) finish(data.session.access_token, data.session.refresh_token);
-    });
+    if (native || !(at && rt)) {
+      void supabase.auth.getSession().then(({ data }) => {
+        if (data.session) finish(data.session.access_token, data.session.refresh_token, data.session.user);
+      });
+    }
     const timer = window.setTimeout(() => {
       if (!done && !errDesc) setError("We couldn't finish signing you in. Please try again.");
     }, 10000);
     return () => {
+      active = false;
       sub.subscription.unsubscribe();
       window.clearTimeout(timer);
     };

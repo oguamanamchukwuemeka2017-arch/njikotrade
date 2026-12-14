@@ -10,10 +10,11 @@ import {
 } from "@tanstack/react-router";
 import { useEffect, type ReactNode } from "react";
 import { toast } from "sonner";
-import { AuthProvider, useMyProfile, useSession } from "@/lib/session";
+import { AuthProvider, useSession } from "@/lib/session";
 import { useAcquisitionAttribution } from "@/lib/attribution";
 import {
-  isEligibleNewRegistration,
+  hasPendingOAuthRegistration,
+  isGenuineNewOAuthSignupUser,
   trackMetaCompleteRegistration,
   trackMetaPageView,
   useMarketingConsent,
@@ -152,7 +153,6 @@ function MetaPixelRouterTracker() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { consent } = useMarketingConsent();
   const session = useSession();
-  const { data: profile } = useMyProfile();
 
   useEffect(() => {
     if (consent !== "granted") return;
@@ -161,11 +161,14 @@ function MetaPixelRouterTracker() {
 
   useEffect(() => {
     if (consent !== "granted") return;
-    const uid = session?.user.id;
-    if (!uid || !profile?.created_at) return;
-    if (!isEligibleNewRegistration(profile.created_at)) return;
-    trackMetaCompleteRegistration({ userId: uid, method: "oauth" });
-  }, [consent, session?.user.id, profile?.created_at, pathname]);
+    const user = session?.user;
+    if (!user?.id) return;
+    // Require genuine OAuth signup-flow evidence (callback marker + initial OAuth user timestamps),
+    // never merely an existing account created < 15 minutes ago logging in elsewhere.
+    if (!hasPendingOAuthRegistration(user.id)) return;
+    if (!isGenuineNewOAuthSignupUser(user)) return;
+    trackMetaCompleteRegistration({ userId: user.id, method: "oauth" });
+  }, [consent, session?.user, pathname]);
 
   return null;
 }
@@ -198,8 +201,10 @@ function RootComponent() {
         <MetaPixelRouterTracker />
         {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
         <Outlet />
-        <MetaConsentBanner />
-        <AppDownloadBanner />
+        <div className="pointer-events-none fixed inset-x-0 bottom-20 z-40 mx-auto flex w-full max-w-md flex-col gap-2 px-3">
+          <MetaConsentBanner />
+          <AppDownloadBanner />
+        </div>
         <Toaster position="top-center" richColors closeButton />
         <RewardedAdModal />
         <TopUpSheet />

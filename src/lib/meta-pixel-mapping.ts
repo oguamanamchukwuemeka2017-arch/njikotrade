@@ -50,7 +50,7 @@ export const INTERNAL_TO_META_EVENT_MAP: Record<
     metaPermitted: true,
     complianceNote: "Permitted after marketing consent on approved public njikotrade.com routes (query params stripped).",
     description: "Consented visit to an approved public page.",
-    allowedFields: ["page_path"],
+    allowedFields: [],
   },
   registration_completed: {
     metaEvent: "CompleteRegistration",
@@ -58,7 +58,7 @@ export const INTERNAL_TO_META_EVENT_MAP: Record<
     metaPermitted: true,
     complianceNote: "Permitted after consent on confirmed new signup/OAuth registration; uses opaque derived eventID.",
     description: "Confirmed new account registration (email or eligible OAuth).",
-    allowedFields: ["registration_method"],
+    allowedFields: ["content_name", "status"],
   },
   first_scan_completed: {
     metaEvent: "FirstScanCompleted",

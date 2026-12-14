@@ -35,7 +35,7 @@ export function AppDownloadBanner() {
   };
 
   return (
-    <div className="fixed inset-x-0 bottom-20 z-40 mx-auto w-full max-w-md px-3">
+    <div className="pointer-events-auto w-full">
       <div className="flex items-center gap-3 rounded-2xl border border-primary/40 bg-card/95 p-3 shadow-lg backdrop-blur">
         <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary/15 text-primary">
           {isAndroid ? <Smartphone className="h-4 w-4" /> : <MessageCircle className="h-4 w-4" />}

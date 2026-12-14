@@ -13,6 +13,7 @@ export type MarketingConsentState = "granted" | "denied" | null;
 const CONSENT_KEY = "njiko:marketing-consent";
 const CONSENT_EVENT = "njiko:marketing-consent-change";
 const DEDUP_PREFIX = "njiko:meta:dedup:";
+const OAUTH_PENDING_REG_KEY = "njiko:meta:pending-oauth-reg";
 const META_SCRIPT_SRC = "https://connect.facebook.net/en_US/fbevents.js";
 
 /**
@@ -45,6 +46,7 @@ let runtimeEnabledOverride: boolean | null = null;
 let initializedPixelId: string | null = null;
 let lastTrackedPagePath: string | null = null;
 let consentRevokedInMemory = false;
+let pendingOAuthRegUserId: string | null = null;
 const sessionDedupKeys = new Set<string>();
 
 type FbqFn = ((...args: unknown[]) => void) & {
@@ -228,6 +230,7 @@ export function setMarketingConsent(state: "granted" | "denied"): MarketingConse
   const fbq = (window as { fbq?: FbqFn }).fbq;
   if (state === "denied") {
     lastTrackedPagePath = null;
+    clearPendingOAuthRegistration();
     if (typeof fbq === "function") {
       try {
         fbq("consent", "revoke");
@@ -325,8 +328,68 @@ export function resetMetaPixelRuntimeForTests() {
   initializedPixelId = null;
   lastTrackedPagePath = null;
   consentRevokedInMemory = false;
+  pendingOAuthRegUserId = null;
   sessionDedupKeys.clear();
   runtimeEnabledOverride = null;
+}
+
+export function clearPendingOAuthRegistration() {
+  pendingOAuthRegUserId = null;
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage?.removeItem(OAUTH_PENDING_REG_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function markPendingOAuthRegistration(userId: string) {
+  const uid = userId?.trim();
+  if (!uid) return;
+  pendingOAuthRegUserId = uid;
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage?.setItem(OAUTH_PENDING_REG_KEY, uid);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function hasPendingOAuthRegistration(userId: string | null | undefined): boolean {
+  const uid = userId?.trim();
+  if (!uid) return false;
+  if (pendingOAuthRegUserId === uid) return true;
+  if (typeof window === "undefined") return false;
+  try {
+    return window.sessionStorage?.getItem(OAUTH_PENDING_REG_KEY) === uid;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies a Supabase Auth user came directly from an initial Google OAuth signup rather than
+ * a repeat sign-in on an account created earlier (even < 15 minutes old). Suppresses uncertain cases.
+ */
+export function isGenuineNewOAuthSignupUser(
+  user:
+    | {
+        id?: string | null;
+        created_at?: string | null;
+        last_sign_in_at?: string | null;
+        app_metadata?: { provider?: string | null } | null;
+      }
+    | null
+    | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!user?.id || !user.created_at || !user.last_sign_in_at) return false;
+  if (user.app_metadata?.provider !== "google") return false;
+  if (!isEligibleNewRegistration(user.created_at, nowMs)) return false;
+  const createdMs = Date.parse(user.created_at);
+  const lastSignInMs = Date.parse(user.last_sign_in_at);
+  if (!Number.isFinite(createdMs) || !Number.isFinite(lastSignInMs)) return false;
+  return Math.abs(lastSignInMs - createdMs) <= 10_000;
 }
 
 function canLoadOrDispatch(mode: "pageview" | "checkout" = "pageview"): boolean {
@@ -350,13 +413,13 @@ export function ensureMetaPixelInitialized(mode: "pageview" | "checkout" = "page
     const queue: unknown[] = [];
     const stub: FbqFn = function (...args: unknown[]) {
       if (stub.callMethod) {
-        stub.callMethod(...args);
+        stub.callMethod.apply(stub, args);
       } else {
         queue.push(args);
       }
     };
     stub.queue = queue;
-    stub.push = (...args: unknown[]) => queue.push(args);
+    stub.push = stub;
     stub.loaded = true;
     stub.version = "2.0";
     w.fbq = stub;
@@ -391,10 +454,14 @@ function dispatchToFbq(
   const fbq = (window as unknown as { fbq?: FbqFn }).fbq;
   if (typeof fbq !== "function") return false;
   try {
+    const hasParams = Object.keys(params).length > 0;
     if (eventID) {
       fbq("track", metaEvent, params, { eventID });
-    } else {
+    } else if (hasParams) {
       fbq("track", metaEvent, params);
+    } else {
+      // Standard events without parameters (e.g. PageView) must use 2-arg fbq('track', 'PageView').
+      fbq("track", metaEvent);
     }
     return true;
   } catch {
@@ -409,7 +476,7 @@ export function trackMetaPageView(pathname?: string | null): boolean {
   if (!ensureMetaPixelInitialized("pageview")) return false;
   if (lastTrackedPagePath === cleanPath) return false;
 
-  const mapped = buildMetaPixelEventPayload("page_view", { page_path: cleanPath });
+  const mapped = buildMetaPixelEventPayload("page_view");
   if (!mapped.permitted) return false;
 
   lastTrackedPagePath = cleanPath;
@@ -440,12 +507,16 @@ export function trackMetaCompleteRegistration(input: {
   if (!ensureMetaPixelInitialized("pageview")) return false;
 
   const mapped = buildMetaPixelEventPayload("registration_completed", {
-    registration_method: input.method,
+    content_name: input.method === "oauth" ? "google_oauth_signup" : "email_signup",
+    status: true,
   });
   if (!mapped.permitted) return false;
 
   const ok = dispatchToFbq(mapped.metaEvent, mapped.params, buildOpaqueEventId("reg", uid));
-  if (ok) markRecordedDedup(dedupKey);
+  if (ok) {
+    markRecordedDedup(dedupKey);
+    if (hasPendingOAuthRegistration(uid)) clearPendingOAuthRegistration();
+  }
   return ok;
 }
 

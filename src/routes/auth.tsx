@@ -27,6 +27,40 @@ export const Route = createFileRoute("/auth")({
   component: AuthPage,
 });
 
+export function formatAuthErrorDisplay(err: unknown): { message: string; status?: number } {
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof err === "object" &&
+          err !== null &&
+          "message" in err &&
+          typeof (err as { message?: unknown }).message === "string"
+        ? (err as { message: string }).message
+        : "Auth failed";
+  const status =
+    typeof err === "object" && err !== null && "status" in err && typeof err.status === "number"
+      ? err.status
+      : undefined;
+  const code =
+    typeof err === "object" && err !== null && "code" in err && typeof err.code === "string"
+      ? err.code
+      : "";
+
+  if (
+    status === 429 ||
+    code === "over_email_send_rate_limit" ||
+    /email rate limit|over_email_send_rate_limit/i.test(rawMessage)
+  ) {
+    return {
+      message:
+        "Email sign-up is temporarily busy because the confirmation email limit was reached. Use Continue with Google above for instant access, or try email sign-up again in a few minutes.",
+      status: 429,
+    };
+  }
+
+  return { message: rawMessage, status };
+}
+
 function AuthPage() {
   const [mode, setMode] = useState<"in" | "up">("in");
   const [email, setEmail] = useState("");
@@ -51,7 +85,7 @@ function AuthPage() {
         const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
         if (error) {
           console.error('FULL AUTH ERROR:', error);
-          setAuthError({ message: error.message, status: error.status });
+          setAuthError(formatAuthErrorDisplay(error));
           return;
         }
         toast.success("Welcome back");
@@ -67,7 +101,7 @@ function AuthPage() {
         });
         if (error) {
           console.error('FULL AUTH ERROR:', error);
-          setAuthError({ message: error.message, status: error.status });
+          setAuthError(formatAuthErrorDisplay(error));
           return;
         }
         if (!data.session) {
@@ -89,11 +123,7 @@ function AuthPage() {
       }
     } catch (err) {
       console.error('FULL AUTH ERROR:', err);
-      const message = err instanceof Error ? err.message : "Auth failed";
-      const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number"
-        ? err.status
-        : undefined;
-      setAuthError({ message, status });
+      setAuthError(formatAuthErrorDisplay(err));
     } finally {
       setLoading(false);
     }

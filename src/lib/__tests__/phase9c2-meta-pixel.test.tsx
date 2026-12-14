@@ -9,15 +9,29 @@ const { nativeState, trackInsertMock } = vi.hoisted(() => ({
   trackInsertMock: vi.fn().mockResolvedValue({ error: null }),
 }));
 
-vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children, to, className }: { children: React.ReactNode; to: string; className?: string }) =>
-    React.createElement("a", { href: to, className }, children),
-  useRouterState: ({ select }: { select: (s: { location: { pathname: string } }) => string }) =>
-    select({
-      location: {
-        pathname: (globalThis as any).window?.location?.pathname ?? "/",
-      },
-    }),
+vi.mock("@tanstack/react-router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tanstack/react-router")>();
+  return {
+    ...actual,
+    createFileRoute: () => () => ({}),
+    useNavigate: () => vi.fn(),
+    Link: ({ children, to, className }: { children: React.ReactNode; to: string; className?: string }) =>
+      React.createElement("a", { href: to, className }, children),
+    useRouterState: ({ select }: { select: (s: { location: { pathname: string } }) => string }) =>
+      select({
+        location: {
+          pathname: (globalThis as any).window?.location?.pathname ?? "/",
+        },
+      }),
+  };
+});
+
+vi.mock("@/lib/native-oauth", () => ({
+  signInWithGoogleNative: vi.fn(),
+}));
+
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), error: vi.fn() },
 }));
 
 vi.mock("@/integrations/supabase/nativeStorage", () => ({
@@ -35,14 +49,18 @@ vi.mock("@/integrations/supabase/client", () => ({
 
 import {
   buildOpaqueEventId,
+  clearPendingOAuthRegistration,
   ensureMetaPixelInitialized,
   getMarketingConsent,
+  hasPendingOAuthRegistration,
   isApprovedCheckoutPixelPath,
   isApprovedPublicPixelPath,
   isAuthorizedMetaDomain,
   isEligibleNewRegistration,
+  isGenuineNewOAuthSignupUser,
   isMetaTrackingEnabled,
   isSafeBrowserLocationForMeta,
+  markPendingOAuthRegistration,
   resetMetaPixelRuntimeForTests,
   sanitizePixelPagePath,
   setMarketingConsent,
@@ -55,6 +73,7 @@ import {
 } from "@/lib/meta-pixel";
 import { META_PIXEL_ID, buildMetaPixelEventPayload } from "@/lib/meta-pixel-mapping";
 import { MetaConsentBanner } from "@/components/MetaConsentBanner";
+import { formatAuthErrorDisplay } from "@/routes/auth";
 import { storeFirstTouchAttribution, readFirstTouchAttribution } from "@/lib/attribution";
 import { track } from "@/lib/track";
 
@@ -74,6 +93,7 @@ function installDomHarness(opts?: {
   preinstallFbq?: boolean;
 }): InstalledDomHarness {
   const localStorageMap = new Map<string, string>();
+  const sessionStorageMap = new Map<string, string>();
   const fbqCalls: unknown[][] = [];
   const appendedScripts: { src: string; attrs: Record<string, string> }[] = [];
   const cookiesSet: string[] = [];
@@ -103,6 +123,15 @@ function installDomHarness(opts?: {
       },
       removeItem: (k: string) => {
         localStorageMap.delete(k);
+      },
+    },
+    sessionStorage: {
+      getItem: (k: string) => sessionStorageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        sessionStorageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        sessionStorageMap.delete(k);
       },
     },
     addEventListener: (name: string, fn: (ev: unknown) => void) => {
@@ -260,7 +289,8 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
     dom.setLocation("njikotrade.com", "/leaderboard", "https:", "?utm_source=meta");
     expect(trackMetaPageView("/leaderboard")).toBe(true);
     const pvCall = fbqQueue.find((c) => c[0] === "track" && c[1] === "PageView");
-    expect(pvCall).toEqual(["track", "PageView", { page_path: "/leaderboard" }]);
+    expect(pvCall).toEqual(["track", "PageView"]);
+    expect((globalThis as any).window.fbq.push).toBe((globalThis as any).window.fbq);
 
     // Withdraw consent -> invokes fbq('consent', 'revoke'), clears _fbp/_fbc cookies, blocks subsequent events even after navigation
     const callsBeforeRevoke = fbqQueue.length;
@@ -395,10 +425,91 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
 
     const regCall = dom.fbqCalls.find((c) => c[0] === "track" && c[1] === "CompleteRegistration");
     expect(regCall).toBeDefined();
-    expect(regCall?.[2]).toEqual({ registration_method: "email" });
+    expect(regCall?.[2]).toEqual({ content_name: "email_signup", status: true });
     const regEventId = (regCall?.[3] as { eventID?: string })?.eventID ?? "";
     expect(regEventId).toBe(buildOpaqueEventId("reg", rawUid));
     expect(regEventId).not.toContain(rawUid);
+
+    // 2b. Google OAuth genuine signup vs existing account < 15 minutes old re-login
+    const oauthUid = "22222222-2222-4222-8222-222222222222";
+    const recentCreatedIso = new Date(now - 2 * 60_000).toISOString();
+    const firstSignInIso = new Date(Date.parse(recentCreatedIso) + 120).toISOString();
+    const reloginSignInIso = new Date(Date.parse(recentCreatedIso) + 28_000).toISOString();
+
+    // Suppresses accounts < 15m old that lack last_sign_in_at, aren't Google OAuth, or re-logged in 28s later
+    expect(
+      isGenuineNewOAuthSignupUser(
+        { id: oauthUid, created_at: recentCreatedIso, last_sign_in_at: null, app_metadata: { provider: "google" } },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isGenuineNewOAuthSignupUser(
+        { id: oauthUid, created_at: recentCreatedIso, last_sign_in_at: firstSignInIso, app_metadata: { provider: "email" } },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isGenuineNewOAuthSignupUser(
+        { id: oauthUid, created_at: recentCreatedIso, last_sign_in_at: reloginSignInIso, app_metadata: { provider: "google" } },
+        now,
+      ),
+    ).toBe(false);
+
+    // Without a pending callback marker, even a fresh account does not have OAuth callback evidence
+    expect(hasPendingOAuthRegistration(oauthUid)).toBe(false);
+
+    const genuineGoogleUser = {
+      id: oauthUid,
+      created_at: recentCreatedIso,
+      last_sign_in_at: firstSignInIso,
+      app_metadata: { provider: "google" },
+    };
+    expect(isGenuineNewOAuthSignupUser(genuineGoogleUser, now)).toBe(true);
+    markPendingOAuthRegistration(oauthUid);
+    expect(hasPendingOAuthRegistration(oauthUid)).toBe(true);
+
+    dom.setLocation("njikotrade.com", "/");
+    expect(trackMetaCompleteRegistration({ userId: oauthUid, method: "oauth" })).toBe(true);
+    // Consuming CompleteRegistration clears the pending marker so it cannot re-fire
+    expect(hasPendingOAuthRegistration(oauthUid)).toBe(false);
+    const oauthRegCall = dom.fbqCalls.filter((c) => c[0] === "track" && c[1] === "CompleteRegistration")[1];
+    expect(oauthRegCall?.[2]).toEqual({ content_name: "google_oauth_signup", status: true });
+
+    // Denying consent clears any pending OAuth marker
+    markPendingOAuthRegistration("33333333-3333-4333-8333-333333333333");
+    setMarketingConsent("denied");
+    expect(hasPendingOAuthRegistration("33333333-3333-4333-8333-333333333333")).toBe(false);
+    clearPendingOAuthRegistration();
+    setMarketingConsent("granted");
+
+    // 2c. Banner overlap & OAuth callback/session safety checks
+    const rootSrc = fs.readFileSync(path.resolve(process.cwd(), "src/routes/__root.tsx"), "utf8");
+    const consentSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/MetaConsentBanner.tsx"), "utf8");
+    const appBannerSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/AppDownloadBanner.tsx"), "utf8");
+    const authCallbackSrc = fs.readFileSync(path.resolve(process.cwd(), "src/routes/auth_.callback.tsx"), "utf8");
+    const authSrc = fs.readFileSync(path.resolve(process.cwd(), "src/routes/auth.tsx"), "utf8");
+
+    expect(rootSrc).toContain("flex-col gap-2");
+    expect(rootSrc).toContain("hasPendingOAuthRegistration");
+    expect(rootSrc).toContain("isGenuineNewOAuthSignupUser");
+    expect(consentSrc).not.toContain("fixed bottom-20");
+    expect(appBannerSrc).not.toContain("fixed inset-x-0 bottom-20");
+    expect(authCallbackSrc).toContain("setSession");
+    expect(authCallbackSrc).toContain("markPendingOAuthRegistration");
+    expect(authSrc).toContain("over_email_send_rate_limit");
+    expect(authSrc).toContain("Continue with Google");
+
+    expect(formatAuthErrorDisplay({ message: "email rate limit exceeded", status: 429 })).toEqual({
+      message:
+        "Email sign-up is temporarily busy because the confirmation email limit was reached. Use Continue with Google above for instant access, or try email sign-up again in a few minutes.",
+      status: 429,
+    });
+    expect(formatAuthErrorDisplay({ message: "over_email_send_rate_limit", code: "over_email_send_rate_limit" }).status).toBe(429);
+    expect(formatAuthErrorDisplay({ message: "Invalid login credentials", status: 400 })).toEqual({
+      message: "Invalid login credentials",
+      status: 400,
+    });
 
     // 3. InitiateCheckout & Purchase deduplication + currency handling (USDT -> catalogue USD) + exclusions
     dom.setLocation("njikotrade.com", "/wallet");
