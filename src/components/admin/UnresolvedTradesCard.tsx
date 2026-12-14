@@ -3,8 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/integrations/supabase/client";
 import { AdminActionConfirmDialog } from "@/components/admin/AdminConfirmDialog";
+import { adminListUnresolvedTrades, flagUnresolvedTradesAdmin } from "@/lib/admin-security.functions";
+import { useAdminStepUp } from "@/lib/admin-stepup";
 
 export type UnresolvedTradeRow = {
   id: string;
@@ -24,22 +25,30 @@ export type UnresolvedTradeRow = {
  */
 export function UnresolvedTradesCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const [confirmSweep, setConfirmSweep] = useState(false);
 
   const unresolvedQ = useQuery({
-    queryKey: ["admin", "unresolved"],
+    queryKey: ["admin", "unresolved", token],
     queryFn: async () => {
-      const { data, error } = await supabase.rpc("admin_list_unresolved_trades");
-      if (error) throw error;
-      return (data as UnresolvedTradeRow[]) ?? [];
+      try {
+        const data = await adminListUnresolvedTrades({
+          data: { stepUpToken: token ?? undefined },
+        });
+        return (data as UnresolvedTradeRow[]) ?? [];
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
     },
   });
 
   const runSweep = useMutation({
     mutationFn: async () => {
-      const { data, error } = await supabase.rpc("flag_unresolved_trades");
-      if (error) throw error;
-      return Number(data ?? 0);
+      const count = await flagUnresolvedTradesAdmin({
+        data: { stepUpToken: token ?? undefined },
+      });
+      return Number(count ?? 0);
     },
     onSuccess: (count) => {
       setConfirmSweep(false);
@@ -51,9 +60,10 @@ export function UnresolvedTradesCard() {
       void qc.invalidateQueries({ queryKey: ["admin", "unresolved"] });
       void qc.invalidateQueries({ queryKey: ["admin", "users"] });
     },
-    onError: (e: Error) => {
+    onError: (e: unknown) => {
       setConfirmSweep(false);
-      toast.error(e.message || "Sweep failed");
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Sweep failed");
     },
   });
 

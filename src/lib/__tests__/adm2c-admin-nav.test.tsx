@@ -7,12 +7,16 @@ const {
   fromMock,
   toastSuccess,
   toastError,
+  grantAdminRoleMock,
+  flagUnresolvedTradesAdminMock,
   hookState,
 } = vi.hoisted(() => ({
   rpcMock: vi.fn(),
   fromMock: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
+  grantAdminRoleMock: vi.fn(),
+  flagUnresolvedTradesAdminMock: vi.fn(),
   hookState: {
     states: [] as unknown[],
     refs: [] as { current: unknown }[],
@@ -134,6 +138,18 @@ vi.mock("@/lib/session", () => ({
   useSession: () => ({ user: { id: "admin-1" } }),
 }));
 
+vi.mock("@/lib/admin-stepup", () => ({
+  AdminStepUpProvider: ({ children }: { children: React.ReactNode }) => children,
+  useAdminStepUp: () => ({
+    token: null,
+    expiresAt: null,
+    setStepUp: vi.fn(),
+    clearStepUp: vi.fn(),
+    handleStepUpError: () => false,
+  }),
+  isStepUpRequiredError: () => false,
+}));
+
 vi.mock("@/lib/expiry", () => ({
   expiresAt: () => Date.now() + 60_000,
 }));
@@ -141,6 +157,41 @@ vi.mock("@/lib/expiry", () => ({
 vi.mock("@/lib/admin-credentials.functions", () => ({
   getGeminiConfigSummary: vi.fn(), saveGeminiKeyConfig: vi.fn(), testSavedGeminiKey: vi.fn(),
   getPaymentProviderSummary: vi.fn(), savePaymentProviderConfig: vi.fn(),
+}));
+
+vi.mock("@/lib/admin-security.functions", () => ({
+  getAdminStepUpStatus: vi.fn().mockResolvedValue({ hasPin: true, lockedUntil: null }),
+  issueAdminStepUp: vi.fn(),
+  revokeAdminStepUp: vi.fn(),
+  changeAdminPin: vi.fn(),
+  listAdminAuditLogs: vi.fn().mockResolvedValue([]),
+  listAiPrompts: vi.fn().mockResolvedValue([]),
+  getAiPromptForEdit: vi.fn(),
+  saveAiPromptVersion: vi.fn(),
+  activateAiPromptVersion: vi.fn(),
+  adminListUsers: vi.fn().mockResolvedValue([]),
+  adjustUserCredits: vi.fn(),
+  adminResetFreeScans: vi.fn(),
+  grantAdminRole: grantAdminRoleMock,
+  adminSetCreatorFlags: vi.fn(),
+  adminListTrades: vi.fn().mockResolvedValue([]),
+  setTradeStatusAdmin: vi.fn(),
+  adminListPayouts: vi.fn().mockResolvedValue([]),
+  adminResolvePayout: vi.fn(),
+  adminListUnresolvedTrades: vi.fn().mockResolvedValue([]),
+  flagUnresolvedTradesAdmin: flagUnresolvedTradesAdminMock,
+  savePaymentMethodFlags: vi.fn(),
+  saveCreatorRevenueShare: vi.fn(),
+  saveCommunityLinks: vi.fn(),
+  getScanFieldMapAdmin: vi.fn().mockResolvedValue({}),
+  saveScanFieldMapAdmin: vi.fn(),
+  saveMinStopSettingsAdmin: vi.fn(),
+  saveMonetizationSettingsAdmin: vi.fn(),
+  saveAdNetworkAdmin: vi.fn(),
+  saveSocialLinkAdmin: vi.fn(),
+  saveTutorialLinkAdmin: vi.fn(),
+  deleteTutorialLinkAdmin: vi.fn(),
+  reorderTutorialLinkAdmin: vi.fn(),
 }));
 
 vi.mock("@/lib/ai-config.functions", () => ({
@@ -233,7 +284,7 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetAllHarness();
-    hookState.queryResults.set(JSON.stringify(["admin", "users", ""]), [
+    hookState.queryResults.set(JSON.stringify(["admin", "users", "", null]), [
       {
         id: "u-1",
         handle: "alice",
@@ -249,10 +300,13 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
         payout_approved: false,
       },
     ]);
-    hookState.queryResults.set(JSON.stringify(["admin", "security-user-lookup", ""]), [
+    hookState.queryResults.set(JSON.stringify(["admin", "security-user-lookup", "", null]), [
       { id: "u-2", handle: "bob_ops", display_name: "Bob" },
     ]);
-    hookState.queryResults.set(JSON.stringify(["admin", "pin-configured"]), true);
+    hookState.queryResults.set(JSON.stringify(["admin", "pin-configured"]), {
+      hasPin: true,
+      lockedUntil: null,
+    });
   });
 
   it("defines the exact 11 grouped Admin sections in order", () => {
@@ -398,7 +452,7 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
     // 10. System Health & 11. Security & Settings
     expect(htmlBySection.get("system-health")).toContain("Chart storage");
     expect(htmlBySection.get("security")).toContain("Administrator grant controls");
-    expect(htmlBySection.get("security")).toContain("Admin PIN information");
+    expect(htmlBySection.get("security")).toContain("Admin PIN &amp; step-up authorization");
     expect(htmlBySection.get("security")).toContain("@bob_ops");
     expect(htmlBySection.get("security")).toContain("6-digit Admin PIN configured");
 
@@ -433,15 +487,16 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
 
   it("mounts UnresolvedTradesCard without triggering flag_unresolved_trades on navigation", () => {
     renderToStaticMarkup(React.createElement(UnresolvedTradesCard));
+    expect(flagUnresolvedTradesAdminMock).not.toHaveBeenCalled();
     expect(rpcMock).not.toHaveBeenCalledWith("flag_unresolved_trades");
   });
 
   it("preserves ADM-2B confirmation and duplicate-submission protection in SecuritySettingsSection Make admin flow", async () => {
-    let resolveRpc!: (val: { data: null; error: null }) => void;
-    rpcMock.mockImplementation(
+    let resolveGrant!: (val: null) => void;
+    grantAdminRoleMock.mockImplementation(
       () =>
-        new Promise<{ data: null; error: null }>((resolve) => {
-          resolveRpc = resolve;
+        new Promise<null>((resolve) => {
+          resolveGrant = resolve;
         }),
     );
 
@@ -450,9 +505,9 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
     const grantButtons = findElements(tree, (el) => el.props?.onClick && String(el.props.children) === "Make admin");
     expect(grantButtons).toHaveLength(1);
 
-    // Clicking button opens confirmation dialog without firing RPC yet.
+    // Clicking button opens confirmation dialog without firing mutation yet.
     grantButtons[0].props.onClick();
-    expect(rpcMock).not.toHaveBeenCalled();
+    expect(grantAdminRoleMock).not.toHaveBeenCalled();
 
     resetHookCursors();
     tree = SecuritySettingsSection();
@@ -460,11 +515,11 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
     expect(dialog.open).toBe(true);
     expect(dialog.targetLabel).toContain("@bob_ops");
 
-    // Cancelling fires zero RPC calls.
+    // Cancelling fires zero server calls.
     dialog.onOpenChange(false);
-    expect(rpcMock).not.toHaveBeenCalled();
+    expect(grantAdminRoleMock).not.toHaveBeenCalled();
 
-    // Re-open, double confirm while pending -> invokes grant_admin_role once.
+    // Re-open, double confirm while pending -> invokes grantAdminRole once.
     resetHookCursors();
     tree = SecuritySettingsSection();
     findElements(tree, (el) => el.props?.onClick && String(el.props.children) === "Make admin")[0].props.onClick();
@@ -474,10 +529,15 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
     dialog.onConfirm();
     dialog.onConfirm();
 
-    resolveRpc({ data: null, error: null });
+    resolveGrant(null);
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(rpcMock).toHaveBeenCalledTimes(1);
-    expect(rpcMock).toHaveBeenCalledWith("grant_admin_role", { _user_id: "u-2" });
+    expect(grantAdminRoleMock).toHaveBeenCalledTimes(1);
+    expect(grantAdminRoleMock).toHaveBeenCalledWith({
+      data: {
+        stepUpToken: undefined,
+        userId: "u-2",
+      },
+    });
   });
 });

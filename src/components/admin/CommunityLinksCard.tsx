@@ -4,7 +4,8 @@ import { Loader2, Save } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { supabase } from "@/integrations/supabase/client";
+import { saveCommunityLinks, type CommunityLinksPayload } from "@/lib/admin-security.functions";
+import { useAdminStepUp } from "@/lib/admin-stepup";
 import { EMPTY_LINKS, normalizeSupportLink, useCommunityLinks, type CommunityLinks } from "@/lib/community";
 
 const FIELDS: { key: keyof CommunityLinks; label: string; placeholder: string }[] = [
@@ -21,6 +22,7 @@ const FIELDS: { key: keyof CommunityLinks; label: string; placeholder: string }[
 /** Admin editor for the public community & social links. */
 export function CommunityLinksCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const { data } = useCommunityLinks();
   const [form, setForm] = useState<CommunityLinks>(EMPTY_LINKS);
 
@@ -38,18 +40,22 @@ export function CommunityLinksCard() {
           if (raw && !/^https?:\/\//i.test(raw)) throw new Error(`${key} must start with http:// or https://`);
           return [key, raw || null];
         }),
-      );
-      const { error } = await supabase
-        .from("platform_settings")
-        .update({ ...payload, updated_at: new Date().toISOString() })
-        .eq("id", true);
-      if (error) throw error;
+      ) as CommunityLinksPayload;
+      await saveCommunityLinks({
+        data: {
+          stepUpToken: token ?? undefined,
+          payload,
+        },
+      });
     },
     onSuccess: () => {
       toast.success("Community links saved");
       qc.invalidateQueries({ queryKey: ["community-links"] });
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : "Could not save links"),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Could not save links");
+    },
   });
 
   return (

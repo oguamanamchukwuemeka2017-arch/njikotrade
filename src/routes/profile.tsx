@@ -12,6 +12,7 @@ import { avatarFor } from "@/lib/mock";
 import { FEED_TRADE_COLUMNS, type FeedTrade } from "@/lib/feed";
 import { ManualSignalSheet } from "@/components/ManualSignalSheet";
 import { manualSignalEligibility, manualSignalTier } from "@/lib/creator-tier";
+import { revokeAdminStepUp } from "@/lib/admin-security.functions";
 
 export const Route = createFileRoute("/profile")({
   head: () => ({
@@ -170,7 +171,7 @@ function Profile() {
       <Button
         variant="ghost"
         className="mt-2 w-full rounded-full text-muted-foreground"
-        onClick={async () => { await supabase.auth.signOut(); navigate({ to: "/auth" }); }}
+        onClick={async () => { await revokeAdminStepUp({ data: {} }).catch(() => {}); await supabase.auth.signOut(); navigate({ to: "/auth" }); }}
       >
         Sign out
       </Button>

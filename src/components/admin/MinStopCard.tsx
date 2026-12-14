@@ -4,6 +4,8 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
+import { saveMinStopSettingsAdmin } from "@/lib/admin-security.functions";
+import { useAdminStepUp } from "@/lib/admin-stepup";
 
 /**
  * Admin: minimum stop distance (price points) used by `scan-engine.server.ts`
@@ -11,6 +13,7 @@ import { supabase } from "@/integrations/supabase/client";
  * existing stored thresholds (`min_stop_xauusd = 8`, `min_stop_btcusd = 60`).
  */
 export function MinStopCard() {
+  const { token, handleStepUpError } = useAdminStepUp();
   const [v, setV] = useState({ min_stop_xauusd: 8, min_stop_btcusd: 60 });
   const [saving, setSaving] = useState(false);
 
@@ -31,17 +34,21 @@ export function MinStopCard() {
 
   const save = async () => {
     setSaving(true);
-    const { error } = await supabase
-      .from("monetization_settings")
-      .update({
-        min_stop_xauusd: Math.max(0, Number(v.min_stop_xauusd) || 0),
-        min_stop_btcusd: Math.max(0, Number(v.min_stop_btcusd) || 0),
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", true);
-    setSaving(false);
-    if (error) toast.error("Could not save stop settings");
-    else toast.success("Minimum stop distances saved");
+    try {
+      await saveMinStopSettingsAdmin({
+        data: {
+          stepUpToken: token ?? undefined,
+          minStopXauusd: Math.max(0, Number(v.min_stop_xauusd) || 0),
+          minStopBtcusd: Math.max(0, Number(v.min_stop_btcusd) || 0),
+        },
+      });
+      toast.success("Minimum stop distances saved");
+    } catch (e) {
+      handleStepUpError(e);
+      toast.error(e instanceof Error ? e.message : "Could not save stop settings");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (

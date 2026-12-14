@@ -10,12 +10,20 @@ const {
   fromMock,
   toastSuccess,
   toastError,
+  adjustUserCreditsMock,
+  adminResetFreeScansMock,
+  grantAdminRoleMock,
+  setTradeStatusAdminMock,
   hookState,
 } = vi.hoisted(() => ({
   rpcMock: vi.fn(),
   fromMock: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
+  adjustUserCreditsMock: vi.fn(),
+  adminResetFreeScansMock: vi.fn(),
+  grantAdminRoleMock: vi.fn(),
+  setTradeStatusAdminMock: vi.fn(),
   hookState: {
     states: [] as unknown[],
     refs: [] as { current: unknown }[],
@@ -130,6 +138,18 @@ vi.mock("@/lib/session", () => ({
   useSession: () => ({ user: { id: "admin-1" } }),
 }));
 
+vi.mock("@/lib/admin-stepup", () => ({
+  AdminStepUpProvider: ({ children }: { children: React.ReactNode }) => children,
+  useAdminStepUp: () => ({
+    token: null,
+    expiresAt: null,
+    setStepUp: vi.fn(),
+    clearStepUp: vi.fn(),
+    handleStepUpError: () => false,
+  }),
+  isStepUpRequiredError: () => false,
+}));
+
 vi.mock("@/lib/expiry", () => ({
   expiresAt: () => Date.now() + 60_000,
 }));
@@ -137,6 +157,41 @@ vi.mock("@/lib/expiry", () => ({
 vi.mock("@/lib/admin-credentials.functions", () => ({
   getGeminiConfigSummary: vi.fn(), saveGeminiKeyConfig: vi.fn(), testSavedGeminiKey: vi.fn(),
   getPaymentProviderSummary: vi.fn(), savePaymentProviderConfig: vi.fn(),
+}));
+
+vi.mock("@/lib/admin-security.functions", () => ({
+  getAdminStepUpStatus: vi.fn().mockResolvedValue({ hasPin: true, lockedUntil: null }),
+  issueAdminStepUp: vi.fn(),
+  revokeAdminStepUp: vi.fn(),
+  changeAdminPin: vi.fn(),
+  listAdminAuditLogs: vi.fn().mockResolvedValue([]),
+  listAiPrompts: vi.fn().mockResolvedValue([]),
+  getAiPromptForEdit: vi.fn(),
+  saveAiPromptVersion: vi.fn(),
+  activateAiPromptVersion: vi.fn(),
+  adminListUsers: vi.fn().mockResolvedValue([]),
+  adjustUserCredits: adjustUserCreditsMock,
+  adminResetFreeScans: adminResetFreeScansMock,
+  grantAdminRole: grantAdminRoleMock,
+  adminSetCreatorFlags: vi.fn(),
+  adminListTrades: vi.fn().mockResolvedValue([]),
+  setTradeStatusAdmin: setTradeStatusAdminMock,
+  adminListPayouts: vi.fn().mockResolvedValue([]),
+  adminResolvePayout: vi.fn(),
+  adminListUnresolvedTrades: vi.fn().mockResolvedValue([]),
+  flagUnresolvedTradesAdmin: vi.fn(),
+  savePaymentMethodFlags: vi.fn(),
+  saveCreatorRevenueShare: vi.fn(),
+  saveCommunityLinks: vi.fn(),
+  getScanFieldMapAdmin: vi.fn().mockResolvedValue({}),
+  saveScanFieldMapAdmin: vi.fn(),
+  saveMinStopSettingsAdmin: vi.fn(),
+  saveMonetizationSettingsAdmin: vi.fn(),
+  saveAdNetworkAdmin: vi.fn(),
+  saveSocialLinkAdmin: vi.fn(),
+  saveTutorialLinkAdmin: vi.fn(),
+  deleteTutorialLinkAdmin: vi.fn(),
+  reorderTutorialLinkAdmin: vi.fn(),
 }));
 
 vi.mock("@/lib/ai-config.functions", () => ({
@@ -224,7 +279,7 @@ describe("ADM-2B — Immediate Admin Safety", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetAllHarness();
-    hookState.queryResults.set(JSON.stringify(["admin", "users", ""]), [
+    hookState.queryResults.set(JSON.stringify(["admin", "users", "", null]), [
       {
         id: "user-123",
         handle: "trader_alice",
@@ -240,7 +295,7 @@ describe("ADM-2B — Immediate Admin Safety", () => {
         payout_approved: false,
       },
     ]);
-    hookState.queryResults.set(JSON.stringify(["admin", "trades", "All"]), [
+    hookState.queryResults.set(JSON.stringify(["admin", "trades", "All", null]), [
       {
         id: "trade-789",
         user_id: "user-123",
@@ -271,52 +326,79 @@ describe("ADM-2B — Immediate Admin Safety", () => {
     expect(rpcMock).not.toHaveBeenCalled();
   });
 
-  it("requires confirmation for +100 CR, -100 CR, Reset 3 Free Scans, and Make admin; cancel performs no RPC", async () => {
-    rpcMock.mockResolvedValue({ data: null, error: null });
+  it("requires confirmation for +100 CR, -100 CR, Reset 3 Free Scans, and Make admin; cancel performs no mutation", async () => {
+    adjustUserCreditsMock.mockResolvedValue(null);
+    adminResetFreeScansMock.mockResolvedValue(null);
+    grantAdminRoleMock.mockResolvedValue(null);
 
     const cases: Array<{
       buttonText: string;
-      expectedRpc: string;
+      expectedFn: ReturnType<typeof vi.fn>;
       expectedArgs: Record<string, unknown>;
       expectedTitle: string;
     }> = [
       {
         buttonText: "+ 100 CR",
-        expectedRpc: "adjust_credits",
-        expectedArgs: { _user_id: "user-123", _delta: 100, _description: "Admin credit grant" },
+        expectedFn: adjustUserCreditsMock,
+        expectedArgs: {
+          data: {
+            stepUpToken: undefined,
+            userId: "user-123",
+            delta: 100,
+            description: "Admin credit grant",
+          },
+        },
         expectedTitle: "Add 100 credits?",
       },
       {
         buttonText: "− 100 CR",
-        expectedRpc: "adjust_credits",
-        expectedArgs: { _user_id: "user-123", _delta: -100, _description: "Admin credit deduct" },
+        expectedFn: adjustUserCreditsMock,
+        expectedArgs: {
+          data: {
+            stepUpToken: undefined,
+            userId: "user-123",
+            delta: -100,
+            description: "Admin credit deduct",
+          },
+        },
         expectedTitle: "Remove 100 credits?",
       },
       {
         buttonText: "Reset 3 Free Scans",
-        expectedRpc: "admin_reset_free_scans",
-        expectedArgs: { _user_id: "user-123", _count: 3 },
+        expectedFn: adminResetFreeScansMock,
+        expectedArgs: {
+          data: {
+            stepUpToken: undefined,
+            userId: "user-123",
+            count: 3,
+          },
+        },
         expectedTitle: "Reset three free scans?",
       },
       {
         buttonText: "Make admin",
-        expectedRpc: "grant_admin_role",
-        expectedArgs: { _user_id: "user-123" },
+        expectedFn: grantAdminRoleMock,
+        expectedArgs: {
+          data: {
+            stepUpToken: undefined,
+            userId: "user-123",
+          },
+        },
         expectedTitle: "Grant admin role?",
       },
     ];
 
     for (const c of cases) {
       resetAllHarness();
-      rpcMock.mockClear();
+      c.expectedFn.mockClear();
 
       let tree = renderUsersTab();
       const buttons = findElements(tree, (el) => el.props?.onClick && String(el.props.children) === c.buttonText);
       expect(buttons).toHaveLength(1);
 
-      // Clicking action button opens confirmation dialog without firing RPC yet.
+      // Clicking action button opens confirmation dialog without firing mutation yet.
       buttons[0].props.onClick();
-      expect(rpcMock).not.toHaveBeenCalled();
+      expect(c.expectedFn).not.toHaveBeenCalled();
 
       tree = renderUsersTab();
       let dialog = getConfirmDialogProps(tree);
@@ -327,12 +409,12 @@ describe("ADM-2B — Immediate Admin Safety", () => {
 
       // Cancelling performs no mutation and closes dialog.
       dialog.onOpenChange(false);
-      expect(rpcMock).not.toHaveBeenCalled();
+      expect(c.expectedFn).not.toHaveBeenCalled();
       tree = renderUsersTab();
       dialog = getConfirmDialogProps(tree);
       expect(dialog.open).toBe(false);
 
-      // Re-open and confirm invokes the exact server RPC once.
+      // Re-open and confirm invokes the exact server function once.
       const reopenButtons = findElements(tree, (el) => el.props?.onClick && String(el.props.children) === c.buttonText);
       reopenButtons[0].props.onClick();
       tree = renderUsersTab();
@@ -343,17 +425,17 @@ describe("ADM-2B — Immediate Admin Safety", () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      expect(rpcMock).toHaveBeenCalledTimes(1);
-      expect(rpcMock).toHaveBeenCalledWith(c.expectedRpc, c.expectedArgs);
+      expect(c.expectedFn).toHaveBeenCalledTimes(1);
+      expect(c.expectedFn).toHaveBeenCalledWith(c.expectedArgs);
     }
   });
 
   it("prevents duplicate submissions on rapid confirm clicks while user action is in flight", async () => {
-    let resolveRpc!: (val: { data: null; error: null }) => void;
-    rpcMock.mockImplementation(
+    let resolveGrant!: (val: null) => void;
+    grantAdminRoleMock.mockImplementation(
       () =>
-        new Promise<{ data: null; error: null }>((resolve) => {
-          resolveRpc = resolve;
+        new Promise<null>((resolve) => {
+          resolveGrant = resolve;
         }),
     );
 
@@ -365,7 +447,7 @@ describe("ADM-2B — Immediate Admin Safety", () => {
     const dialog = getConfirmDialogProps(tree);
     expect(dialog.open).toBe(true);
 
-    // Rapid duplicate confirm clicks before settlement should invoke RPC only once.
+    // Rapid duplicate confirm clicks before settlement should invoke server fn only once.
     dialog.onConfirm();
     dialog.onConfirm();
 
@@ -383,22 +465,27 @@ describe("ADM-2B — Immediate Admin Safety", () => {
     );
     expect(disabledBtns).toHaveLength(4);
 
-    resolveRpc({ data: null, error: null });
+    resolveGrant(null);
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(rpcMock).toHaveBeenCalledTimes(1);
-    expect(rpcMock).toHaveBeenCalledWith("grant_admin_role", { _user_id: "user-123" });
+    expect(grantAdminRoleMock).toHaveBeenCalledTimes(1);
+    expect(grantAdminRoleMock).toHaveBeenCalledWith({
+      data: {
+        stepUpToken: undefined,
+        userId: "user-123",
+      },
+    });
 
     tree = renderUsersTab();
     expect(getConfirmDialogProps(tree).open).toBe(false);
   });
 
   it("requires confirmation for trade status overrides (WIN/LOSS/VOID/PENDING), cancels cleanly, and guards duplicate confirm clicks", async () => {
-    let resolveTradeRpc!: (val: { data: null; error: null }) => void;
-    rpcMock.mockImplementation(
+    let resolveTradeMut!: (val: null) => void;
+    setTradeStatusAdminMock.mockImplementation(
       () =>
-        new Promise<{ data: null; error: null }>((resolve) => {
-          resolveTradeRpc = resolve;
+        new Promise<null>((resolve) => {
+          resolveTradeMut = resolve;
         }),
     );
 
@@ -411,12 +498,12 @@ describe("ADM-2B — Immediate Admin Safety", () => {
 
     for (const s of statusButtons) {
       resetAllHarness();
-      rpcMock.mockClear();
+      setTradeStatusAdminMock.mockClear();
 
       let tree = renderTradesTab();
       const btn = findElements(tree, (el) => el.type === "button" && el.props?.title === s.title)[0];
       btn.props.onClick();
-      expect(rpcMock).not.toHaveBeenCalled();
+      expect(setTradeStatusAdminMock).not.toHaveBeenCalled();
 
       tree = renderTradesTab();
       let dialog = getConfirmDialogProps(tree);
@@ -425,13 +512,13 @@ describe("ADM-2B — Immediate Admin Safety", () => {
       expect(dialog.targetLabel).toContain("XAUUSD H1");
       expect(dialog.targetLabel).toContain("trade-789");
 
-      // Cancel must invoke zero RPC calls.
+      // Cancel must invoke zero server calls.
       dialog.onOpenChange(false);
-      expect(rpcMock).not.toHaveBeenCalled();
+      expect(setTradeStatusAdminMock).not.toHaveBeenCalled();
       tree = renderTradesTab();
       expect(getConfirmDialogProps(tree).open).toBe(false);
 
-      // Re-open, double-confirm while in-flight -> single set_trade_status RPC.
+      // Re-open, double-confirm while in-flight -> single setTradeStatusAdmin call.
       const btnAgain = findElements(tree, (el) => el.type === "button" && el.props?.title === s.title)[0];
       btnAgain.props.onClick();
       tree = renderTradesTab();
@@ -439,13 +526,16 @@ describe("ADM-2B — Immediate Admin Safety", () => {
       dialog.onConfirm();
       dialog.onConfirm();
 
-      resolveTradeRpc({ data: null, error: null });
+      resolveTradeMut(null);
       await new Promise((r) => setTimeout(r, 0));
 
-      expect(rpcMock).toHaveBeenCalledTimes(1);
-      expect(rpcMock).toHaveBeenCalledWith("set_trade_status", {
-        _trade_id: "trade-789",
-        _status: s.status,
+      expect(setTradeStatusAdminMock).toHaveBeenCalledTimes(1);
+      expect(setTradeStatusAdminMock).toHaveBeenCalledWith({
+        data: {
+          stepUpToken: undefined,
+          tradeId: "trade-789",
+          status: s.status,
+        },
       });
     }
   });

@@ -1,20 +1,29 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
-import { supabase } from "@/integrations/supabase/client";
+import { savePaymentMethodFlags } from "@/lib/admin-security.functions";
+import { useAdminStepUp } from "@/lib/admin-stepup";
 import { PAYMENT_FLAGS_KEY, usePaymentFlags, type PaymentFlags } from "@/lib/payment-flags";
 
 /** Admin: turn USD and USDT checkout on or off for everyone. */
 export function PaymentMethodsCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const { data } = usePaymentFlags();
   const save = useMutation({
     mutationFn: async (patch: Partial<PaymentFlags>) => {
-      const { error } = await supabase.from("platform_settings").update({ ...patch, updated_at: new Date().toISOString() }).eq("id", true);
-      if (error) throw error;
+      await savePaymentMethodFlags({
+        data: {
+          stepUpToken: token ?? undefined,
+          patch,
+        },
+      });
     },
     onSuccess: () => { toast.success("Payment methods updated"); void qc.invalidateQueries({ queryKey: PAYMENT_FLAGS_KEY }); },
-    onError: () => toast.error("Could not update payment methods"),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Could not update payment methods");
+    },
   });
   const rows: { key: keyof PaymentFlags; label: string; hint: string }[] = [
     { key: "usd_enabled", label: "USD Payment", hint: "Paystack card checkout in dollars" },

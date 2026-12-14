@@ -116,6 +116,41 @@ vi.mock("@/lib/admin-credentials.functions", () => ({
   getPaymentProviderSummary: vi.fn(), savePaymentProviderConfig: vi.fn(),
 }));
 
+vi.mock("@/lib/admin-security.functions", () => ({
+  getAdminStepUpStatus: vi.fn().mockResolvedValue({ hasPin: true, lockedUntil: null }),
+  issueAdminStepUp: vi.fn(),
+  revokeAdminStepUp: vi.fn(),
+  changeAdminPin: vi.fn(),
+  listAdminAuditLogs: vi.fn().mockResolvedValue([]),
+  listAiPrompts: vi.fn().mockResolvedValue([]),
+  getAiPromptForEdit: vi.fn(),
+  saveAiPromptVersion: vi.fn(),
+  activateAiPromptVersion: vi.fn(),
+  adminListUsers: vi.fn().mockResolvedValue([]),
+  adjustUserCredits: vi.fn(),
+  adminResetFreeScans: vi.fn(),
+  grantAdminRole: vi.fn(),
+  adminSetCreatorFlags: vi.fn(),
+  adminListTrades: vi.fn().mockResolvedValue([]),
+  setTradeStatusAdmin: vi.fn(),
+  adminListPayouts: vi.fn().mockResolvedValue([]),
+  adminResolvePayout: vi.fn(),
+  adminListUnresolvedTrades: vi.fn().mockResolvedValue([]),
+  flagUnresolvedTradesAdmin: vi.fn(),
+  savePaymentMethodFlags: vi.fn(),
+  saveCreatorRevenueShare: vi.fn(),
+  saveCommunityLinks: vi.fn(),
+  getScanFieldMapAdmin: vi.fn().mockResolvedValue({}),
+  saveScanFieldMapAdmin: vi.fn(),
+  saveMinStopSettingsAdmin: vi.fn(),
+  saveMonetizationSettingsAdmin: vi.fn(),
+  saveAdNetworkAdmin: vi.fn(),
+  saveSocialLinkAdmin: vi.fn(),
+  saveTutorialLinkAdmin: vi.fn(),
+  deleteTutorialLinkAdmin: vi.fn(),
+  reorderTutorialLinkAdmin: vi.fn(),
+}));
+
 vi.mock("@/lib/ai-config.functions", () => ({
   testGeminiKey: vi.fn(),
   geminiKeyStatus: vi.fn(),
@@ -285,7 +320,7 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetAllHarness();
-    hookState.queryResults.set(JSON.stringify(["admin", "trades", "All"]), sampleTrades);
+    hookState.queryResults.set(JSON.stringify(["admin", "trades", "All", null]), sampleTrades);
     hookState.queryResults.set(JSON.stringify(["admin", "metrics"]), {
       users: 42,
       trades: 120,
@@ -309,14 +344,14 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
       usd_enabled: false,
       usdt_enabled: true,
     });
-    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "blockbee"]), {
-      hasSecretLive: true, secretLiveMasked: "bb_liv�1234",
+    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "blockbee", null]), {
+      hasSecretLive: true, secretLiveMasked: "bb_liv�1234",
     });
-    hookState.queryResults.set(JSON.stringify(["gemini-key-status"]), { source: "env" });
-    hookState.queryResults.set(JSON.stringify(["ai_provider_config", "gemini"]), { customConfigured: false, customMasked: null });
-    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "korapay"]), { live: true });
-    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "paystack"]), null);
-    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "crypto"]), { live: false });
+    hookState.queryResults.set(JSON.stringify(["gemini-key-status", null]), { source: "env" });
+    hookState.queryResults.set(JSON.stringify(["ai_provider_config", "gemini", null]), { customConfigured: false, customMasked: null });
+    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "korapay", null]), { live: true });
+    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "paystack", null]), null);
+    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "crypto", null]), { live: false });
     hookState.queryResults.set(JSON.stringify(["admin", "acquisition-funnel", "all"]), {
       period: "all",
       since: null,
@@ -402,7 +437,7 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
       usd_enabled: true,
       usdt_enabled: true,
     });
-    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "blockbee"]), {
+    hookState.queryResults.set(JSON.stringify(["payment_provider_config", "blockbee", null]), {
       hasSecretLive: false,
     });
     resetAllHarness();
@@ -443,9 +478,14 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
     expect(onboardingHtml).toContain("Meta Pixel readiness mapping");
 
     resetAllHarness();
-    hookState.queryResults.set(JSON.stringify(["admin", "pin-configured"]), true);
+    hookState.queryResults.set(JSON.stringify(["admin", "pin-configured"]), {
+      hasPin: true,
+      lockedUntil: null,
+    });
     const securityHtml = renderToStaticMarkup(React.createElement(SecuritySettingsSection));
-    expect(securityHtml).toContain("client-side interface safeguard");
-    expect(securityHtml).toContain("not server-enforced step-up authentication on individual admin RPCs");
+    expect(securityHtml).toContain("6-digit Admin PIN configured");
+    expect(securityHtml).toContain("server-enforced expiring step-up authorization");
+    expect(securityHtml).toContain("admin_stepup_sessions");
+    expect(securityHtml).not.toContain("not server-enforced step-up authentication");
   });
 });

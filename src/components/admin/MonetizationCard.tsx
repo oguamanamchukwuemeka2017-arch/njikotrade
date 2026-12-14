@@ -4,13 +4,15 @@ import { Loader2, Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { AD_NETWORKS, useAdNetworks, useMonetizationSettings } from "@/lib/ads";
+import { saveAdNetworkAdmin, saveMonetizationSettingsAdmin } from "@/lib/admin-security.functions";
+import { useAdminStepUp } from "@/lib/admin-stepup";
 
 /** Admin controls: daily scan gate limits + pluggable ad network credentials. */
 export function MonetizationCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const { data: settings } = useMonetizationSettings();
   const { data: networks = [] } = useAdNetworks();
   const [form, setForm] = useState({ gate_enabled: true, daily_free_scans: 2, daily_ad_unlocks: 2 });
@@ -20,23 +22,24 @@ export function MonetizationCard() {
 
   const saveSettings = useMutation({
     mutationFn: async () => {
-      const { error } = await supabase
-        .from("monetization_settings")
-        .update({
-          gate_enabled: form.gate_enabled,
-          daily_free_scans: Math.max(0, Number(form.daily_free_scans) || 0),
-          daily_ad_unlocks: Math.max(0, Number(form.daily_ad_unlocks) || 0),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", true);
-      if (error) throw error;
+      await saveMonetizationSettingsAdmin({
+        data: {
+          stepUpToken: token ?? undefined,
+          gateEnabled: form.gate_enabled,
+          dailyFreeScans: Math.max(0, Number(form.daily_free_scans) || 0),
+          dailyAdUnlocks: Math.max(0, Number(form.daily_ad_unlocks) || 0),
+        },
+      });
     },
     onSuccess: () => {
       toast.success("Monetization settings saved");
       qc.invalidateQueries({ queryKey: ["monetization-settings"] });
       qc.invalidateQueries({ queryKey: ["scan-gate"] });
     },
-    onError: () => toast.error("Could not save settings"),
+    onError: (e) => {
+      handleStepUpError(e);
+      toast.error(e instanceof Error ? e.message : "Could not save settings");
+    },
   });
 
   return (
@@ -110,29 +113,29 @@ function NetworkRow({
   row?: { network: string; enabled: boolean; credentials: Record<string, string> };
 }) {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const [creds, setCreds] = useState<Record<string, string>>({});
   useEffect(() => setCreds(row?.credentials ?? {}), [row?.credentials]);
 
   const save = useMutation({
     mutationFn: async (patch: { enabled?: boolean; credentials?: Record<string, string> }) => {
-      const { error } = await supabase
-        .from("ad_networks")
-        .upsert(
-          {
-            network: def.key,
-            enabled: patch.enabled ?? row?.enabled ?? false,
-            credentials: patch.credentials ?? creds,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "network" },
-        );
-      if (error) throw error;
+      await saveAdNetworkAdmin({
+        data: {
+          stepUpToken: token ?? undefined,
+          network: def.key,
+          enabled: patch.enabled ?? row?.enabled ?? false,
+          credentials: patch.credentials ?? creds,
+        },
+      });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["ad-networks"] });
       toast.success(`${def.label} updated`);
     },
-    onError: () => toast.error("Could not update network"),
+    onError: (e) => {
+      handleStepUpError(e);
+      toast.error(e instanceof Error ? e.message : "Could not update network");
+    },
   });
 
   const statusMeta =

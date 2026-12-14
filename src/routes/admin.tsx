@@ -34,6 +34,27 @@ import {
   getGeminiConfigSummary, saveGeminiKeyConfig, testSavedGeminiKey,
   getPaymentProviderSummary, savePaymentProviderConfig,
 } from "@/lib/admin-credentials.functions";
+import {
+  activateAiPromptVersion,
+  adjustUserCredits,
+  adminListTrades,
+  adminListUsers,
+  adminResetFreeScans,
+  adminSetCreatorFlags,
+  changeAdminPin,
+  getAdminStepUpStatus,
+  getAiPromptForEdit,
+  grantAdminRole,
+  issueAdminStepUp,
+  listAiPrompts,
+  revokeAdminStepUp,
+  saveAiPromptVersion,
+  saveCreatorRevenueShare,
+  saveSocialLinkAdmin,
+  setTradeStatusAdmin,
+  type AiPromptMeta,
+} from "@/lib/admin-security.functions";
+import { AdminStepUpProvider, useAdminStepUp } from "@/lib/admin-stepup";
 
 export const Route = createFileRoute("/admin")({
   head: () => ({
@@ -77,7 +98,11 @@ function Admin() {
     return <Gate title="Access denied" body="Your account does not have the admin role." />;
   }
 
-  return <AdminPinGate uid={uid}>{renderAdminBody(section, setSection)}</AdminPinGate>;
+  return (
+    <AdminStepUpProvider>
+      <AdminPinGate uid={uid}>{renderAdminBody(section, setSection)}</AdminPinGate>
+    </AdminStepUpProvider>
+  );
 }
 
 export function AdminSectionContent({ section }: { section: AdminSectionId }) {
@@ -146,71 +171,90 @@ export function renderAdminBody(section: AdminSectionId, setSection: (s: AdminSe
   );
 }
 
-const PIN_STORAGE_KEY = "njiko:admin-pin-verified-at";
-const PIN_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
-
-function readVerifiedAt(uid: string): number | null {
-  try {
-    const raw = sessionStorage.getItem(`${PIN_STORAGE_KEY}:${uid}`);
-    if (!raw) return null;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : null;
-  } catch {
-    return null;
-  }
-}
-
 function AdminPinGate({ uid, children }: { uid: string; children: React.ReactNode }) {
-  const hasPinQ = useQuery({
-    queryKey: ["admin-has-pin", uid],
-    queryFn: async () => {
-      const { data, error } = await supabase.rpc("has_admin_pin");
-      if (error) throw error;
-      return !!data;
-    },
+  const { token, expiresAt: stepUpExpiresAt, setStepUp, clearStepUp } = useAdminStepUp();
+  const statusQ = useQuery({
+    queryKey: ["admin-stepup-status", uid],
+    queryFn: () => getAdminStepUpStatus({ data: undefined }),
   });
 
-  const [verifiedAt, setVerifiedAt] = useState<number | null>(() => readVerifiedAt(uid));
   const [pin, setPin] = useState("");
   const [newPin, setNewPin] = useState("");
   const [confirmPin, setConfirmPin] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Expire verification after inactivity.
+  // Revoke step-up token on auth sign-out.
   useEffect(() => {
-    if (!verifiedAt) return;
-    const remaining = PIN_TIMEOUT_MS - (Date.now() - verifiedAt);
-    if (remaining <= 0) {
-      sessionStorage.removeItem(`${PIN_STORAGE_KEY}:${uid}`);
-      setVerifiedAt(null);
-      return;
+    const { data: sub } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT") {
+        if (token) {
+          void revokeAdminStepUp({ data: { token } }).catch(() => {});
+        }
+        clearStepUp();
+      }
+    });
+    return () => sub.subscription.unsubscribe();
+  }, [token, clearStepUp]);
+
+  if (statusQ.isLoading) return <Gate title="Checking access…" body="Verifying admin PIN." />;
+
+  const isExpired = stepUpExpiresAt ? Date.parse(stepUpExpiresAt) <= Date.now() : false;
+  const unlocked = Boolean(token) && !isExpired;
+
+  const lockSession = async () => {
+    const activeToken = token;
+    clearStepUp();
+    if (activeToken) {
+      await revokeAdminStepUp({ data: { token: activeToken } }).catch(() => {});
     }
-    const t = window.setTimeout(() => {
-      sessionStorage.removeItem(`${PIN_STORAGE_KEY}:${uid}`);
-      setVerifiedAt(null);
-    }, remaining);
-    return () => window.clearTimeout(t);
-  }, [verifiedAt, uid]);
+    toast.success("Admin session locked");
+  };
 
-  if (hasPinQ.isLoading) return <Gate title="Checking access…" body="Verifying admin PIN." />;
-
-  const unlocked = verifiedAt !== null && Date.now() - verifiedAt < PIN_TIMEOUT_MS;
-  if (unlocked) return <>{children}</>;
+  if (unlocked) {
+    return (
+      <>
+        <div className="border-b border-border/40 bg-card/60 px-4 py-1.5 text-[11px] text-muted-foreground">
+          <div className="mx-auto flex max-w-6xl items-center justify-between gap-2">
+            <span>
+              Server-verified 15-minute step-up session active
+              {stepUpExpiresAt ? ` · expires ${new Date(stepUpExpiresAt).toLocaleTimeString()}` : ""}
+            </span>
+            <Button size="sm" variant="ghost" className="h-6 rounded-full px-2.5 text-[11px]" onClick={lockSession}>
+              <Lock className="mr-1 h-3 w-3" /> Lock admin
+            </Button>
+          </div>
+        </div>
+        {children}
+      </>
+    );
+  }
 
   const submitVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     setErr(null);
     if (!/^\d{6}$/.test(pin)) { setErr("Enter your 6-digit PIN."); return; }
     setBusy(true);
-    const { data, error } = await supabase.rpc("verify_admin_pin", { _pin: pin });
-    setBusy(false);
-    if (error) { setErr(error.message); return; }
-    if (!data) { setErr("Incorrect PIN."); setPin(""); return; }
-    const now = Date.now();
-    sessionStorage.setItem(`${PIN_STORAGE_KEY}:${uid}`, String(now));
-    setVerifiedAt(now);
-    setPin("");
+    try {
+      const res = await issueAdminStepUp({ data: { pin } });
+      if (!res.ok) {
+        if (res.lockedUntil) {
+          setErr(`Too many failed attempts. Locked until ${new Date(res.lockedUntil).toLocaleTimeString()}.`);
+        } else if (typeof res.failedAttempts === "number") {
+          setErr(`Incorrect PIN (${res.failedAttempts} failed attempt${res.failedAttempts === 1 ? "" : "s"}).`);
+        } else {
+          setErr(res.error === "invalid_pin" ? "Incorrect PIN." : res.error);
+        }
+        setPin("");
+        return;
+      }
+      setStepUp(res.token, res.expiresAt);
+      setPin("");
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : "Verification failed.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const submitSetup = async (e: React.FormEvent) => {
@@ -219,17 +263,31 @@ function AdminPinGate({ uid, children }: { uid: string; children: React.ReactNod
     if (!/^\d{6}$/.test(newPin)) { setErr("PIN must be exactly 6 digits."); return; }
     if (newPin !== confirmPin) { setErr("PINs don't match."); return; }
     setBusy(true);
-    const { error } = await supabase.rpc("set_admin_pin", { _pin: newPin });
-    setBusy(false);
-    if (error) { setErr(error.message); return; }
-    toast.success("Admin PIN set");
-    const now = Date.now();
-    sessionStorage.setItem(`${PIN_STORAGE_KEY}:${uid}`, String(now));
-    setVerifiedAt(now);
-    setNewPin(""); setConfirmPin("");
+    try {
+      const pinRes = await changeAdminPin({ data: { newPin } });
+      if (!pinRes.ok) {
+        setErr(pinRes.error || "Could not set PIN.");
+        return;
+      }
+      const stepUpRes = await issueAdminStepUp({ data: { pin: newPin } });
+      if (!stepUpRes.ok) {
+        setErr(stepUpRes.error || "PIN set, but step-up verification failed.");
+        return;
+      }
+      toast.success("Admin PIN set");
+      setStepUp(stepUpRes.token, stepUpRes.expiresAt);
+      setNewPin(""); setConfirmPin("");
+      void statusQ.refetch();
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : "Could not set PIN.");
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const setup = !hasPinQ.data;
+  const setup = !statusQ.data?.hasPin;
+  const lockedUntil = statusQ.data?.lockedUntil;
+  const isLockedOut = Boolean(lockedUntil && Date.parse(lockedUntil) > Date.now());
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -243,9 +301,15 @@ function AdminPinGate({ uid, children }: { uid: string; children: React.ReactNod
           </div>
           <div className="mt-1 text-xs text-muted-foreground">
             {setup
-              ? "Create a 6-digit PIN to protect the admin panel. You'll be asked for it whenever you open admin."
-              : "Required in addition to your admin role. Re-entry after 30 minutes of inactivity or a new session."}
+              ? "Create a 6-digit PIN to protect the admin panel. You'll verify it for a 15-minute server-enforced step-up session."
+              : "Required in addition to your admin role. Unlocks a server-verified 15-minute step-up session bound to your login."}
           </div>
+
+          {isLockedOut && lockedUntil && (
+            <div className="mt-3 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              PIN temporarily locked until {new Date(lockedUntil).toLocaleTimeString()}.
+            </div>
+          )}
 
           {setup ? (
             <form onSubmit={submitSetup} className="mt-5 space-y-3">
@@ -260,7 +324,7 @@ function AdminPinGate({ uid, children }: { uid: string; children: React.ReactNod
             <form onSubmit={submitVerify} className="mt-5 space-y-3">
               <PinInput label="6-digit PIN" value={pin} onChange={setPin} autoFocus />
               {err && <div className="text-xs text-destructive">{err}</div>}
-              <Button type="submit" variant="hero" className="w-full" disabled={busy}>
+              <Button type="submit" variant="hero" className="w-full" disabled={busy || isLockedOut}>
                 {busy ? "Verifying…" : "Unlock admin"}
               </Button>
             </form>
@@ -468,15 +532,26 @@ type PendingUserAction =
 
 export function UsersTab({ showMakeAdmin = true }: { showMakeAdmin?: boolean } = {}) {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const [q, setQ] = useState("");
   const [pendingAction, setPendingAction] = useState<PendingUserAction | null>(null);
   const inFlightRef = useRef(false);
   const usersQ = useQuery({
-    queryKey: ["admin", "users", q],
+    queryKey: ["admin", "users", q, token],
     queryFn: async () => {
-      const { data, error } = await supabase.rpc("admin_list_users", { _search: q.trim() || undefined, _limit: 50 });
-      if (error) throw error;
-      return (data as any[]) ?? [];
+      try {
+        const data = await adminListUsers({
+          data: {
+            stepUpToken: token ?? undefined,
+            search: q.trim() || undefined,
+            limit: 50,
+          },
+        });
+        return (data as any[]) ?? [];
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
     },
   });
   const finishAction = () => {
@@ -485,31 +560,53 @@ export function UsersTab({ showMakeAdmin = true }: { showMakeAdmin?: boolean } =
   };
   const adjust = useMutation({
     mutationFn: async (vars: { user_id: string; delta: number }) => {
-      const { error } = await supabase.rpc("adjust_credits", {
-        _user_id: vars.user_id, _delta: vars.delta, _description: vars.delta > 0 ? "Admin credit grant" : "Admin credit deduct",
+      await adjustUserCredits({
+        data: {
+          stepUpToken: token ?? undefined,
+          userId: vars.user_id,
+          delta: vars.delta,
+          description: vars.delta > 0 ? "Admin credit grant" : "Admin credit deduct",
+        },
       });
-      if (error) throw error;
     },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin", "users"] }); toast.success("Balance updated"); },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Could not update balance");
+    },
     onSettled: finishAction,
   });
   const resetFreeScans = useMutation({
     mutationFn: async (user_id: string) => {
-      const { error } = await supabase.rpc("admin_reset_free_scans", { _user_id: user_id, _count: 3 });
-      if (error) throw error;
+      await adminResetFreeScans({
+        data: {
+          stepUpToken: token ?? undefined,
+          userId: user_id,
+          count: 3,
+        },
+      });
     },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin", "users"] }); toast.success("3 free scans granted"); },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Could not reset free scans");
+    },
     onSettled: finishAction,
   });
   const makeAdmin = useMutation({
     mutationFn: async (user_id: string) => {
-      const { error } = await supabase.rpc("grant_admin_role", { _user_id: user_id });
-      if (error) throw error;
+      await grantAdminRole({
+        data: {
+          stepUpToken: token ?? undefined,
+          userId: user_id,
+        },
+      });
     },
     onSuccess: () => toast.success("Admin role granted"),
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Could not grant admin role");
+    },
     onSettled: finishAction,
   });
   const actionBusy = adjust.isPending || resetFreeScans.isPending || makeAdmin.isPending;
@@ -527,15 +624,20 @@ export function UsersTab({ showMakeAdmin = true }: { showMakeAdmin?: boolean } =
   // Posting access and payout approval are deliberately separate switches.
   const setFlags = useMutation({
     mutationFn: async (vars: { user_id: string; creator?: boolean; payout?: boolean }) => {
-      const { error } = await supabase.rpc("admin_set_creator_flags", {
-        _user_id: vars.user_id,
-        _creator_access: vars.creator,
-        _payout_approved: vars.payout,
+      await adminSetCreatorFlags({
+        data: {
+          stepUpToken: token ?? undefined,
+          userId: vars.user_id,
+          creatorAccess: vars.creator,
+          payoutApproved: vars.payout,
+        },
       });
-      if (error) throw error;
     },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin", "users"] }); toast.success("Creator settings updated"); },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Could not update creator settings");
+    },
   });
 
 
@@ -738,6 +840,7 @@ type PendingTradeOverride = {
 
 export function TradesTab() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const [filter, setFilter] = useState<AdminTradeFilter>("All");
   const [pendingOverride, setPendingOverride] = useState<PendingTradeOverride | null>(null);
   const inFlightRef = useRef(false);
@@ -751,30 +854,37 @@ export function TradesTab() {
     { label: "VOID", k: "VOID" },
   ];
   const tradesQ = useQuery({
-    queryKey: ["admin", "trades", filter],
+    queryKey: ["admin", "trades", filter, token],
     queryFn: async () => {
-      let q = supabase.from("trades")
-        .select("id,user_id,market,pair,timeframe,trade_type,status,score,created_at,shared,settled_at,execution_state,user_outcome,outcome_target,outcome_provenance,settlement_verified,verification_method")
-        .order("created_at", { ascending: false }).limit(50);
-      if (filter === "WIN" || filter === "LOSS" || filter === "BE" || filter === "VOID") {
-        q = q.or(`status.eq.${filter},user_outcome.eq.${filter}`);
-      } else if (filter === "OPEN") {
-        q = q.or("status.eq.OPEN,execution_state.eq.IN_TRADE");
-      } else if (filter === "PENDING") {
-        q = q.eq("status", "PENDING");
+      try {
+        const data = await adminListTrades({
+          data: {
+            stepUpToken: token ?? undefined,
+            filter,
+          },
+        });
+        return filterAdminTrades((data ?? []) as AdminModerationTradeRow[], filter);
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
       }
-      const { data, error } = await q;
-      if (error) throw error;
-      return filterAdminTrades((data ?? []) as AdminModerationTradeRow[], filter);
     },
   });
   const setStatus = useMutation({
     mutationFn: async (vars: { id: string; status: "WIN" | "LOSS" | "VOID" | "PENDING" }) => {
-      const { error } = await supabase.rpc("set_trade_status", { _trade_id: vars.id, _status: vars.status });
-      if (error) throw error;
+      await setTradeStatusAdmin({
+        data: {
+          stepUpToken: token ?? undefined,
+          tradeId: vars.id,
+          status: vars.status,
+        },
+      });
     },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin", "trades"] }); toast.success("Status updated"); },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Could not update trade status");
+    },
     onSettled: () => {
       inFlightRef.current = false;
       setPendingOverride(null);
@@ -942,14 +1052,16 @@ function Provider() {
 
 function AiTab() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const promptsQ = useQuery({
-    queryKey: ["admin", "prompts"],
+    queryKey: ["admin", "prompts", token],
     queryFn: async () => {
-      const { data, error } = await supabase.from("ai_prompts")
-        .select("id,version_label,content,char_count,active,updated_at,created_at")
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return data ?? [];
+      try {
+        return await listAiPrompts({ data: { stepUpToken: token ?? undefined } });
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
     },
   });
   const active = promptsQ.data?.find((p) => p.active) ?? null;
@@ -963,8 +1075,22 @@ function AiTab() {
   const [busy, setBusy] = useState(false);
 
   const openNew = () => { setLabel(""); setContent(""); setEditor({ mode: "new" }); };
-  const openEdit = (v: { id: string; version_label: string; content: string }) => {
-    setLabel(v.version_label); setContent(v.content ?? ""); setEditor({ mode: "edit", id: v.id, label: v.version_label, content: v.content ?? "" });
+  const openEdit = async (v: AiPromptMeta) => {
+    setBusy(true);
+    try {
+      const detail = await getAiPromptForEdit({
+        data: { stepUpToken: token ?? undefined, id: v.id },
+      });
+      setLabel(detail.version_label);
+      setContent(detail.content ?? "");
+      setEditor({ mode: "edit", id: detail.id, label: detail.version_label, content: detail.content ?? "" });
+    } catch (e) {
+      if (!handleStepUpError(e)) {
+        toast.error(e instanceof Error ? e.message : "Could not load prompt content");
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   const save = async () => {
@@ -974,29 +1100,21 @@ function AiTab() {
     if (!content.trim()) { toast.error("Prompt content is required"); return; }
     setBusy(true);
     try {
-      if (editor.mode === "new") {
-        const { error } = await supabase.from("ai_prompts").insert({
-          version_label: trimmedLabel,
+      await saveAiPromptVersion({
+        data: {
+          stepUpToken: token ?? undefined,
+          id: editor.mode === "edit" ? editor.id : undefined,
+          versionLabel: trimmedLabel,
           content,
-          char_count: content.length,
-          active: false,
-        });
-        if (error) throw error;
-        toast.success("Version created");
-      } else {
-        const { error } = await supabase.from("ai_prompts").update({
-          version_label: trimmedLabel,
-          content,
-          char_count: content.length,
-          updated_at: new Date().toISOString(),
-        }).eq("id", editor.id);
-        if (error) throw error;
-        toast.success("Version updated");
-      }
+        },
+      });
+      toast.success(editor.mode === "new" ? "Version created" : "Version updated");
       setEditor(null);
       qc.invalidateQueries({ queryKey: ["admin", "prompts"] });
-    } catch (e: any) {
-      toast.error(e?.message ?? "Save failed");
+    } catch (e: unknown) {
+      if (!handleStepUpError(e)) {
+        toast.error(e instanceof Error ? e.message : "Save failed");
+      }
     } finally {
       setBusy(false);
     }
@@ -1005,14 +1123,18 @@ function AiTab() {
   const activate = async (id: string) => {
     setBusy(true);
     try {
-      const { error: e1 } = await supabase.from("ai_prompts").update({ active: false }).neq("id", id);
-      if (e1) throw e1;
-      const { error: e2 } = await supabase.from("ai_prompts").update({ active: true, updated_at: new Date().toISOString() }).eq("id", id);
-      if (e2) throw e2;
+      await activateAiPromptVersion({
+        data: {
+          stepUpToken: token ?? undefined,
+          id,
+        },
+      });
       toast.success("Version activated");
       qc.invalidateQueries({ queryKey: ["admin", "prompts"] });
-    } catch (e: any) {
-      toast.error(e?.message ?? "Activate failed");
+    } catch (e: unknown) {
+      if (!handleStepUpError(e)) {
+        toast.error(e instanceof Error ? e.message : "Activate failed");
+      }
     } finally {
       setBusy(false);
     }
@@ -1114,6 +1236,7 @@ function AiTab() {
 
 function CreatorRevenueShareCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const settingsQ = useQuery({
     queryKey: ["platform_settings"],
     queryFn: async () => {
@@ -1136,17 +1259,21 @@ function CreatorRevenueShareCard() {
     mutationFn: async () => {
       const pct = Number(share);
       if (!Number.isFinite(pct) || pct < 0 || pct > 100) throw new Error("Enter 0–100");
-      const { error } = await supabase
-        .from("platform_settings")
-        .update({ creator_revenue_share_pct: Math.round(pct), updated_at: new Date().toISOString() })
-        .eq("id", true);
-      if (error) throw error;
+      await saveCreatorRevenueShare({
+        data: {
+          stepUpToken: token ?? undefined,
+          pct: Math.round(pct),
+        },
+      });
     },
     onSuccess: () => {
       toast.success("Revenue share updated");
       qc.invalidateQueries({ queryKey: ["platform_settings"] });
     },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Update failed"),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Update failed");
+    },
   });
   return (
     <div className="rounded-2xl border border-border/60 bg-card p-4">
@@ -1174,13 +1301,28 @@ function CreatorRevenueShareCard() {
 
 function GeminiKeyCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const cfgQ = useQuery({
-    queryKey: ["ai_provider_config", "gemini"],
-    queryFn: () => getGeminiConfigSummary({ data: undefined }),
+    queryKey: ["ai_provider_config", "gemini", token],
+    queryFn: async () => {
+      try {
+        return await getGeminiConfigSummary({ data: { stepUpToken: token ?? undefined } });
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
+    },
   });
   const statusQ = useQuery({
-    queryKey: ["gemini-key-status"],
-    queryFn: () => geminiKeyStatus({ data: undefined }),
+    queryKey: ["gemini-key-status", token],
+    queryFn: async () => {
+      try {
+        return await geminiKeyStatus({ data: { stepUpToken: token ?? undefined } });
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
+    },
   });
 
   const [key, setKey] = useState("");
@@ -1193,7 +1335,11 @@ function GeminiKeyCard() {
     mutationFn: async (value: string | null) => {
       // Reject obviously-wrong keys before they can break live scans.
       if (value && !value.startsWith("AIzaSy")) throw new Error(GEMINI_KEY_ERROR);
-      await saveGeminiKeyConfig({ data: value ? { apiKey: value } : { remove: true } });
+      await saveGeminiKeyConfig({
+        data: value
+          ? { stepUpToken: token ?? undefined, apiKey: value }
+          : { stepUpToken: token ?? undefined, remove: true },
+      });
     },
     onSuccess: () => {
       setKey("");
@@ -1201,7 +1347,10 @@ function GeminiKeyCard() {
       qc.invalidateQueries({ queryKey: ["ai_provider_config", "gemini"] });
       qc.invalidateQueries({ queryKey: ["gemini-key-status"] });
     },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Save failed"),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Save failed");
+    },
   });
 
   const test = async () => {
@@ -1210,11 +1359,13 @@ function GeminiKeyCard() {
     setTesting(true);
     try {
       const r = candidate
-        ? await testGeminiKey({ data: { api_key: candidate } })
-        : await testSavedGeminiKey({ data: undefined });
+        ? await testGeminiKey({ data: { stepUpToken: token ?? undefined, api_key: candidate } })
+        : await testSavedGeminiKey({ data: { stepUpToken: token ?? undefined } });
       r.ok ? toast.success("Connection OK — key is valid") : toast.error(r.detail);
-    } catch (e: any) {
-      toast.error(e?.message ?? "Test failed");
+    } catch (e: unknown) {
+      if (!handleStepUpError(e)) {
+        toast.error(e instanceof Error ? e.message : "Test failed");
+      }
     } finally {
       setTesting(false);
     }
@@ -1290,10 +1441,18 @@ function Field({ label, value, muted }: { label: string; value: string; muted?: 
 
 function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paystack"; label: string }) {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const paymentFlags = usePaymentFlags();
   const cfgQ = useQuery({
-    queryKey: ["payment_provider_config", provider],
-    queryFn: () => getPaymentProviderSummary({ data: { provider } }),
+    queryKey: ["payment_provider_config", provider, token],
+    queryFn: async () => {
+      try {
+        return await getPaymentProviderSummary({ data: { stepUpToken: token ?? undefined, provider } });
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
+    },
   });
 
   const [pkTest, setPkTest] = useState("");
@@ -1313,14 +1472,17 @@ function ProviderConfigCard({ provider, label }: { provider: "korapay" | "paysta
 
   const save = useMutation({
     mutationFn: async (patch: Record<string, string | boolean | null>) => {
-      await savePaymentProviderConfig({ data: { provider, ...patch } as any });
+      await savePaymentProviderConfig({ data: { stepUpToken: token ?? undefined, provider, ...patch } as any });
     },
     onSuccess: () => {
       setSkTest(""); setSkLive("");
       toast.success(`${label} settings saved`);
       qc.invalidateQueries({ queryKey: ["payment_provider_config", provider] });
     },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Save failed"),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Save failed");
+    },
   });
 
   const isLive = Boolean(cfgQ.data?.live);
@@ -1498,6 +1660,7 @@ const SOCIAL_FIELDS = [
 /** Live-editable "Follow & Earn" destinations — no deploy needed. */
 function SocialLinksCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const linksQ = useQuery({
     queryKey: ["social_links", "admin"],
     queryFn: async () => {
@@ -1518,25 +1681,25 @@ function SocialLinksCard() {
     mutationFn: async (platform: string) => {
       const url = (draft[platform] ?? "").trim();
       if (url && !/^https?:\/\//i.test(url)) throw new Error("Enter a full https:// link");
-      const { error } = await supabase
-        .from("social_links")
-        .upsert(
-          {
-            platform,
-            url: url || null,
-            ...(platform === "youtube" ? { channel_id: channel.trim() || null } : {}),
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "platform" },
-        );
-      if (error) throw error;
+      await saveSocialLinkAdmin({
+        data: {
+          stepUpToken: token ?? undefined,
+          platform,
+          url: url || null,
+          channelId: platform === "youtube" ? channel.trim() || null : undefined,
+          includeChannel: platform === "youtube",
+        },
+      });
     },
     onSuccess: () => {
       toast.success("Social link updated");
       qc.invalidateQueries({ queryKey: ["social_links"] });
       qc.invalidateQueries({ queryKey: ["social_links", "admin"] });
     },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Save failed"),
+    onError: (e: unknown) => {
+      handleStepUpError(e);
+      toast.error(e instanceof Error ? e.message : "Save failed");
+    },
   });
 
   return (
@@ -1586,19 +1749,32 @@ function SocialLinksCard() {
 /** BlockBee — direct BEP-20 USDT subscription checkout. API key → secret_key_live. */
 function BlockBeeConfigCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const paymentFlags = usePaymentFlags();
   const cfgQ = useQuery({
-    queryKey: ["payment_provider_config", "blockbee"],
-    queryFn: () => getPaymentProviderSummary({ data: { provider: "blockbee" } }),
+    queryKey: ["payment_provider_config", "blockbee", token],
+    queryFn: async () => {
+      try {
+        return await getPaymentProviderSummary({ data: { stepUpToken: token ?? undefined, provider: "blockbee" } });
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
+    },
   });
   const [apiKey, setApiKey] = useState("");
   const save = useMutation({
     mutationFn: async () => {
       if (!apiKey.trim()) throw new Error("Enter a new API key to replace the saved one");
-      await savePaymentProviderConfig({ data: { provider: "blockbee", secretKeyLive: apiKey.trim(), live: true } });
+      await savePaymentProviderConfig({
+        data: { stepUpToken: token ?? undefined, provider: "blockbee", secretKeyLive: apiKey.trim(), live: true },
+      });
     },
     onSuccess: () => { setApiKey(""); toast.success("BlockBee settings saved"); qc.invalidateQueries({ queryKey: ["payment_provider_config", "blockbee"] }); },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Save failed"),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Save failed");
+    },
   });
   const blockBeeConfigured = Boolean(cfgQ.data?.hasSecretLive);
   const blockBeeStatus = blockBeeConfigured
@@ -1626,9 +1802,17 @@ function BlockBeeConfigCard() {
 /** Crypto (USDT) gateway — NOWPayments. API key → secret_key_*, IPN secret → public_key_*. */
 function CryptoConfigCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const cfgQ = useQuery({
-    queryKey: ["payment_provider_config", "crypto"],
-    queryFn: () => getPaymentProviderSummary({ data: { provider: "crypto" } }),
+    queryKey: ["payment_provider_config", "crypto", token],
+    queryFn: async () => {
+      try {
+        return await getPaymentProviderSummary({ data: { stepUpToken: token ?? undefined, provider: "crypto" } });
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
+    },
   });
   const [merchantId, setMerchantId] = useState("");
   const [apiTest, setApiTest] = useState("");
@@ -1641,14 +1825,17 @@ function CryptoConfigCard() {
   }, [cfgQ.data]);
   const save = useMutation({
     mutationFn: async (patch: Record<string, string | boolean | null>) => {
-      await savePaymentProviderConfig({ data: { provider: "crypto", ...patch } as any });
+      await savePaymentProviderConfig({ data: { stepUpToken: token ?? undefined, provider: "crypto", ...patch } as any });
     },
     onSuccess: () => {
       setApiTest(""); setIpnTest(""); setApiLive(""); setIpnLive("");
       toast.success("Crypto settings saved");
       qc.invalidateQueries({ queryKey: ["payment_provider_config", "crypto"] });
     },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Save failed"),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Save failed");
+    },
   });
   const isLive = Boolean(cfgQ.data?.live);
   const f = (label: string, v: string, set: (s: string) => void, col: string, secret = false, savedHint?: string | null) => (

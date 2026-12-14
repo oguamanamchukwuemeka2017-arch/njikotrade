@@ -9,22 +9,23 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Save, RotateCcw, Wand2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { CANONICAL_FIELDS, CANONICAL_FIELD_HELP } from "@/lib/scan-field-map";
+import { getScanFieldMapAdmin, saveScanFieldMapAdmin } from "@/lib/admin-security.functions";
+import { useAdminStepUp } from "@/lib/admin-stepup";
 
 export function FieldMapCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const mapQ = useQuery({
-    queryKey: ["admin", "scan-field-map"],
+    queryKey: ["admin", "scan-field-map", token],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("scan_field_map")
-        .select("mapping")
-        .eq("id", "default")
-        .maybeSingle();
-      if (error) throw error;
-      return ((data?.mapping ?? {}) as Record<string, string>) || {};
+      try {
+        return await getScanFieldMapAdmin({ data: { stepUpToken: token ?? undefined } });
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
     },
   });
 
@@ -49,13 +50,13 @@ export function FieldMapCard() {
       for (const [k, v] of Object.entries(draft)) {
         if (typeof v === "string" && v.trim()) clean[k] = v.trim();
       }
-      const { error } = await supabase
-        .from("scan_field_map")
-        .upsert({ id: "default", mapping: clean, updated_at: new Date().toISOString() });
-      if (error) throw error;
+      await saveScanFieldMapAdmin({
+        data: { stepUpToken: token ?? undefined, mapping: clean },
+      });
       toast.success("Field mapping saved — applies to new scans within ~15s");
       qc.invalidateQueries({ queryKey: ["admin", "scan-field-map"] });
     } catch (e: any) {
+      handleStepUpError(e);
       toast.error(e?.message ?? "Save failed");
     } finally {
       setBusy(false);

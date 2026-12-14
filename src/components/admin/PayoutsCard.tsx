@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Check, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/integrations/supabase/client";
+import { adminListPayouts, adminResolvePayout } from "@/lib/admin-security.functions";
+import { useAdminStepUp } from "@/lib/admin-stepup";
 import { cn } from "@/lib/utils";
 
 type PayoutRow = {
@@ -22,34 +23,47 @@ type PayoutRow = {
 /** Admin queue: manual payout requests. */
 export function PayoutsCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const [filter, setFilter] = useState<"pending" | "paid" | "rejected" | "all">("pending");
 
   const payoutsQ = useQuery({
-    queryKey: ["admin", "payouts", filter],
+    queryKey: ["admin", "payouts", filter, token],
     queryFn: async () => {
-      const { data, error } = await supabase.rpc("admin_list_payouts", {
-        _status: filter === "all" ? undefined : filter,
-      });
-      if (error) throw error;
-      return (data as PayoutRow[]) ?? [];
+      try {
+        const data = await adminListPayouts({
+          data: {
+            stepUpToken: token ?? undefined,
+            status: filter === "all" ? undefined : filter,
+          },
+        });
+        return (data as PayoutRow[]) ?? [];
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
     },
   });
 
   const resolve = useMutation({
     mutationFn: async (vars: { id: string; status: "paid" | "rejected"; note?: string }) => {
-      const { error } = await supabase.rpc("admin_resolve_payout", {
-        _payout_id: vars.id,
-        _status: vars.status,
-        _note: vars.note,
+      await adminResolvePayout({
+        data: {
+          stepUpToken: token ?? undefined,
+          payoutId: vars.id,
+          status: vars.status,
+          note: vars.note,
+        },
       });
-      if (error) throw error;
     },
     onSuccess: (_d, vars) => {
       toast.success(vars.status === "paid" ? "Marked as paid" : "Request rejected — funds returned");
       qc.invalidateQueries({ queryKey: ["admin", "payouts"] });
       qc.invalidateQueries({ queryKey: ["admin", "users"] });
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Could not resolve payout");
+    },
   });
 
   return (

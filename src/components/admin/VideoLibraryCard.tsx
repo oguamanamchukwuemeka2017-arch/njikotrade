@@ -4,9 +4,14 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Plus, Trash2, Pencil, ArrowUp, ArrowDown, PlayCircle, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { TUTORIAL_TOPICS, useTutorials, youtubeId, youtubeThumb, type Tutorial } from "@/lib/tutorials";
+import {
+  deleteTutorialLinkAdmin,
+  reorderTutorialLinkAdmin,
+  saveTutorialLinkAdmin,
+} from "@/lib/admin-security.functions";
+import { useAdminStepUp } from "@/lib/admin-stepup";
 
 type Draft = {
   id?: string;
@@ -29,6 +34,7 @@ const empty = (order: number): Draft => ({
 
 export function VideoLibraryCard() {
   const qc = useQueryClient();
+  const { token, handleStepUpError } = useAdminStepUp();
   const { data: videos = [], isLoading } = useTutorials();
   const [draft, setDraft] = useState<Draft | null>(null);
   const invalidate = () => qc.invalidateQueries({ queryKey: ["tutorial-links"] });
@@ -37,49 +43,57 @@ export function VideoLibraryCard() {
     mutationFn: async (d: Draft) => {
       if (!d.title.trim()) throw new Error("Title is required.");
       if (!youtubeId(d.url)) throw new Error("Enter a valid YouTube URL or 11-character video ID.");
-      const row = {
-        title: d.title.trim(),
-        url: d.url.trim(),
-        description: d.description.trim() || null,
-        topic: d.topic.trim() || "General",
-        duration: d.duration.trim() || null,
-        sort_order: Number.isFinite(d.sort_order) ? d.sort_order : 0,
-      };
-      const res = d.id
-        ? await supabase.from("tutorial_links").update(row).eq("id", d.id)
-        : await supabase.from("tutorial_links").insert(row);
-      if (res.error) throw res.error;
+      await saveTutorialLinkAdmin({
+        data: {
+          stepUpToken: token ?? undefined,
+          id: d.id ?? null,
+          title: d.title.trim(),
+          url: d.url.trim(),
+          description: d.description.trim() || null,
+          topic: d.topic.trim() || "General",
+          duration: d.duration.trim() || null,
+          sortOrder: Number.isFinite(d.sort_order) ? d.sort_order : 0,
+        },
+      });
     },
     onSuccess: () => {
       toast.success("Video saved");
       setDraft(null);
       invalidate();
     },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Could not save video"),
+    onError: (e: unknown) => {
+      handleStepUpError(e);
+      toast.error(e instanceof Error ? e.message : "Could not save video");
+    },
   });
 
   const remove = useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase.from("tutorial_links").delete().eq("id", id);
-      if (error) throw error;
+      await deleteTutorialLinkAdmin({
+        data: { stepUpToken: token ?? undefined, id },
+      });
     },
     onSuccess: () => {
       toast.success("Video deleted");
       invalidate();
     },
-    onError: () => toast.error("Could not delete video"),
+    onError: (e) => {
+      handleStepUpError(e);
+      toast.error(e instanceof Error ? e.message : "Could not delete video");
+    },
   });
 
   const move = useMutation({
     mutationFn: async ({ v, dir }: { v: Tutorial; dir: -1 | 1 }) => {
-      const { error } = await supabase
-        .from("tutorial_links")
-        .update({ sort_order: v.sort_order + dir })
-        .eq("id", v.id);
-      if (error) throw error;
+      await reorderTutorialLinkAdmin({
+        data: { stepUpToken: token ?? undefined, id: v.id, sortOrder: v.sort_order + dir },
+      });
     },
     onSuccess: invalidate,
-    onError: () => toast.error("Could not reorder"),
+    onError: (e) => {
+      handleStepUpError(e);
+      toast.error(e instanceof Error ? e.message : "Could not reorder");
+    },
   });
 
   return (

@@ -21,6 +21,7 @@ import { CommunitySection } from "@/components/CommunityLinks";
 import { referralLinkFor, REFERRED_REWARD, REFERRER_REWARD } from "@/lib/referral";
 import { RISK_PROFILES, type RiskProfile } from "@/lib/scan-shared";
 import { useMarketingConsent } from "@/lib/meta-pixel";
+import { changeAdminPin, getAdminStepUpStatus, revokeAdminStepUp } from "@/lib/admin-security.functions";
 
 export const Route = createFileRoute("/settings")({
   head: () => ({
@@ -305,6 +306,7 @@ function SettingsPage() {
   const [signingOut, setSigningOut] = useState(false);
   const signOut = async () => {
     setSigningOut(true);
+    await revokeAdminStepUp({ data: {} }).catch(() => {});
     await supabase.auth.signOut();
     setSigningOut(false);
     navigate({ to: "/auth" });
@@ -415,11 +417,7 @@ function AdminPinRow() {
   const hasPinQ = useQuery({
     queryKey: ["admin-has-pin", uid],
     enabled: !!uid && !!isAdminQ.data,
-    queryFn: async () => {
-      const { data, error } = await supabase.rpc("has_admin_pin");
-      if (error) throw error;
-      return !!data;
-    },
+    queryFn: () => getAdminStepUpStatus({ data: undefined }),
   });
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
@@ -430,27 +428,43 @@ function AdminPinRow() {
   const [err, setErr] = useState<string | null>(null);
 
   if (!isAdminQ.data) return null;
-  const hasPin = !!hasPinQ.data;
+  const hasPin = !!hasPinQ.data?.hasPin;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErr(null);
+    if (hasPin && !current) { setErr("Enter your current PIN."); return; }
     if (!/^\d{6}$/.test(next)) { setErr("PIN must be 6 digits."); return; }
     if (next !== confirmPin) { setErr("PINs don't match."); return; }
     setBusy(true);
-    if (hasPin) {
-      const { data, error } = await supabase.rpc("verify_admin_pin", { _pin: current });
-      if (error) { setBusy(false); setErr(error.message); return; }
-      if (!data) { setBusy(false); setErr("Current PIN is incorrect."); return; }
+    try {
+      const res = await changeAdminPin({
+        data: {
+          newPin: next,
+          currentPin: hasPin ? current : undefined,
+        },
+      });
+      if (!res.ok) {
+        if (res.lockedUntil) {
+          setErr(`PIN locked until ${new Date(res.lockedUntil).toLocaleTimeString()}.`);
+        } else if (res.error === "invalid_current_pin" || res.error === "invalid_pin") {
+          setErr("Current PIN is incorrect.");
+        } else {
+          setErr(res.error || "Could not update PIN.");
+        }
+        return;
+      }
+      setCurrent(""); setNext(""); setConfirmPin("");
+      setOpen(false);
+      toast.success(hasPin ? "Admin PIN updated" : "Admin PIN set");
+      qc.invalidateQueries({ queryKey: ["admin-has-pin", uid] });
+      // Clear any legacy client-side sessionStorage unlock marker cleanly.
+      try { sessionStorage.removeItem(`njiko:admin-pin-verified-at:${uid}`); } catch {}
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : "Could not update PIN.");
+    } finally {
+      setBusy(false);
     }
-    const { error } = await supabase.rpc("set_admin_pin", { _pin: next });
-    setBusy(false);
-    if (error) { setErr(error.message); return; }
-    setCurrent(""); setNext(""); setConfirmPin("");
-    setOpen(false);
-    qc.invalidateQueries({ queryKey: ["admin-has-pin", uid] });
-    // Reset any active verified session so the next admin visit re-prompts.
-    try { sessionStorage.removeItem(`njiko:admin-pin-verified-at:${uid}`); } catch {}
   };
 
   return (
