@@ -10,15 +10,18 @@ import {
 } from "@tanstack/react-router";
 import { useEffect, type ReactNode } from "react";
 import { toast } from "sonner";
-import { AuthProvider, useSession } from "@/lib/session";
-import { useAcquisitionAttribution } from "@/lib/attribution";
 import {
+  captureAuthCallbackFlowFromLocation,
+  hasPendingEmailConfirmation,
   hasPendingOAuthRegistration,
+  isGenuineConfirmedEmailSignupUser,
   isGenuineNewOAuthSignupUser,
   trackMetaCompleteRegistration,
   trackMetaPageView,
   useMarketingConsent,
 } from "@/lib/meta-pixel";
+import { AuthProvider, useSession } from "@/lib/session";
+import { useAcquisitionAttribution } from "@/lib/attribution";
 import { MetaConsentBanner } from "@/components/MetaConsentBanner";
 import { initAdMob } from "@/lib/admob-init";
 import { installNativeOAuthListener } from "@/lib/native-oauth";
@@ -155,19 +158,27 @@ function MetaPixelRouterTracker() {
   const session = useSession();
 
   useEffect(() => {
+    captureAuthCallbackFlowFromLocation();
+  }, [pathname]);
+
+  useEffect(() => {
     if (consent !== "granted") return;
     trackMetaPageView(pathname);
-  }, [consent, pathname]);
+  }, [consent, pathname, session?.user?.id]);
 
   useEffect(() => {
     if (consent !== "granted") return;
     const user = session?.user;
     if (!user?.id) return;
-    // Require genuine OAuth signup-flow evidence (callback marker + initial OAuth user timestamps),
-    // never merely an existing account created < 15 minutes ago logging in elsewhere.
-    if (!hasPendingOAuthRegistration(user.id)) return;
-    if (!isGenuineNewOAuthSignupUser(user)) return;
-    trackMetaCompleteRegistration({ userId: user.id, method: "oauth" });
+    // Require genuine signup-flow evidence (OAuth callback or email confirmation callback + timestamps),
+    // never ordinary sign-in, password reset, token refresh, or account age alone.
+    if (hasPendingOAuthRegistration(user.id) && isGenuineNewOAuthSignupUser(user)) {
+      trackMetaCompleteRegistration({ userId: user.id, method: "oauth" });
+      return;
+    }
+    if (hasPendingEmailConfirmation() && isGenuineConfirmedEmailSignupUser(user)) {
+      trackMetaCompleteRegistration({ userId: user.id, method: "email" });
+    }
   }, [consent, session?.user, pathname]);
 
   return null;

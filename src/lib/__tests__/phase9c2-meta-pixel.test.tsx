@@ -49,14 +49,18 @@ vi.mock("@/integrations/supabase/client", () => ({
 
 import {
   buildOpaqueEventId,
+  captureAuthCallbackFlowFromLocation,
+  clearPendingEmailConfirmation,
   clearPendingOAuthRegistration,
   ensureMetaPixelInitialized,
   getMarketingConsent,
+  hasPendingEmailConfirmation,
   hasPendingOAuthRegistration,
   isApprovedCheckoutPixelPath,
   isApprovedPublicPixelPath,
   isAuthorizedMetaDomain,
   isEligibleNewRegistration,
+  isGenuineConfirmedEmailSignupUser,
   isGenuineNewOAuthSignupUser,
   isMetaTrackingEnabled,
   isSafeBrowserLocationForMeta,
@@ -483,20 +487,92 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
     clearPendingOAuthRegistration();
     setMarketingConsent("granted");
 
-    // 2c. Banner overlap & OAuth callback/session safety checks
+    // 2d. Email confirmation tracking across browsers/devices without relying on signup sessionStorage
+    clearPendingEmailConfirmation();
+    expect(hasPendingEmailConfirmation(now)).toBe(false);
+
+    // Password reset (type=recovery) or magiclink never sets pending email confirmation
+    expect(captureAuthCallbackFlowFromLocation("#access_token=secret&type=recovery", "")).toBe(false);
+    expect(captureAuthCallbackFlowFromLocation("#access_token=secret&type=magiclink", "")).toBe(false);
+    expect(hasPendingEmailConfirmation(now)).toBe(false);
+
+    // Cross-device/browser confirmation link (#access_token=...&type=signup) sets callback marker
+    // WITHOUT storing access tokens, while Meta SDK stays blocked until hash is stripped.
+    (globalThis as any).window.location.hash = "#access_token=secret_jwt&refresh_token=secret_rt&type=signup";
+    expect(captureAuthCallbackFlowFromLocation()).toBe(true);
+    expect(hasPendingEmailConfirmation(now)).toBe(true);
+    expect((globalThis as any).window.sessionStorage.getItem("njiko:meta:pending-email-confirm")).not.toContain("secret");
+    expect(isSafeBrowserLocationForMeta("pageview")).toBe(false);
+    (globalThis as any).window.location.hash = "";
+
+    const emailUid = "44444444-4444-4444-8444-444444444444";
+    const emailCreatedIso = new Date(now - 5 * 60_000).toISOString();
+    const emailConfirmedIso = new Date(now - 30_000).toISOString();
+    const emailSignInAtConfirmIso = new Date(now - 29_950).toISOString();
+    const emailLaterLoginIso = new Date(now - 5_000).toISOString();
+    const legacyCreatedIso = new Date(now - 5 * 24 * 60 * 60_000).toISOString();
+
+    // Unconfirmed, ordinary later sign-in, and legacy account confirming late must be suppressed
+    expect(
+      isGenuineConfirmedEmailSignupUser(
+        { id: emailUid, created_at: emailCreatedIso, last_sign_in_at: emailSignInAtConfirmIso, email_confirmed_at: null, app_metadata: { provider: "email" } },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isGenuineConfirmedEmailSignupUser(
+        { id: emailUid, created_at: emailCreatedIso, last_sign_in_at: emailLaterLoginIso, email_confirmed_at: emailConfirmedIso, app_metadata: { provider: "email" } },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isGenuineConfirmedEmailSignupUser(
+        { id: emailUid, created_at: legacyCreatedIso, last_sign_in_at: emailSignInAtConfirmIso, email_confirmed_at: emailConfirmedIso, app_metadata: { provider: "email" } },
+        now,
+      ),
+    ).toBe(false);
+
+    // Genuine newly confirmed email user triggers CompleteRegistration once and clears pending marker
+    const genuineEmailConfirmedUser = {
+      id: emailUid,
+      created_at: emailCreatedIso,
+      last_sign_in_at: emailSignInAtConfirmIso,
+      email_confirmed_at: emailConfirmedIso,
+      app_metadata: { provider: "email" },
+    };
+    expect(isGenuineConfirmedEmailSignupUser(genuineEmailConfirmedUser, now)).toBe(true);
+    expect(trackMetaCompleteRegistration({ userId: emailUid, method: "email" })).toBe(true);
+    expect(hasPendingEmailConfirmation(now)).toBe(false);
+    expect(trackMetaCompleteRegistration({ userId: emailUid, method: "email" })).toBe(false);
+
+    // Denying consent clears pending email confirmation marker
+    captureAuthCallbackFlowFromLocation("#type=signup", "");
+    expect(hasPendingEmailConfirmation(now)).toBe(true);
+    setMarketingConsent("denied");
+    expect(hasPendingEmailConfirmation(now)).toBe(false);
+    setMarketingConsent("granted");
+
+    // 2c. Banner overlap & OAuth/Email callback safety checks
     const rootSrc = fs.readFileSync(path.resolve(process.cwd(), "src/routes/__root.tsx"), "utf8");
+    const routerSrc = fs.readFileSync(path.resolve(process.cwd(), "src/router.tsx"), "utf8");
     const consentSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/MetaConsentBanner.tsx"), "utf8");
     const appBannerSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/AppDownloadBanner.tsx"), "utf8");
     const authCallbackSrc = fs.readFileSync(path.resolve(process.cwd(), "src/routes/auth_.callback.tsx"), "utf8");
     const authSrc = fs.readFileSync(path.resolve(process.cwd(), "src/routes/auth.tsx"), "utf8");
 
+    expect(routerSrc.indexOf("@/lib/meta-pixel")).toBeLessThan(routerSrc.indexOf("./routeTree.gen"));
     expect(rootSrc).toContain("flex-col gap-2");
     expect(rootSrc).toContain("hasPendingOAuthRegistration");
-    expect(rootSrc).toContain("isGenuineNewOAuthSignupUser");
+    expect(rootSrc).toContain("hasPendingEmailConfirmation");
+    expect(rootSrc).toContain("isGenuineConfirmedEmailSignupUser");
     expect(consentSrc).not.toContain("fixed bottom-20");
     expect(appBannerSrc).not.toContain("fixed inset-x-0 bottom-20");
     expect(authCallbackSrc).toContain("setSession");
     expect(authCallbackSrc).toContain("markPendingOAuthRegistration");
+    expect(authSrc).toContain("isGenuineConfirmedEmailSignupUser");
+    expect(authSrc).toContain('setAuthSuccess("Account created — check your email to confirm it, then sign in.")');
+    expect(authSrc).toContain("border-emerald-500/50 bg-emerald-500/10");
+    expect(authSrc).not.toContain('setAuthError({ message: "Account created');
     expect(authSrc).toContain("over_email_send_rate_limit");
     expect(authSrc).toContain("Continue with Google");
 

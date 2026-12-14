@@ -2,7 +2,11 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
-import { isGenuineNewOAuthSignupUser, markPendingOAuthRegistration } from "@/lib/meta-pixel";
+import {
+  captureAuthCallbackFlowFromLocation,
+  isGenuineNewOAuthSignupUser,
+  markPendingOAuthRegistration,
+} from "@/lib/meta-pixel";
 import { buildNativeAuthLinks, NATIVE_AUTH_CALLBACK } from "@/lib/native-oauth";
 
 export const Route = createFileRoute("/auth_/callback")({
@@ -30,6 +34,7 @@ export function AuthCallbackPage({ forceNative = false }: { forceNative?: boolea
   useEffect(() => {
     // Capture the raw hash before supabase-js strips it from the URL.
     const rawHash = window.location.hash.substring(1);
+    captureAuthCallbackFlowFromLocation(rawHash, window.location.search);
     const params = new URLSearchParams(window.location.search);
     const native = forceNative || params.get("native") === "true";
     setIsNativeHandoff(native);

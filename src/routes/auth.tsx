@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 import { supabase } from "@/integrations/supabase/client";
 import { isNativeApp } from "@/integrations/supabase/nativeStorage";
 import { signInWithGoogleNative } from "@/lib/native-oauth";
-import { trackMetaCompleteRegistration } from "@/lib/meta-pixel";
+import { isGenuineConfirmedEmailSignupUser, trackMetaCompleteRegistration } from "@/lib/meta-pixel";
 import { track } from "@/lib/track";
 
 export const Route = createFileRoute("/auth")({
@@ -70,6 +70,7 @@ function AuthPage() {
   const [googleLoading, setGoogleLoading] = useState(false);
   const [agreed, setAgreed] = useState(false);
   const [authError, setAuthError] = useState<{ message: string; status?: number } | null>(null);
+  const [authSuccess, setAuthSuccess] = useState<string | null>(null);
   const navigate = useNavigate();
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -79,6 +80,7 @@ function AuthPage() {
       return;
     }
     setAuthError(null);
+    setAuthSuccess(null);
     setLoading(true);
     try {
       if (mode === "in") {
@@ -105,11 +107,11 @@ function AuthPage() {
           return;
         }
         if (!data.session) {
-          setAuthError({ message: "Account created — check your email to confirm it, then sign in." });
+          setAuthSuccess("Account created — check your email to confirm it, then sign in.");
           setMode("in");
           return;
         }
-        if (data.session?.user?.id) {
+        if (data.session?.user?.id && isGenuineConfirmedEmailSignupUser(data.session.user)) {
           trackMetaCompleteRegistration({
             userId: data.session.user.id,
             method: "email",
@@ -135,6 +137,7 @@ function AuthPage() {
       return;
     }
     setAuthError(null);
+    setAuthSuccess(null);
     setGoogleLoading(true);
     try {
       if (isNativeApp()) {
@@ -187,7 +190,11 @@ function AuthPage() {
           {(["in", "up"] as const).map((m) => (
             <button
               key={m}
-              onClick={() => setMode(m)}
+              onClick={() => {
+                setMode(m);
+                setAuthError(null);
+                setAuthSuccess(null);
+              }}
               className={cn(
                 "flex-1 rounded-full py-2 transition",
                 mode === m ? "bg-primary text-primary-foreground" : "text-muted-foreground",
@@ -265,6 +272,14 @@ function AuthPage() {
               </span>
             )}
           </Button>
+          {authSuccess && (
+            <div
+              role="status"
+              className="rounded-lg border border-emerald-500/50 bg-emerald-500/10 px-3 py-2.5 text-sm font-medium text-emerald-700 dark:text-emerald-400"
+            >
+              {authSuccess}
+            </div>
+          )}
           {authError && (
             <div
               role="alert"

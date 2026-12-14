@@ -14,6 +14,8 @@ const CONSENT_KEY = "njiko:marketing-consent";
 const CONSENT_EVENT = "njiko:marketing-consent-change";
 const DEDUP_PREFIX = "njiko:meta:dedup:";
 const OAUTH_PENDING_REG_KEY = "njiko:meta:pending-oauth-reg";
+const EMAIL_CONFIRM_PENDING_KEY = "njiko:meta:pending-email-confirm";
+const EMAIL_CONFIRM_PENDING_TTL_MS = 15 * 60 * 1000;
 const META_SCRIPT_SRC = "https://connect.facebook.net/en_US/fbevents.js";
 
 /**
@@ -47,6 +49,7 @@ let initializedPixelId: string | null = null;
 let lastTrackedPagePath: string | null = null;
 let consentRevokedInMemory = false;
 let pendingOAuthRegUserId: string | null = null;
+let pendingEmailConfirmCapturedAt: number | null = null;
 const sessionDedupKeys = new Set<string>();
 
 type FbqFn = ((...args: unknown[]) => void) & {
@@ -231,6 +234,7 @@ export function setMarketingConsent(state: "granted" | "denied"): MarketingConse
   if (state === "denied") {
     lastTrackedPagePath = null;
     clearPendingOAuthRegistration();
+    clearPendingEmailConfirmation();
     if (typeof fbq === "function") {
       try {
         fbq("consent", "revoke");
@@ -329,8 +333,118 @@ export function resetMetaPixelRuntimeForTests() {
   lastTrackedPagePath = null;
   consentRevokedInMemory = false;
   pendingOAuthRegUserId = null;
+  pendingEmailConfirmCapturedAt = null;
   sessionDedupKeys.clear();
   runtimeEnabledOverride = null;
+}
+
+export function clearPendingEmailConfirmation() {
+  pendingEmailConfirmCapturedAt = null;
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage?.removeItem(EMAIL_CONFIRM_PENDING_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Synchronously captures strictly the Supabase auth callback `type=signup` flag before
+ * `supabase-js` strips `#access_token=...&type=signup` from the browser URL.
+ * Works across browsers/devices when an email confirmation link is opened elsewhere,
+ * while never storing tokens, emails, or credentials and ignoring `recovery` / `magiclink`.
+ */
+export function captureAuthCallbackFlowFromLocation(rawHash?: string | null, rawSearch?: string | null): boolean {
+  if (typeof window === "undefined" && !rawHash && !rawSearch) return false;
+  try {
+    const hashStr = (rawHash ?? window.location?.hash ?? "").replace(/^#/, "");
+    const searchStr = (rawSearch ?? window.location?.search ?? "").replace(/^\?/, "");
+    const hashType = new URLSearchParams(hashStr).get("type")?.trim().toLowerCase();
+    const searchType = new URLSearchParams(searchStr).get("type")?.trim().toLowerCase();
+    const flowType = hashType || searchType;
+    if (flowType !== "signup") return false;
+
+    const now = Date.now();
+    pendingEmailConfirmCapturedAt = now;
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage?.setItem(EMAIL_CONFIRM_PENDING_KEY, String(now));
+      } catch {
+        /* ignore */
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hasPendingEmailConfirmation(nowMs = Date.now()): boolean {
+  if (
+    pendingEmailConfirmCapturedAt !== null &&
+    nowMs - pendingEmailConfirmCapturedAt >= -60_000 &&
+    nowMs - pendingEmailConfirmCapturedAt <= EMAIL_CONFIRM_PENDING_TTL_MS
+  ) {
+    return true;
+  }
+  if (typeof window === "undefined") return false;
+  try {
+    const raw = window.sessionStorage?.getItem(EMAIL_CONFIRM_PENDING_KEY);
+    if (!raw) return false;
+    const ts = Number(raw);
+    if (!Number.isFinite(ts) || nowMs - ts < -60_000 || nowMs - ts > EMAIL_CONFIRM_PENDING_TTL_MS) {
+      window.sessionStorage?.removeItem(EMAIL_CONFIRM_PENDING_KEY);
+      return false;
+    }
+    pendingEmailConfirmCapturedAt = ts;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies a Supabase email account was genuinely created recently and just confirmed via signup
+ * (never an ordinary sign-in, password reset, token refresh, or legacy account confirming late).
+ */
+export function isGenuineConfirmedEmailSignupUser(
+  user:
+    | {
+        id?: string | null;
+        created_at?: string | null;
+        last_sign_in_at?: string | null;
+        email_confirmed_at?: string | null;
+        confirmed_at?: string | null;
+        app_metadata?: { provider?: string | null } | null;
+      }
+    | null
+    | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!user?.id || !user.created_at || !user.last_sign_in_at) return false;
+  if (user.app_metadata?.provider && user.app_metadata.provider !== "email") return false;
+
+  const confirmedIso = user.email_confirmed_at || user.confirmed_at;
+  if (!confirmedIso) return false;
+  if (!isEligibleNewRegistration(confirmedIso, nowMs)) return false;
+
+  const createdMs = Date.parse(user.created_at);
+  const confirmedMs = Date.parse(confirmedIso);
+  const lastSignInMs = Date.parse(user.last_sign_in_at);
+  if (!Number.isFinite(createdMs) || !Number.isFinite(confirmedMs) || !Number.isFinite(lastSignInMs)) {
+    return false;
+  }
+
+  // Confirmation link click signs in atomically at confirmation time; reject later sign-ins.
+  if (Math.abs(lastSignInMs - confirmedMs) > 10_000) return false;
+
+  // Reject multi-day/week legacy accounts confirming late; require creation within 24h before confirmation.
+  const sinceCreateMs = confirmedMs - createdMs;
+  return sinceCreateMs >= -60_000 && sinceCreateMs <= 24 * 60 * 60 * 1000;
+}
+
+if (typeof window !== "undefined") {
+  captureAuthCallbackFlowFromLocation();
 }
 
 export function clearPendingOAuthRegistration() {
@@ -516,6 +630,7 @@ export function trackMetaCompleteRegistration(input: {
   if (ok) {
     markRecordedDedup(dedupKey);
     if (hasPendingOAuthRegistration(uid)) clearPendingOAuthRegistration();
+    if (input.method === "email") clearPendingEmailConfirmation();
   }
   return ok;
 }
