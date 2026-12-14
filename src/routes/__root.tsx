@@ -4,12 +4,21 @@ import {
   Link,
   createRootRouteWithContext,
   useRouter,
+  useRouterState,
   HeadContent,
   Scripts,
 } from "@tanstack/react-router";
 import { useEffect, type ReactNode } from "react";
 import { toast } from "sonner";
-import { AuthProvider } from "@/lib/session";
+import { AuthProvider, useMyProfile, useSession } from "@/lib/session";
+import { useAcquisitionAttribution } from "@/lib/attribution";
+import {
+  isEligibleNewRegistration,
+  trackMetaCompleteRegistration,
+  trackMetaPageView,
+  useMarketingConsent,
+} from "@/lib/meta-pixel";
+import { MetaConsentBanner } from "@/components/MetaConsentBanner";
 import { initAdMob } from "@/lib/admob-init";
 import { installNativeOAuthListener } from "@/lib/native-oauth";
 import { Toaster } from "@/components/ui/sonner";
@@ -113,12 +122,6 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { rel: "apple-touch-icon", href: "/icon-192.png" },
       { rel: "manifest", href: "/manifest.webmanifest" },
     ],
-    scripts: [
-      {
-        type: "text/javascript",
-        children: `!function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,document,'script','https://connect.facebook.net/en_US/fbevents.js');fbq('init','1370360264665101');fbq('track','PageView');`,
-      },
-    ],
   }),
   shellComponent: RootShell,
   component: RootComponent,
@@ -138,6 +141,33 @@ function RootShell({ children }: { children: ReactNode }) {
       </body>
     </html>
   );
+}
+
+function AcquisitionAttributionTracker() {
+  useAcquisitionAttribution();
+  return null;
+}
+
+function MetaPixelRouterTracker() {
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { consent } = useMarketingConsent();
+  const session = useSession();
+  const { data: profile } = useMyProfile();
+
+  useEffect(() => {
+    if (consent !== "granted") return;
+    trackMetaPageView(pathname);
+  }, [consent, pathname]);
+
+  useEffect(() => {
+    if (consent !== "granted") return;
+    const uid = session?.user.id;
+    if (!uid || !profile?.created_at) return;
+    if (!isEligibleNewRegistration(profile.created_at)) return;
+    trackMetaCompleteRegistration({ userId: uid, method: "oauth" });
+  }, [consent, session?.user.id, profile?.created_at, pathname]);
+
+  return null;
 }
 
 function RootComponent() {
@@ -164,8 +194,11 @@ function RootComponent() {
   return (
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
+        <AcquisitionAttributionTracker />
+        <MetaPixelRouterTracker />
         {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
         <Outlet />
+        <MetaConsentBanner />
         <AppDownloadBanner />
         <Toaster position="top-center" richColors closeButton />
         <RewardedAdModal />

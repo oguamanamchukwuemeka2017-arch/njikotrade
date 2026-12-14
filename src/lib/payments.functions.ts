@@ -130,6 +130,8 @@ export const verifyTopup = createServerFn({ method: "POST" })
         credits: res.credits ?? 0,
         naira: res.naira ?? 0,
         plan: res.plan,
+        amount: res.intent?.amount ?? undefined,
+        currency: res.intent?.currency ?? undefined,
         status: res.rawStatus,
         intentStatus: res.status,
       };
@@ -254,6 +256,8 @@ export const reconcilePendingPayments = createServerFn({ method: "POST" })
         reference: c.intent?.reference ?? "",
         plan: c.plan,
         credits: c.credits,
+        amount: c.intent?.amount ?? null,
+        currency: c.intent?.currency ?? null,
       })),
       transientError: result.transientError,
     };

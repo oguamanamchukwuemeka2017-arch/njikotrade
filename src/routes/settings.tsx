@@ -20,6 +20,7 @@ import { ShareReferralButton } from "@/components/ShareReferralButton";
 import { CommunitySection } from "@/components/CommunityLinks";
 import { referralLinkFor, REFERRED_REWARD, REFERRER_REWARD } from "@/lib/referral";
 import { RISK_PROFILES, type RiskProfile } from "@/lib/scan-shared";
+import { useMarketingConsent } from "@/lib/meta-pixel";
 
 export const Route = createFileRoute("/settings")({
   head: () => ({
@@ -336,6 +337,7 @@ function SettingsPage() {
         <AutoRemindersRow />
         <CommunityOutcomeRemindersRow />
         <SubscriptionNotificationsRow />
+        <MarketingConsentRow />
         <Row label="Language" hint="English" soon />
       </Section>
 
@@ -370,6 +372,30 @@ function SettingsPage() {
         {signingOut ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogOut className="h-4 w-4" />} Sign out
       </Button>
     </AppShell>
+  );
+}
+
+function MarketingConsentRow() {
+  const { consent, setConsent, domainAuthorized } = useMarketingConsent();
+  return (
+    <Row
+      label="Advertising measurement cookies"
+      hint={
+        !domainAuthorized
+          ? "Available on njikotrade.com web only"
+          : consent === "granted"
+            ? "Enabled — privacy-filtered conversion measurement (no charts or PII)"
+            : "Off — Meta tracking disabled and consent revoked"
+      }
+      right={
+        <Switch
+          checked={consent === "granted"}
+          disabled={!domainAuthorized}
+          onCheckedChange={(v) => setConsent(v ? "granted" : "denied")}
+          aria-label="Toggle advertising measurement cookies"
+        />
+      }
+    />
   );
 }
 

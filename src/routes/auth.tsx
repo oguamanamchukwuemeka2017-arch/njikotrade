@@ -10,6 +10,8 @@ import { cn } from "@/lib/utils";
 import { supabase } from "@/integrations/supabase/client";
 import { isNativeApp } from "@/integrations/supabase/nativeStorage";
 import { signInWithGoogleNative } from "@/lib/native-oauth";
+import { trackMetaCompleteRegistration } from "@/lib/meta-pixel";
+import { track } from "@/lib/track";
 
 export const Route = createFileRoute("/auth")({
   head: () => ({
@@ -73,9 +75,13 @@ function AuthPage() {
           setMode("in");
           return;
         }
-        if (typeof window !== "undefined" && (window as any).fbq) {
-          (window as any).fbq("track", "CompleteRegistration");
+        if (data.session?.user?.id) {
+          trackMetaCompleteRegistration({
+            userId: data.session.user.id,
+            method: "email",
+          });
         }
+        track("registration_completed", { registration_method: "email" });
         toast.success("Account created · 3 free AI scans unlocked", {
           description: "They're valid for 24 hours.",
         });

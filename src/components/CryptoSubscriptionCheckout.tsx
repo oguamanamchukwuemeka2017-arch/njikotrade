@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { createBlockBeeSubscription, getBlockBeeStatus } from "@/lib/blockbee.functions";
 import { SUBSCRIPTION_PLANS, type PlanId } from "@/lib/payments/packs";
+import { trackMetaInitiateCheckout, trackMetaPurchase } from "@/lib/meta-pixel";
 import { track } from "@/lib/track";
 
 /** Direct BEP-20 USDT payment (BlockBee) — same flow for every plan. */
@@ -25,6 +26,7 @@ export function CryptoSubscriptionCheckout({ planId, onClose }: { planId: PlanId
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planId]);
   const deposit = create.data;
+  const plan = planId ? SUBSCRIPTION_PLANS[planId] : null;
   const status = useQuery({
     queryKey: ["blockbee-status", deposit?.reference],
     queryFn: () => statusFn({ data: { reference: deposit!.reference } }),
@@ -34,12 +36,29 @@ export function CryptoSubscriptionCheckout({ planId, onClose }: { planId: PlanId
   });
   const activated = Boolean(status.data?.activated);
   useEffect(() => {
+    if (!deposit?.reference || !plan) return;
+    trackMetaInitiateCheckout({
+      reference: deposit.reference,
+      planId: plan.id,
+      currency: "USDT",
+      amount: plan.usd,
+    });
+  }, [deposit?.reference, plan]);
+  useEffect(() => {
     if (!activated || !deposit) return;
     track("purchase_completed", { reference: deposit.reference, source: "subscription", currency: "USDT" });
+    if (plan) {
+      trackMetaPurchase({
+        reference: deposit.reference,
+        planId: plan.id,
+        planName: plan.name,
+        currency: "USDT",
+        amount: plan.usd,
+      });
+    }
     void qc.invalidateQueries({ queryKey: ["profile", "me"] });
     void qc.invalidateQueries({ queryKey: ["credit_transactions"] });
-  }, [activated, deposit, qc]);
-  const plan = planId ? SUBSCRIPTION_PLANS[planId] : null;
+  }, [activated, deposit, plan, qc]);
   const copy = async (value: string) => {
     try { await navigator.clipboard.writeText(value); toast.success("Copied"); }
     catch { toast.error("Couldn't copy. Select and copy the value instead."); }

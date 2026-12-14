@@ -312,20 +312,37 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
     hookState.queryResults.set(JSON.stringify(["payment_provider_config", "korapay"]), { live: true });
     hookState.queryResults.set(JSON.stringify(["payment_provider_config", "paystack"]), null);
     hookState.queryResults.set(JSON.stringify(["payment_provider_config", "crypto"]), { live: false });
-    hookState.queryResults.set(JSON.stringify(["admin", "dropoff-funnel"]), {
-      registered: 100,
-      tried: 60,
-      two_plus: 30,
-      visited_pricing: 12,
-      checkout: 5,
-      failed: 1,
-      paid: 2,
-    });
-    hookState.queryResults.set(JSON.stringify(["onboarding-funnel"]), {
-      eligible: 80,
-      step1: 50,
-      step2: 20,
-      step3: 10,
+    hookState.queryResults.set(JSON.stringify(["admin", "acquisition-funnel", "all"]), {
+      period: "all",
+      since: null,
+      total_registered_users: 100,
+      new_registrations: 100,
+      onboarding_free_scans_granted_users: 80,
+      legacy_ad_scans_granted_users: 20,
+      first_scan_completed: 60,
+      current_three_free_completed: 15,
+      current_three_free_completed_timestamped_in_period: 3,
+      legacy_ad_three_completed: 5,
+      users_three_plus_ai_scans: 30,
+      pricing_visitors: 12,
+      checkout_initiations: 6,
+      checkout_users: 5,
+      unique_paying_customers: 4,
+      first_time_paying_customers: 3,
+      returning_paying_customers: 1,
+      ever_converted_customers: 4,
+      qualifying_payments: 5,
+      subscription_purchases: 3,
+      initial_subscriptions: 2,
+      repeat_subscription_purchases: 1,
+      confirmed_auto_renewals: null,
+      confirmed_auto_renewals_status: "unavailable_historically",
+      topup_purchases: 2,
+      wallet_deposit_users: 1,
+      wallet_deposit_count: 1,
+      attributed_users: 0,
+      attributed_new_registrations: 0,
+      utm_breakdown: [],
     });
   });
 
@@ -411,13 +428,14 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
 
     resetAllHarness();
     const dropoffHtml = renderToStaticMarkup(React.createElement(DropoffFunnelCard));
-    expect(dropoffHtml).toContain("Incomplete legacy metric");
-    expect(dropoffHtml).toContain("Phase 9C");
+    expect(dropoffHtml).toContain("Acquisition &amp; conversion funnel");
+    expect(dropoffHtml).toContain("Wallet deposits (held USD balance");
+    expect(dropoffHtml).toContain("Historical note:");
 
     resetAllHarness();
     const onboardingHtml = renderToStaticMarkup(React.createElement(OnboardingFunnelCard));
-    expect(onboardingHtml).toContain("Incomplete legacy metric");
-    expect(onboardingHtml).toContain("Phase 9C");
+    expect(onboardingHtml).toContain("Onboarding &amp; AI scan cohorts (Authoritative)");
+    expect(onboardingHtml).toContain("Meta Pixel readiness mapping");
 
     resetAllHarness();
     hookState.queryResults.set(JSON.stringify(["admin", "pin-configured"]), true);

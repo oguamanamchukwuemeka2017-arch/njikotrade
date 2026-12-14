@@ -9,6 +9,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { Button } from "@/components/ui/button";
 import { initSubscription } from "@/lib/payments.functions";
 import { PLAN_LIST, formatPlanPrice, getPlanSavings, type Currency, type PlanId } from "@/lib/payments/packs";
+import { trackMetaInitiateCheckout, trackMetaPurchase } from "@/lib/meta-pixel";
 import { describeSubscriptionState } from "@/lib/scan-entitlement";
 import { track } from "@/lib/track";
 import { cn } from "@/lib/utils";
@@ -82,6 +83,15 @@ export function PremiumSubscriptionCard({
     onSuccess: (res) => {
       if (res.alreadyConfirmed) {
         clearPendingPayment("subscription");
+        if (res.plan && res.reference) {
+          trackMetaPurchase({
+            reference: res.reference,
+            planId: selected,
+            planName: res.plan,
+            currency,
+            amount: currency === "NGN" ? plan.naira : plan.usd,
+          });
+        }
         toast.success(`${res.plan ?? plan.name} confirmed & activated`);
         void qc.invalidateQueries({ queryKey: ["profile", "me"] });
         void qc.invalidateQueries({ queryKey: ["credit_transactions"] });
@@ -89,6 +99,14 @@ export function PremiumSubscriptionCard({
         return;
       }
       if (res.authorization_url) {
+        if (res.reference) {
+          trackMetaInitiateCheckout({
+            reference: res.reference,
+            planId: selected,
+            currency,
+            amount: currency === "NGN" ? plan.naira : plan.usd,
+          });
+        }
         savePendingPayment(res.reference, "subscription");
         window.location.href = res.authorization_url;
       }

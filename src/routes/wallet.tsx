@@ -7,6 +7,7 @@ import {
   pendingVerificationLabel,
   type PaymentIntentSummary,
 } from "@/lib/pending-payment";
+import { trackMetaPurchase } from "@/lib/meta-pixel";
 import { track } from "@/lib/track";
 import { createFileRoute, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
@@ -145,7 +146,24 @@ function WalletPage() {
       }
       if ((res.confirmedNow ?? []).length > 0) {
         for (const c of res.confirmedNow) {
-          if (c.reference) clearPendingPayment(c.reference);
+          if (c.reference) {
+            clearPendingPayment(c.reference);
+            if (c.plan) {
+              if (typeof window !== "undefined" && (window.location.search || window.location.hash)) {
+                try {
+                  window.history.replaceState(null, "", window.location.pathname);
+                } catch {
+                  /* ignore */
+                }
+              }
+              trackMetaPurchase({
+                reference: c.reference,
+                planName: c.plan,
+                currency: c.currency,
+                amount: c.amount,
+              });
+            }
+          }
           toast.success(c.plan ? `${c.plan} activated` : c.credits ? `Top-up successful · +${c.credits} CR` : "Payment confirmed");
         }
         refreshWalletData();
@@ -222,6 +240,21 @@ function WalletPage() {
           if (stopped) return;
           if (v.credited) {
             track("purchase_completed", { reference: targetRef, credits: v.credits });
+            if (v.plan && targetRef) {
+              if (typeof window !== "undefined" && (window.location.search || window.location.hash)) {
+                try {
+                  window.history.replaceState(null, "", window.location.pathname);
+                } catch {
+                  /* ignore */
+                }
+              }
+              trackMetaPurchase({
+                reference: targetRef,
+                planName: v.plan,
+                currency: v.currency,
+                amount: v.amount,
+              });
+            }
             toast.success(v.plan ? `${v.plan} activated` : `Top-up successful · +${v.credits} CR`);
             refreshWalletData();
             return finish();
