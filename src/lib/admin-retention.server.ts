@@ -970,6 +970,10 @@ export type EligibilityCheckInput = {
   isAdmin?: boolean;
   channel: CampaignChannel;
   marketingOptOut: boolean;
+  marketingEmailUnsubscribed?: boolean;
+  marketingPushOptIn?: boolean;
+  marketingPushUnsubscribed?: boolean;
+  suppressedRecipient?: boolean;
   notificationsEnabled: boolean;
   hasActivePushSubscription?: boolean;
   hasExplicitEmailOptIn?: boolean;
@@ -987,8 +991,8 @@ export type EligibilityCheckInput = {
  * Pure guardrail: evaluates whether a single delivery is eligible or must be skipped.
  *
  * Positive channel consent is required for non-transactional marketing:
- * - push: active `push_subscriptions` row AND notifications enabled
- * - email: explicit opt-in (`profiles.marketing_email_opt_in_at` non-null)
+ * - push: active `push_subscriptions` row, notifications enabled, non-unsubscribed, explicit push opt-in (when tracked)
+ * - email: explicit opt-in (`profiles.marketing_email_opt_in_at` non-null) and not unsubscribed/suppressed
  * - absence of `marketing_opt_out` alone is NEVER sufficient for email or push marketing.
  */
 export function checkDeliveryEligibility(input: EligibilityCheckInput): {
@@ -998,6 +1002,9 @@ export function checkDeliveryEligibility(input: EligibilityCheckInput): {
   if (input.existingIdempotencyKeys.has(input.idempotencyKey)) {
     return { eligible: false, skipReason: "duplicate_idempotency" };
   }
+  if (input.suppressedRecipient) {
+    return { eligible: false, skipReason: "suppressed_recipient" };
+  }
   if (!input.isTransactional && input.isAdmin) {
     return { eligible: false, skipReason: "admin_excluded" };
   }
@@ -1005,10 +1012,21 @@ export function checkDeliveryEligibility(input: EligibilityCheckInput): {
     return { eligible: false, skipReason: "marketing_opt_out" };
   }
   if (!input.isTransactional) {
-    if (input.channel === "email" && !input.hasExplicitEmailOptIn) {
-      return { eligible: false, skipReason: "missing_email_opt_in" };
+    if (input.channel === "email") {
+      if (input.marketingEmailUnsubscribed) {
+        return { eligible: false, skipReason: "email_unsubscribed" };
+      }
+      if (!input.hasExplicitEmailOptIn) {
+        return { eligible: false, skipReason: "missing_email_opt_in" };
+      }
     }
     if (input.channel === "push") {
+      if (input.marketingPushUnsubscribed) {
+        return { eligible: false, skipReason: "push_unsubscribed" };
+      }
+      if (input.marketingPushOptIn === false) {
+        return { eligible: false, skipReason: "missing_push_opt_in" };
+      }
       if (!input.notificationsEnabled) {
         return { eligible: false, skipReason: "notifications_disabled" };
       }
@@ -1037,6 +1055,74 @@ export function checkDeliveryEligibility(input: EligibilityCheckInput): {
     }
   }
   return { eligible: true, skipReason: null };
+}
+
+export function planBoundedCampaignBatch<T>(
+  eligibleItems: readonly T[],
+  batchSize = 50,
+): T[][] {
+  const safeBatch = Math.max(1, Math.min(200, Math.trunc(batchSize) || 50));
+  const batches: T[][] = [];
+  for (let i = 0; i < eligibleItems.length; i += safeBatch) {
+    batches.push(eligibleItems.slice(i, i + safeBatch));
+  }
+  return batches;
+}
+
+export function classifyCampaignDeliveryFailure(input: {
+  errorMessage: string;
+  attemptCount: number;
+  maxRetries?: number;
+  nowMs?: number;
+}): {
+  retryable: boolean;
+  suppressRecipient: boolean;
+  nextRetryAt: string | null;
+  reason: string;
+} {
+  const msg = (input.errorMessage || "").toLowerCase();
+  const maxRetries = Math.max(0, Math.min(5, input.maxRetries ?? 2));
+  const nowMs = input.nowMs ?? Date.now();
+
+  if (/bounce|complaint|unsubscribe|410|gone|invalid.*(token|email)|unregistered/.test(msg)) {
+    return {
+      retryable: false,
+      suppressRecipient: true,
+      nextRetryAt: null,
+      reason: "permanent_suppression",
+    };
+  }
+
+  const isTransient = /429|5\d\d|timeout|network|rate\s*limit|econnreset/.test(msg);
+  if (isTransient && input.attemptCount < maxRetries) {
+    const backoffMinutes = Math.min(60, 5 * Math.pow(2, input.attemptCount));
+    return {
+      retryable: true,
+      suppressRecipient: false,
+      nextRetryAt: new Date(nowMs + backoffMinutes * 60 * 1000).toISOString(),
+      reason: "transient_retry_scheduled",
+    };
+  }
+
+  return {
+    retryable: false,
+    suppressRecipient: false,
+    nextRetryAt: null,
+    reason: isTransient ? "max_retries_exhausted" : "non_retryable_error",
+  };
+}
+
+export function buildUtmCampaignUrl(input: {
+  baseUrl: string;
+  utmSource?: string | null;
+  utmMedium?: string | null;
+  utmCampaign?: string | null;
+}): string {
+  const url = new URL(input.baseUrl);
+  if (input.utmSource?.trim()) url.searchParams.set("utm_source", input.utmSource.trim());
+  if (input.utmMedium?.trim()) url.searchParams.set("utm_medium", input.utmMedium.trim());
+  if (input.utmCampaign?.trim()) url.searchParams.set("utm_campaign", input.utmCampaign.trim());
+  return url.toString();
 }
 
 // ---------------------------------------------------------------------------
@@ -1636,6 +1722,64 @@ export async function cancelCampaignAdminServer(
   });
 }
 
+export async function approveCampaignDraftServer(
+  actorUserId: string,
+  input: {
+    campaignId: string;
+    approvalStatus: "approved" | "rejected";
+    batchSize?: number;
+    maxRetries?: number;
+  },
+  stepUp?: StepUpContext,
+): Promise<{ ok: true; approvalStatus: "approved" | "rejected"; testModeLocked: true }> {
+  await requireAdminStepUp({
+    actorUserId,
+    authSessionId: stepUp?.authSessionId,
+    stepUpToken: stepUp?.stepUpToken,
+    action: "campaigns.approve_foundation",
+    resourceType: "admin_campaigns",
+    resourceId: input.campaignId,
+  });
+
+  const nowIso = new Date().toISOString();
+  const patch: Record<string, unknown> = {
+    approval_status: input.approvalStatus,
+    approved_by: input.approvalStatus === "approved" ? actorUserId : null,
+    approved_at: input.approvalStatus === "approved" ? nowIso : null,
+    test_mode: true, // CRITICAL: live sends stay disabled until explicit production authorization
+    scheduled_for: null,
+    updated_by: actorUserId,
+    updated_at: nowIso,
+  };
+  if (typeof input.batchSize === "number") {
+    patch.batch_size = Math.max(1, Math.min(200, Math.trunc(input.batchSize)));
+  }
+  if (typeof input.maxRetries === "number") {
+    patch.max_retries = Math.max(0, Math.min(5, Math.trunc(input.maxRetries)));
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const updRes = await (supabaseAdmin as any)
+    .from("admin_campaigns")
+    .update(patch)
+    .eq("id", input.campaignId);
+
+  if (updRes.error) {
+    throw new Error(updRes.error.message);
+  }
+
+  await recordAdminAuditServer({
+    adminUserId: actorUserId,
+    action: "campaigns.approve_foundation",
+    resourceType: "admin_campaigns",
+    resourceId: input.campaignId,
+    outcome: "success",
+    metadata: { approvalStatus: input.approvalStatus, testModeLocked: true },
+  });
+
+  return { ok: true, approvalStatus: input.approvalStatus, testModeLocked: true };
+}
+
 // ---------------------------------------------------------------------------
 // Workstream I: Referral & Affiliate Center
 // ---------------------------------------------------------------------------
@@ -1705,6 +1849,8 @@ export async function getReferralAffiliateOverviewServer(
   summary: {
     totalReferrals: number;
     paidReferrals: number;
+    payingCustomerReferrals?: number;
+    payingConversionRatePct?: number | null;
     conversionRatePct: number | null;
     selfReferralCount: number;
     duplicateRewardCount: number;
@@ -1733,7 +1879,7 @@ export async function getReferralAffiliateOverviewServer(
       (supabaseAdmin as any).from("referral_program_settings").select("*").eq("id", true).maybeSingle(),
       supabaseAdmin.from("referrals").select("*").order("created_at", { ascending: false }).limit(5000),
       supabaseAdmin.from("profiles").select("id,handle").limit(10000),
-      supabaseAdmin.from("scan_jobs").select("user_id").eq("status", "completed").limit(15000),
+      supabaseAdmin.from("scan_jobs").select("user_id").in("status", ["done", "succeeded", "completed"]).limit(15000),
       supabaseAdmin.from("payment_intents").select("user_id").eq("status", "confirmed").limit(15000),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (supabaseAdmin as any).from("user_acquisition_attribution").select("user_id,utm_source,utm_campaign").limit(10000),
@@ -1820,11 +1966,19 @@ export async function getReferralAffiliateOverviewServer(
     };
   });
 
+  const payingCustomerReferrals = new Set(
+    allRefs.filter((r) => paidUsers.has(r.referred_user_id)).map((r) => r.referred_user_id),
+  ).size;
+  const payingConversionRatePct =
+    allRefs.length > 0 ? Math.round((payingCustomerReferrals / allRefs.length) * 1000) / 10 : null;
+
   return {
     settings,
     summary: {
       totalReferrals: allRefs.length,
       paidReferrals: analysis.paidCount,
+      payingCustomerReferrals,
+      payingConversionRatePct,
       conversionRatePct: analysis.conversionRatePct,
       selfReferralCount: analysis.selfReferralCount,
       duplicateRewardCount: analysis.duplicateRewardCount,

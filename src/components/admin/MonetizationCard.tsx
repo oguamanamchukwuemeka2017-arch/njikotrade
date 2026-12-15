@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Save } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Loader2, Save, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
 import { AD_NETWORKS, useAdNetworks, useMonetizationSettings } from "@/lib/ads";
+import { getRewardedAdAnalytics } from "@/lib/rewarded-ads.functions";
 import { saveAdNetworkAdmin, saveMonetizationSettingsAdmin } from "@/lib/admin-security.functions";
 import { useAdminStepUp } from "@/lib/admin-stepup";
 
@@ -15,6 +16,18 @@ export function MonetizationCard() {
   const { token, handleStepUpError } = useAdminStepUp();
   const { data: settings } = useMonetizationSettings();
   const { data: networks = [] } = useAdNetworks();
+  const rewardedAnalyticsQ = useQuery({
+    queryKey: ["admin", "rewarded-ad-analytics", token],
+    queryFn: async () => {
+      try {
+        return await getRewardedAdAnalytics({ data: { stepUpToken: token ?? undefined } });
+      } catch (e) {
+        handleStepUpError(e);
+        return null;
+      }
+    },
+    staleTime: 30_000,
+  });
   const [form, setForm] = useState({ gate_enabled: true, daily_free_scans: 2, daily_ad_unlocks: 2 });
   useEffect(() => {
     if (settings) setForm(settings);
@@ -100,6 +113,53 @@ export function MonetizationCard() {
             <NetworkRow key={n.key} def={n} row={networks.find((r) => r.network === n.key)} />
           ))}
         </div>
+      </div>
+
+      <div className="rounded-2xl border border-border/60 bg-card p-4 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-bold">
+            <ShieldCheck className="h-4 w-4 text-primary" />
+            Rewarded Ad Unlock Verification &amp; Readiness
+          </div>
+          {rewardedAnalyticsQ.data &&
+            !Array.isArray(rewardedAnalyticsQ.data) &&
+            "migrationReady" in rewardedAnalyticsQ.data && (
+              <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 text-[10px] font-semibold">
+                {rewardedAnalyticsQ.data.migrationReady ? "Nonce ledger ready" : "Migration 0029 pending"}
+              </span>
+            )}
+        </div>
+        <p className="text-[11px] text-muted-foreground">
+          {rewardedAnalyticsQ.data &&
+          !Array.isArray(rewardedAnalyticsQ.data) &&
+          "ssvReadinessNote" in rewardedAnalyticsQ.data
+            ? rewardedAnalyticsQ.data.ssvReadinessNote
+            : "Tracks server-issued single-use unlock nonces and AdMob SSV verification readiness without modifying 3-free-scan onboarding or saved limits."}
+        </p>
+        {rewardedAnalyticsQ.data &&
+          !Array.isArray(rewardedAnalyticsQ.data) &&
+          "eventsSummary" in rewardedAnalyticsQ.data && (
+          <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] sm:grid-cols-4">
+            <div className="rounded-xl border border-border/60 bg-background/40 p-2">
+              <div className="text-[10px] text-muted-foreground">Issued Nonces</div>
+              <div className="font-bold tabular-nums">{rewardedAnalyticsQ.data.eventsSummary.issued}</div>
+            </div>
+            <div className="rounded-xl border border-border/60 bg-background/40 p-2">
+              <div className="text-[10px] text-muted-foreground">Claimed Unlocks</div>
+              <div className="font-bold tabular-nums">{rewardedAnalyticsQ.data.eventsSummary.claimed}</div>
+            </div>
+            <div className="rounded-xl border border-border/60 bg-background/40 p-2">
+              <div className="text-[10px] text-muted-foreground">Rejected / Expired</div>
+              <div className="font-bold tabular-nums">
+                {rewardedAnalyticsQ.data.eventsSummary.rejected + rewardedAnalyticsQ.data.eventsSummary.expired}
+              </div>
+            </div>
+            <div className="rounded-xl border border-border/60 bg-background/40 p-2">
+              <div className="text-[10px] text-muted-foreground">SSV Verified</div>
+              <div className="font-bold tabular-nums">{rewardedAnalyticsQ.data.eventsSummary.ssvVerifiedCount}</div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

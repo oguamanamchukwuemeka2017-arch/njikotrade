@@ -325,6 +325,8 @@ export interface OriginalCurrencySubtotal {
   missingFeeCount: number;
 }
 
+export type FinanceTimezone = "UTC" | "Africa/Lagos";
+
 export interface FinanceDateRange {
   period: FinancePeriod;
   startDate: string; // YYYY-MM-DD
@@ -332,6 +334,55 @@ export interface FinanceDateRange {
   startIso: string;
   endIso: string;
   days: number;
+  timezone?: FinanceTimezone;
+}
+
+export interface HistoricalPaymentReconRecord {
+  id: string;
+  source_table: "credit_transactions" | "payment_intents" | "manual_ledger";
+  source_record_id: string;
+  reference: string;
+  user_id: string | null;
+  provider: string;
+  payment_kind: string;
+  gross_amount: number;
+  currency: string;
+  provider_fee: number | null;
+  net_amount: number | null;
+  fx_rate_ngn_per_usd: number | null;
+  ngn_equivalent: number | null;
+  evidence_source: string;
+  verification_status: "pending_review" | "verified" | "mismatch" | "ignored";
+  note: string | null;
+  reconciled_at: string | null;
+  reconciled_by: string | null;
+}
+
+export interface LegacyCreditEvidenceResult {
+  hasExplicitEvidence: boolean;
+  grossAmountNgn: number | null;
+  currency: "NGN" | null;
+  provider: "korapay" | "paystack" | "blockbee" | "nowpayments" | "unknown";
+  paymentKind: "subscription" | "topup";
+  planId: PlanId | null;
+  evidenceSource: "description_explicit_amount" | "none";
+}
+
+export interface HistoricalReconciliationPreviewItem {
+  sourceTable: "credit_transactions";
+  sourceRecordId: string;
+  reference: string;
+  userId: string;
+  provider: string;
+  paymentKind: "subscription" | "topup";
+  planId: PlanId | null;
+  creditsGranted: number;
+  description: string | null;
+  explicitGrossNgn: number | null;
+  currency: string | null;
+  evidenceSource: "description_explicit_amount" | "admin_historical_recon" | "missing_evidence";
+  existingStatus: "pending_review" | "verified" | "mismatch" | "ignored" | null;
+  createdAt: string;
 }
 
 export interface FinancialOverviewSummary {
@@ -374,6 +425,13 @@ export interface FinancialOverviewSummary {
   netOperatingProfitUnavailableReason: string | null;
   confirmedCashReceiptsNgn: number;
   cashCollectedNgn: number;
+  receiptsSourceBreakdown?: {
+    paymentIntentsNgn: number;
+    legacyDescriptionNgn: number;
+    historicalReconNgn: number;
+    verifiedOtherIncomeNgn: number;
+    legacyDescriptionCount: number;
+  };
   /** Always null: no reliable service-period revenue recognition schedule exists. */
   recognizedRevenueNgn: number | null;
   recognizedRevenueUnavailableReason: string;
@@ -493,18 +551,92 @@ function parseIsoDateStrict(dateStr: string): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+export function parseExplicitLegacyCreditTxEvidence(
+  tx: Pick<FinanceCreditTxInput, "type" | "description" | "reference">,
+): LegacyCreditEvidenceResult {
+  const txType = (tx.type ?? "").trim().toLowerCase();
+  const paymentKind: "subscription" | "topup" =
+    txType === "subscription" ? "subscription" : "topup";
+  const desc = (tx.description ?? "").trim();
+  const ref = (tx.reference ?? "").trim().toLowerCase();
+
+  let provider: LegacyCreditEvidenceResult["provider"] = "unknown";
+  if (/korapay/i.test(desc) || ref.startsWith("ntsub_") || ref.startsWith("nt_")) {
+    provider = "korapay";
+  } else if (/paystack/i.test(desc)) {
+    provider = "paystack";
+  } else if (/blockbee/i.test(desc)) {
+    provider = "blockbee";
+  } else if (/nowpayments/i.test(desc)) {
+    provider = "nowpayments";
+  }
+
+  let planId: PlanId | null = null;
+  if (paymentKind === "subscription") {
+    if (/\bweekly\b/i.test(desc)) planId = "weekly";
+    else if (/\bmonthly\b/i.test(desc)) planId = "monthly";
+    else if (/\byearly\b|\bannual\b/i.test(desc)) planId = "yearly";
+  }
+
+  // Strictly extract explicit monetary amounts printed in description (₦1000, ₦3,950, NGN 9950).
+  // Never infer monetary value from credit quantity (tx.amount).
+  const match = desc.match(/(?:₦|NGN\s*)([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i);
+  if (!match) {
+    return {
+      hasExplicitEvidence: false,
+      grossAmountNgn: null,
+      currency: null,
+      provider,
+      paymentKind,
+      planId,
+      evidenceSource: "none",
+    };
+  }
+
+  const numeric = Number(match[1].replace(/,/g, ""));
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return {
+      hasExplicitEvidence: false,
+      grossAmountNgn: null,
+      currency: null,
+      provider,
+      paymentKind,
+      planId,
+      evidenceSource: "none",
+    };
+  }
+
+  return {
+    hasExplicitEvidence: true,
+    grossAmountNgn: round2(numeric),
+    currency: "NGN",
+    provider,
+    paymentKind,
+    planId,
+    evidenceSource: "description_explicit_amount",
+  };
+}
+
 export function resolveFinanceDateRange(
   period: FinancePeriod,
   customStart?: string | null,
   customEnd?: string | null,
   now: Date = new Date(),
+  timezone: FinanceTimezone = "UTC",
 ): FinanceDateRange {
-  const todayUtc = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+  // Africa/Lagos (WAT) is UTC+1 year-round with no DST.
+  const offsetMs = timezone === "Africa/Lagos" ? 60 * 60 * 1000 : 0;
+  const shiftedNow = new Date(now.getTime() + offsetMs);
+  const todayLocal = new Date(
+    Date.UTC(
+      shiftedNow.getUTCFullYear(),
+      shiftedNow.getUTCMonth(),
+      shiftedNow.getUTCDate(),
+    ),
   );
 
-  let start = new Date(todayUtc);
-  let end = new Date(todayUtc);
+  let start = new Date(todayLocal);
+  let end = new Date(todayLocal);
 
   switch (period) {
     case "today":
@@ -543,14 +675,17 @@ export function resolveFinanceDateRange(
     1,
     Math.round((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
   );
+  const startMs = Date.parse(`${startDate}T00:00:00.000Z`) - offsetMs;
+  const endMs = Date.parse(`${endDate}T23:59:59.999Z`) - offsetMs;
 
   return {
     period,
     startDate,
     endDate,
-    startIso: `${startDate}T00:00:00.000Z`,
-    endIso: `${endDate}T23:59:59.999Z`,
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
     days,
+    timezone,
   };
 }
 
@@ -748,6 +883,7 @@ export function computeFinancialOverview(input: {
   creatorPayouts: FinanceCreatorPayoutInput[];
   dateRange: FinanceDateRange;
   campaignAttributionSpendNgn?: number | null;
+  historicalReconciliations?: HistoricalPaymentReconRecord[];
 }): FinancialOverviewSummary {
   const { deduped, duplicateReferences } = deduplicatePaymentIntents(input.paymentIntents);
 
@@ -908,19 +1044,104 @@ export function computeFinancialOverview(input: {
     }
   }
 
-  // Legacy credit_transactions pre-payment_intents: never fabricate monetary amounts.
-  // Credit grants (admin_adjust, free_scans, daily_refill, referral_bonus, subscription_credits, etc.) are strictly excluded.
+  // Legacy credit_transactions pre-payment_intents: extract ONLY explicit monetary descriptions (₦/NGN)
+  // or committed admin_historical_payment_reconciliation overrides; NEVER infer cash from credit quantities.
+  const reconByCreditTxId = new Map<string, HistoricalPaymentReconRecord>();
+  for (const r of input.historicalReconciliations ?? []) {
+    if (r.source_table === "credit_transactions" && r.verification_status === "verified") {
+      reconByCreditTxId.set(r.source_record_id, r);
+    }
+  }
+
+  const paymentIntentsReceiptsNgn = round2(
+    weeklyNgn + monthlyNgn + yearlyNgn + unknownPlanNgn + creditTopupCashReceiptsNgn,
+  );
+  let legacyDescriptionNgn = 0;
+  let legacyDescriptionCount = 0;
+  let historicalReconNgn = 0;
   const legacyIncompleteRefs: string[] = [];
+  const seenLegacyRefs = new Set<string>();
+
   for (const tx of input.creditTransactions) {
     if (!isIsoWithinRange(tx.created_at, input.dateRange)) continue;
     const txType = tx.type.toLowerCase();
-    const sourceType = (tx.credit_source_type ?? "").toLowerCase();
-    if (EXCLUDED_CREDIT_TYPES.has(txType) || EXCLUDED_CREDIT_TYPES.has(sourceType)) continue;
+    if (EXCLUDED_CREDIT_TYPES.has(txType)) continue;
     if (txType !== "topup" && txType !== "subscription" && txType !== "usd_deposit") {
       continue;
     }
     const ref = (tx.reference ?? "").trim();
     if (ref && intentByRef.has(ref)) continue;
+
+    // usd_deposit without payment_intents never belongs in cash receipts and still marks incomplete.
+    if (txType === "usd_deposit") {
+      legacyIncompleteRefs.push(ref || tx.id);
+      continue;
+    }
+
+    const dedupKey = ref || tx.id;
+    if (seenLegacyRefs.has(dedupKey)) continue;
+
+    const reconOverride = reconByCreditTxId.get(tx.id);
+    if (reconOverride) {
+      const reconConv = computeNgnEquivalent(
+        Number(reconOverride.gross_amount ?? 0),
+        reconOverride.currency,
+        reconOverride.fx_rate_ngn_per_usd,
+        reconOverride.ngn_equivalent,
+      );
+      if (reconConv.fxIncomplete || reconConv.ngnEquivalent == null) {
+        fxIncompleteCount += 1;
+        continue;
+      }
+      seenLegacyRefs.add(dedupKey);
+      historicalReconNgn = round2(historicalReconNgn + reconConv.ngnEquivalent);
+      const parsed = parseExplicitLegacyCreditTxEvidence(tx);
+      if (reconOverride.provider_fee != null && Number.isFinite(Number(reconOverride.provider_fee))) {
+        recordedPaymentProcessingFeesNgn = round2(
+          recordedPaymentProcessingFeesNgn + Number(reconOverride.provider_fee),
+        );
+      } else {
+        missingProviderFeeCount += 1;
+      }
+      if (txType === "subscription") {
+        confirmedSubscriptionCount += 1;
+        if (parsed.planId === "weekly") weeklyNgn = round2(weeklyNgn + reconConv.ngnEquivalent);
+        else if (parsed.planId === "monthly") monthlyNgn = round2(monthlyNgn + reconConv.ngnEquivalent);
+        else if (parsed.planId === "yearly") yearlyNgn = round2(yearlyNgn + reconConv.ngnEquivalent);
+        else unknownPlanNgn = round2(unknownPlanNgn + reconConv.ngnEquivalent);
+      } else {
+        confirmedTopupCount += 1;
+        creditTopupCashReceiptsNgn = round2(creditTopupCashReceiptsNgn + reconConv.ngnEquivalent);
+      }
+      continue;
+    }
+
+    const evidence = parseExplicitLegacyCreditTxEvidence(tx);
+    if (evidence.hasExplicitEvidence && evidence.grossAmountNgn != null) {
+      seenLegacyRefs.add(dedupKey);
+      legacyDescriptionCount += 1;
+      legacyDescriptionNgn = round2(legacyDescriptionNgn + evidence.grossAmountNgn);
+      const curBucket = ensureCurrencyBucket("NGN");
+      curBucket.confirmedCashReceiptsAmount = round2(
+        curBucket.confirmedCashReceiptsAmount + evidence.grossAmountNgn,
+      );
+      // Historical credit_transactions lack provider_fee unless reconciled.
+      curBucket.missingFeeCount += 1;
+      missingProviderFeeCount += 1;
+
+      if (evidence.paymentKind === "subscription") {
+        confirmedSubscriptionCount += 1;
+        if (evidence.planId === "weekly") weeklyNgn = round2(weeklyNgn + evidence.grossAmountNgn);
+        else if (evidence.planId === "monthly") monthlyNgn = round2(monthlyNgn + evidence.grossAmountNgn);
+        else if (evidence.planId === "yearly") yearlyNgn = round2(yearlyNgn + evidence.grossAmountNgn);
+        else unknownPlanNgn = round2(unknownPlanNgn + evidence.grossAmountNgn);
+      } else {
+        confirmedTopupCount += 1;
+        creditTopupCashReceiptsNgn = round2(creditTopupCashReceiptsNgn + evidence.grossAmountNgn);
+      }
+      continue;
+    }
+
     legacyIncompleteRefs.push(ref || tx.id);
   }
 
@@ -1142,6 +1363,13 @@ export function computeFinancialOverview(input: {
     netOperatingProfitUnavailableReason,
     confirmedCashReceiptsNgn,
     cashCollectedNgn: confirmedCashReceiptsNgn,
+    receiptsSourceBreakdown: {
+      paymentIntentsNgn: paymentIntentsReceiptsNgn,
+      legacyDescriptionNgn,
+      historicalReconNgn,
+      verifiedOtherIncomeNgn: round2(verifiedAdvertisingIncomeNgn + otherApprovedIncomeNgn),
+      legacyDescriptionCount,
+    },
     recognizedRevenueNgn: null,
     recognizedRevenueUnavailableReason:
       "Service-period deferred revenue recognition schedule is not tracked; report Confirmed cash receipts instead.",
@@ -2036,6 +2264,7 @@ export async function getAdminFinanceOverviewServer(
     period: FinancePeriod;
     customStart?: string | null;
     customEnd?: string | null;
+    timezone?: FinanceTimezone;
   },
 ): Promise<{
   overview: FinancialOverviewSummary;
@@ -2053,6 +2282,8 @@ export async function getAdminFinanceOverviewServer(
     input.period,
     input.customStart,
     input.customEnd,
+    new Date(),
+    input.timezone ?? "UTC",
   );
   const admin = await getAdminClient();
 
@@ -2076,8 +2307,9 @@ export async function getAdminFinanceOverviewServer(
         .select(
           "id,reference,user_id,provider,kind,plan_id,credits,amount,currency,status,provider_status,provider_fee,net_amount,fx_rate_ngn_per_usd,ngn_equivalent,reconciliation_status,reconciliation_note,reconciled_at,reconciled_by,confirmed_at,created_at",
         )
-        .gte("created_at", dateRange.startIso)
-        .lte("created_at", dateRange.endIso)
+        .or(
+          `and(created_at.gte.${dateRange.startIso},created_at.lte.${dateRange.endIso}),and(confirmed_at.gte.${dateRange.startIso},confirmed_at.lte.${dateRange.endIso})`,
+        )
         .order("created_at", { ascending: false })
         .range(from, to),
     ),
@@ -2156,6 +2388,14 @@ export async function getAdminFinanceOverviewServer(
     }
   }
 
+  const histReconRes = await (admin as any)
+    .from("admin_historical_payment_reconciliation")
+    .select("*")
+    .limit(2000);
+  const historicalReconciliations = histReconRes.error
+    ? []
+    : ((histReconRes.data ?? []) as HistoricalPaymentReconRecord[]);
+
   const overview = computeFinancialOverview({
     paymentIntents,
     creditTransactions,
@@ -2164,15 +2404,26 @@ export async function getAdminFinanceOverviewServer(
     creatorPayouts,
     dateRange,
     campaignAttributionSpendNgn,
+    historicalReconciliations,
   });
 
   const payingUsers = new Set<string>();
+  const intentRefsSet = new Set(paymentIntents.map((p) => (p.reference || p.id).trim()));
   for (const intent of paymentIntents) {
     if (
       intent.status.toLowerCase() === "confirmed" &&
       intent.kind.toLowerCase() !== "usd_deposit"
     ) {
       payingUsers.add(intent.user_id);
+    }
+  }
+  for (const tx of creditTransactions) {
+    const t = tx.type.toLowerCase();
+    if (t !== "topup" && t !== "subscription") continue;
+    const ref = (tx.reference ?? "").trim();
+    if (ref && intentRefsSet.has(ref)) continue;
+    if (parseExplicitLegacyCreditTxEvidence(tx).hasExplicitEvidence) {
+      payingUsers.add(tx.user_id);
     }
   }
 
@@ -2663,6 +2914,7 @@ export async function exportAdminFinanceCsvServer(
     period: FinancePeriod;
     customStart?: string | null;
     customEnd?: string | null;
+    timezone?: FinanceTimezone;
   },
 ): Promise<{ csv: string; filename: string }> {
   await requireAdminStepUp({
@@ -2677,6 +2929,8 @@ export async function exportAdminFinanceCsvServer(
     input.period,
     input.customStart,
     input.customEnd,
+    new Date(),
+    input.timezone ?? "UTC",
   );
   const admin = await getAdminClient();
 
@@ -2688,8 +2942,9 @@ export async function exportAdminFinanceCsvServer(
           .select(
             "id,reference,user_id,provider,kind,plan_id,credits,amount,currency,status,provider_status,provider_fee,net_amount,fx_rate_ngn_per_usd,ngn_equivalent,reconciliation_status,reconciliation_note,reconciled_at,reconciled_by,confirmed_at,created_at",
           )
-          .gte("created_at", dateRange.startIso)
-          .lte("created_at", dateRange.endIso)
+          .or(
+            `and(created_at.gte.${dateRange.startIso},created_at.lte.${dateRange.endIso}),and(confirmed_at.gte.${dateRange.startIso},confirmed_at.lte.${dateRange.endIso})`,
+          )
           .order("created_at", { ascending: false })
           .range(from, to),
       ),
@@ -2936,5 +3191,210 @@ export async function updatePaymentReconciliationServer(
     ok: true,
     intentId: input.intentId,
     reconciliationStatus: input.reconciliationStatus,
+  };
+}
+
+export function previewHistoricalPaymentReconciliation(input: {
+  creditTransactions: FinanceCreditTxInput[];
+  paymentIntents: FinancePaymentIntentInput[];
+  existingReconciliations?: HistoricalPaymentReconRecord[];
+}): HistoricalReconciliationPreviewItem[] {
+  const intentRefs = new Set(
+    input.paymentIntents.map((p) => (p.reference || p.id).trim()).filter(Boolean),
+  );
+  const reconById = new Map(
+    (input.existingReconciliations ?? [])
+      .filter((r) => r.source_table === "credit_transactions")
+      .map((r) => [r.source_record_id, r]),
+  );
+
+  const items: HistoricalReconciliationPreviewItem[] = [];
+  for (const tx of input.creditTransactions) {
+    const txType = tx.type.toLowerCase();
+    if (EXCLUDED_CREDIT_TYPES.has(txType)) continue;
+    if (txType !== "topup" && txType !== "subscription") continue;
+    const ref = (tx.reference ?? "").trim();
+    if (ref && intentRefs.has(ref)) continue;
+
+    const evidence = parseExplicitLegacyCreditTxEvidence(tx);
+    const existing = reconById.get(tx.id) ?? null;
+
+    items.push({
+      sourceTable: "credit_transactions",
+      sourceRecordId: tx.id,
+      reference: ref || `(no-ref:${tx.id.slice(0, 8)})`,
+      userId: tx.user_id,
+      provider: existing?.provider ?? evidence.provider,
+      paymentKind: evidence.paymentKind,
+      planId: evidence.planId,
+      creditsGranted: Number(tx.amount ?? 0),
+      description: tx.description,
+      explicitGrossNgn: existing ? Number(existing.gross_amount) : evidence.grossAmountNgn,
+      currency: existing?.currency ?? evidence.currency,
+      evidenceSource: existing
+        ? "admin_historical_recon"
+        : evidence.hasExplicitEvidence
+          ? "description_explicit_amount"
+          : "missing_evidence",
+      existingStatus: existing?.verification_status ?? null,
+      createdAt: tx.created_at,
+    });
+  }
+  return items;
+}
+
+export async function previewHistoricalPaymentReconciliationServer(
+  input: AdminActorContext & { startDate?: string | null; endDate?: string | null },
+): Promise<{ items: HistoricalReconciliationPreviewItem[]; migrationReady: boolean }> {
+  await requireAdminStepUp({
+    actorUserId: input.actorUserId,
+    authSessionId: input.authSessionId,
+    stepUpToken: input.stepUpToken,
+    action: "admin_reconciliation.historical_preview",
+    resourceType: "admin_historical_payment_reconciliation",
+  });
+
+  const admin = await getAdminClient();
+  const range =
+    input.startDate && input.endDate
+      ? resolveFinanceDateRange("custom", input.startDate, input.endDate)
+      : null;
+
+  const [paymentIntents, creditTransactions, existingRes] = await Promise.all([
+    fetchPagedRows<FinancePaymentIntentInput>((from, to) =>
+      admin
+        .from("payment_intents")
+        .select(
+          "id,reference,user_id,provider,kind,plan_id,credits,amount,currency,status,provider_status,provider_fee,net_amount,fx_rate_ngn_per_usd,ngn_equivalent,reconciliation_status,reconciliation_note,reconciled_at,reconciled_by,confirmed_at,created_at",
+        )
+        .range(from, to),
+    ),
+    fetchPagedRows<FinanceCreditTxInput>((from, to) => {
+      let q = admin
+        .from("credit_transactions")
+        .select("id,user_id,amount,type,credit_source_type,reference,description,created_at")
+        .in("type", ["topup", "subscription"])
+        .order("created_at", { ascending: false });
+      if (range) q = q.gte("created_at", range.startIso).lte("created_at", range.endIso);
+      return q.range(from, to);
+    }),
+    (admin as any)
+      .from("admin_historical_payment_reconciliation")
+      .select("*")
+      .limit(2000),
+  ]);
+
+  const migrationReady = !existingRes.error;
+  const existingReconciliations = (existingRes.data ?? []) as HistoricalPaymentReconRecord[];
+
+  const items = previewHistoricalPaymentReconciliation({
+    creditTransactions,
+    paymentIntents,
+    existingReconciliations,
+  });
+
+  return { items, migrationReady };
+}
+
+export async function commitHistoricalPaymentReconciliationServer(
+  input: AdminActorContext & {
+    entries: Array<{
+      sourceRecordId: string;
+      reference: string;
+      userId: string;
+      provider: string;
+      paymentKind: "subscription" | "topup";
+      grossAmount: number;
+      currency: string;
+      verificationStatus: "pending_review" | "verified" | "mismatch" | "ignored";
+      note?: string | null;
+    }>;
+  },
+): Promise<{ ok: true; upsertedCount: number }> {
+  await requireAdminStepUp({
+    actorUserId: input.actorUserId,
+    authSessionId: input.authSessionId,
+    stepUpToken: input.stepUpToken,
+    action: "admin_reconciliation.historical_commit",
+    resourceType: "admin_historical_payment_reconciliation",
+  });
+
+  const admin = await getAdminClient();
+  const nowIso = new Date().toISOString();
+
+  const rows = input.entries.map((e) => ({
+    source_table: "credit_transactions",
+    source_record_id: e.sourceRecordId,
+    reference: e.reference,
+    user_id: e.userId,
+    provider: e.provider,
+    payment_kind: e.paymentKind,
+    gross_amount: round2(e.grossAmount),
+    currency: (e.currency || "NGN").toUpperCase(),
+    ngn_equivalent: (e.currency || "NGN").toUpperCase() === "NGN" ? round2(e.grossAmount) : null,
+    evidence_source: "description_explicit_amount",
+    verification_status: e.verificationStatus,
+    note: e.note?.trim() || null,
+    reconciled_by: input.actorUserId,
+    reconciled_at: nowIso,
+    updated_at: nowIso,
+  }));
+
+  if (rows.length > 0) {
+    const { error } = await (admin as any)
+      .from("admin_historical_payment_reconciliation")
+      .upsert(rows, { onConflict: "source_table,source_record_id" });
+    if (error) throw new Error(error.message);
+  }
+
+  await recordAdminAuditServer({
+    adminUserId: input.actorUserId,
+    action: "admin_reconciliation.historical_commit",
+    resourceType: "admin_historical_payment_reconciliation",
+    outcome: "success",
+    metadata: { upserted_count: rows.length },
+  });
+
+  return { ok: true, upsertedCount: rows.length };
+}
+
+export async function verifyKorapayChargeReadOnlyServer(
+  input: AdminActorContext & { reference: string },
+): Promise<{
+  reference: string;
+  status: string;
+  rawStatus: string;
+  amount: number | null;
+  currency: string | null;
+}> {
+  await requireAdminStepUp({
+    actorUserId: input.actorUserId,
+    authSessionId: input.authSessionId,
+    stepUpToken: input.stepUpToken,
+    action: "admin_reconciliation.korapay_readonly_verify",
+    resourceType: "korapay_charge",
+    resourceId: input.reference,
+  });
+
+  const cleanRef = input.reference.trim();
+  if (!cleanRef) throw new Error("Payment reference is required.");
+  const { korapayProvider } = await import("@/lib/payments/adapters/korapay.server");
+  const res = await korapayProvider.getTransactionStatus(cleanRef);
+
+  await recordAdminAuditServer({
+    adminUserId: input.actorUserId,
+    action: "admin_reconciliation.korapay_readonly_verify",
+    resourceType: "korapay_charge",
+    resourceId: cleanRef,
+    outcome: "success",
+    metadata: { status: res.status, amount: res.amount, currency: res.currency ?? null },
+  });
+
+  return {
+    reference: res.reference || cleanRef,
+    status: res.status,
+    rawStatus: res.rawStatus,
+    amount: res.amount,
+    currency: res.currency ?? null,
   };
 }

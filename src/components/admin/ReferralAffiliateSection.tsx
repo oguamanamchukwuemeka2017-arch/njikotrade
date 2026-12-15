@@ -184,13 +184,20 @@ function ReferralAffiliateInner() {
                 <div className="mt-1 text-lg font-black tabular-nums">{data.summary.totalReferrals}</div>
               </div>
               <div className="rounded-xl border border-border/60 bg-card p-3">
-                <div className="text-[11px] text-muted-foreground">Paid Rewards</div>
-                <div className="mt-1 text-lg font-black tabular-nums">{data.summary.paidReferrals}</div>
+                <div className="text-[11px] text-muted-foreground">Rewarded / Paying</div>
+                <div className="mt-1 text-lg font-black tabular-nums">
+                  {data.summary.paidReferrals} / {data.summary.payingCustomerReferrals ?? 0}
+                </div>
+                <div className="text-[10px] text-muted-foreground">
+                  Reward bonus vs confirmed purchase
+                </div>
               </div>
               <div className="rounded-xl border border-border/60 bg-card p-3">
-                <div className="text-[11px] text-muted-foreground">Conversion Rate</div>
+                <div className="text-[11px] text-muted-foreground">Reward / Paid Rate</div>
                 <div className="mt-1 text-lg font-black tabular-nums">
-                  {data.summary.conversionRatePct === null ? "Insufficient data" : `${data.summary.conversionRatePct}%`}
+                  {data.summary.conversionRatePct === null
+                    ? "Insufficient data"
+                    : `${data.summary.conversionRatePct}% / ${data.summary.payingConversionRatePct ?? 0}%`}
                 </div>
               </div>
               <div className="rounded-xl border border-border/60 bg-card p-3">

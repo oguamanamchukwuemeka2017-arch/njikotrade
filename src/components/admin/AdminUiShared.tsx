@@ -170,7 +170,7 @@ export function AdminSubNav<T extends string = string>({
     <nav
       aria-label={ariaLabel}
       className={cn(
-        "flex items-center gap-1.5 overflow-x-auto rounded-2xl border border-border/60 bg-card p-1.5",
+        "flex items-center gap-1.5 overflow-x-auto scroll-smooth snap-x rounded-2xl border border-border/60 bg-card p-1.5 touch-pan-x",
         className,
       )}
     >
@@ -183,7 +183,7 @@ export function AdminSubNav<T extends string = string>({
             aria-current={active ? "page" : undefined}
             onClick={() => onSelect(item.id)}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors",
+              "inline-flex min-h-[36px] shrink-0 snap-start items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors",
               active
                 ? "border-primary/40 bg-primary/10 text-primary"
                 : "border-transparent text-muted-foreground hover:bg-background/60 hover:text-foreground",

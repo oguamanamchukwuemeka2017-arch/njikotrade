@@ -55,13 +55,13 @@ export function AdminNavShell({
   };
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
+    <div className="min-h-screen max-w-full overflow-x-hidden bg-background text-foreground">
       <header className="sticky top-0 z-30 border-b border-border/60 bg-background/90 backdrop-blur">
-        <div className="mx-auto flex w-full max-w-6xl items-center gap-3 px-4 py-3">
+        <div className="mx-auto flex w-full max-w-6xl items-center gap-2.5 px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3">
           <Link
             to="/"
             aria-label="Back to app"
-            className="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-border/60 bg-card text-foreground transition-colors hover:border-primary/50"
+            className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-border/60 bg-card text-foreground transition-colors hover:border-primary/50 sm:h-9 sm:w-9"
           >
             <ArrowLeft className="h-4 w-4" />
           </Link>
@@ -71,18 +71,18 @@ export function AdminNavShell({
             aria-expanded={drawerOpen}
             aria-controls="admin-mobile-drawer"
             onClick={() => setDrawerOpen((v) => !v)}
-            className="inline-flex h-9 items-center gap-2 rounded-full border border-border/60 bg-card px-3 text-xs font-semibold text-foreground transition-colors hover:border-primary/50 lg:hidden"
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-border/60 bg-card px-3 text-xs font-semibold text-foreground transition-colors hover:border-primary/50 lg:hidden"
           >
-            <Menu className="h-4 w-4 text-primary" />
-            <span className="max-w-[130px] truncate">{current.label}</span>
+            <Menu className="h-4 w-4 shrink-0 text-primary" />
+            <span className="max-w-[110px] truncate sm:max-w-[150px]">{current.label}</span>
           </button>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-black">Admin panel</div>
-            <div className="truncate text-[10px] uppercase tracking-widest text-muted-foreground">
+            <div className="truncate text-[10px] uppercase tracking-wider text-muted-foreground">
               {current.label} · {current.description}
             </div>
           </div>
-          <span className="ml-auto shrink-0 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[10px] font-bold text-primary">
+          <span className="ml-auto hidden shrink-0 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[10px] font-bold text-primary sm:inline-block">
             ADMIN
           </span>
         </div>
@@ -125,7 +125,7 @@ export function AdminNavShell({
                     aria-current={active ? "page" : undefined}
                     onClick={() => handleSelect(s.id)}
                     className={cn(
-                      "flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors",
+                      "flex min-h-[40px] w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors",
                       active
                         ? "border-primary/40 bg-primary/10 text-primary"
                         : "border-transparent text-muted-foreground hover:bg-background/60 hover:text-foreground",
@@ -141,7 +141,7 @@ export function AdminNavShell({
         </div>
       )}
 
-      <div className="mx-auto flex w-full max-w-6xl gap-6 px-4 py-5 pb-16">
+      <div className="mx-auto flex w-full max-w-6xl gap-4 px-3 py-4 pb-16 sm:gap-6 sm:px-4 sm:py-5">
         <aside aria-label="Admin sidebar navigation" className="hidden w-60 shrink-0 lg:block">
           <nav
             aria-label="Admin sidebar links"

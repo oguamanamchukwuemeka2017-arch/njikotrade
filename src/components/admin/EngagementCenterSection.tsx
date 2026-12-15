@@ -13,6 +13,7 @@ import {
   AdminSubNav,
 } from "@/components/admin/AdminUiShared";
 import {
+  approveCampaignDraft,
   cancelCampaignAdmin,
   listCampaignsAdmin,
   previewCampaignAudience,
@@ -165,6 +166,25 @@ function EngagementCenterInner() {
     onError: (e: unknown) => {
       if (handleStepUpError(e)) return;
       toast.error(e instanceof Error ? e.message : "Failed to cancel campaign");
+    },
+  });
+
+  const approveM = useMutation({
+    mutationFn: async (input: { campaignId: string; approvalStatus: "approved" | "rejected" }) =>
+      approveCampaignDraft({
+        data: {
+          stepUpToken: token ?? undefined,
+          campaignId: input.campaignId,
+          approvalStatus: input.approvalStatus,
+        },
+      }),
+    onSuccess: (res) => {
+      toast.success(`Campaign ${res.approvalStatus} (test_mode stays locked until release)`);
+      qc.invalidateQueries({ queryKey: ["admin", "campaigns"] });
+    },
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Failed to update approval");
     },
   });
 
@@ -459,7 +479,17 @@ function EngagementCenterInner() {
                     {c.estimated_audience} · cap {c.frequency_cap_hours}h · quiet {c.quiet_hours_start}:00–{c.quiet_hours_end}:00
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={c.status === "cancelled" || approveM.isPending}
+                    onClick={() => approveM.mutate({ campaignId: c.id, approvalStatus: "approved" })}
+                    className="gap-1 text-xs"
+                  >
+                    Approve Draft
+                  </Button>
                   <Button
                     type="button"
                     variant="outline"

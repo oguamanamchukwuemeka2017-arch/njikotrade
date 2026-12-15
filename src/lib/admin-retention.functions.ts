@@ -201,6 +201,33 @@ export const cancelCampaignAdmin = createServerFn({ method: "POST" })
     });
   });
 
+const ApproveCampaignSchema = StepUpInputSchema.extend({
+  campaignId: z.string().uuid(),
+  approvalStatus: z.enum(["approved", "rejected"]),
+  batchSize: z.number().int().min(1).max(200).optional(),
+  maxRetries: z.number().int().min(0).max(5).optional(),
+});
+
+export const approveCampaignDraft = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => ApproveCampaignSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { approveCampaignDraftServer } = await import("@/lib/admin-retention.server");
+    return approveCampaignDraftServer(
+      context.userId,
+      {
+        campaignId: data.campaignId,
+        approvalStatus: data.approvalStatus,
+        batchSize: data.batchSize,
+        maxRetries: data.maxRetries,
+      },
+      {
+        stepUpToken: data.stepUpToken,
+        authSessionId: getAuthSessionId(context.claims),
+      },
+    );
+  });
+
 // ---------------------------------------------------------------------------
 // Workstream I: Referral & Affiliate Center
 // ---------------------------------------------------------------------------

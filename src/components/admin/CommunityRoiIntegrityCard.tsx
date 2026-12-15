@@ -13,6 +13,7 @@ import {
   type AffectedRoiProfile,
   type CommunityRoiIntegrityReport,
 } from "@/lib/admin-health-roi.functions";
+import { previewAdjustableRoiCalculation } from "@/lib/roi-integrity";
 import { useAdminStepUp } from "@/lib/admin-stepup";
 
 type RoiTab = "affected" | "remediation";
@@ -126,6 +127,10 @@ function AffectedProfilesView({
   expandedId: string | null;
   onToggleExpand: (id: string) => void;
 }) {
+  const [previewRiskPct, setPreviewRiskPct] = useState("1");
+  const [previewMaxR, setPreviewMaxR] = useState("10");
+  const [verifiedOnlyPreview, setVerifiedOnlyPreview] = useState(true);
+
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -144,6 +149,51 @@ function AffectedProfilesView({
         />
       </div>
 
+      <div className="rounded-2xl border border-border/60 bg-card p-3.5 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-bold">
+            Non-Destructive Scenario Preview (Adjustable — Not Auto-Enforced Policy)
+          </div>
+          <span className="text-[10px] text-muted-foreground">
+            Preserves stored trades, risk settings, and outcome_provenance
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-[11px]">
+          <label className="flex items-center gap-1.5">
+            <span>Risk %/trade:</span>
+            <input
+              type="number"
+              min={0.1}
+              max={25}
+              step={0.25}
+              value={previewRiskPct}
+              onChange={(e) => setPreviewRiskPct(e.target.value)}
+              className="h-7 w-16 rounded border border-border/60 bg-background px-1.5 text-xs tabular-nums"
+            />
+          </label>
+          <label className="flex items-center gap-1.5">
+            <span>Optional Max R:</span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              value={previewMaxR}
+              onChange={(e) => setPreviewMaxR(e.target.value)}
+              className="h-7 w-16 rounded border border-border/60 bg-background px-1.5 text-xs tabular-nums"
+            />
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={verifiedOnlyPreview}
+              onChange={(e) => setVerifiedOnlyPreview(e.target.checked)}
+            />
+            <span>Verified settlements only</span>
+          </label>
+        </div>
+      </div>
+
       {report.affectedProfiles.length === 0 ? (
         <div className="flex items-center gap-2 rounded-2xl border border-border/60 bg-card p-4 text-xs text-muted-foreground">
           <CheckCircle2 className="h-4 w-4 text-emerald-500" />
@@ -152,14 +202,29 @@ function AffectedProfilesView({
         </div>
       ) : (
         <div className="space-y-3">
-          {report.affectedProfiles.map((p) => (
-            <ProfileRowCard
-              key={p.id}
-              profile={p}
-              expanded={expandedId === p.id}
-              onToggle={() => onToggleExpand(p.id)}
-            />
-          ))}
+          {report.affectedProfiles.map((p) => {
+            const scenario = previewAdjustableRoiCalculation({
+              trades: p.sampleTrades.map((t) => ({
+                status: t.status,
+                result_r: t.resultR,
+                risk_reward_ratio: t.riskRewardRatio,
+                settlement_verified: t.settlementVerified,
+                closed_at: t.closedAt,
+              })),
+              riskPerTradePct: Number(previewRiskPct) || 1,
+              maxRewardMultiple: Number(previewMaxR) > 0 ? Number(previewMaxR) : null,
+              verifiedOnly: verifiedOnlyPreview,
+            });
+            return (
+              <ProfileRowCard
+                key={p.id}
+                profile={p}
+                scenarioPreview={scenario}
+                expanded={expandedId === p.id}
+                onToggle={() => onToggleExpand(p.id)}
+              />
+            );
+          })}
         </div>
       )}
     </div>
@@ -168,10 +233,12 @@ function AffectedProfilesView({
 
 function ProfileRowCard({
   profile,
+  scenarioPreview,
   expanded,
   onToggle,
 }: {
   profile: AffectedRoiProfile;
+  scenarioPreview: { roiPct: number; sampleCount: number };
   expanded: boolean;
   onToggle: () => void;
 }) {
@@ -233,7 +300,10 @@ function ProfileRowCard({
         </div>
       </div>
 
-      <p className="text-[11px] text-muted-foreground">{a.explanation}</p>
+      <p className="text-[11px] text-muted-foreground">
+        {a.explanation} · Interactive scenario preview ({scenarioPreview.sampleCount} trade(s)):{" "}
+        <span className="font-bold text-primary tabular-nums">{scenarioPreview.roiPct.toLocaleString()}%</span>
+      </p>
 
       {expanded && (
         <div className="space-y-2 border-t border-border/60 pt-3">

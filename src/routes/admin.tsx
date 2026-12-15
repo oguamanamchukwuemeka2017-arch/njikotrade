@@ -37,6 +37,8 @@ import { VideoLibraryCard } from "@/components/admin/VideoLibraryCard";
 import { MonetizationCard } from "@/components/admin/MonetizationCard";
 import { CommunityLinksCard } from "@/components/admin/CommunityLinksCard";
 import { PayoutsCard } from "@/components/admin/PayoutsCard";
+import { getAdminPlatformMetrics } from "@/lib/admin-overview.functions";
+import { getLeaderboardRoiCaveat } from "@/lib/roi-integrity";
 import {
   activateAiPromptVersion,
   adjustUserCredits,
@@ -622,55 +624,112 @@ function StorageUsageCard() {
 }
 
 function Metrics() {
+  const { token, handleStepUpError } = useAdminStepUp();
   const metricsQ = useQuery({
-    queryKey: ["admin", "metrics"],
+    queryKey: ["admin", "metrics", token],
     queryFn: async () => {
-      const [users, tradesAll, tradesShared, topups, scans, top] = await Promise.all([
-        supabase.from("profiles").select("id", { count: "exact", head: true }),
-        supabase.from("trades").select("id", { count: "exact", head: true }),
-        supabase.from("trades").select("id", { count: "exact", head: true }).eq("shared", true),
-        supabase.from("credit_transactions").select("amount").eq("type", "topup"),
-        supabase.from("credit_transactions").select("id", { count: "exact", head: true }).eq("type", "scan"),
-        supabase.from("profiles").select("id,handle,avatar_url,roi,followers_count").order("roi", { ascending: false }).limit(5),
-      ]);
-      const creditsPurchased = (topups.data ?? []).reduce((s, r) => s + (r.amount ?? 0), 0);
-      return {
-        users: users.count ?? 0,
-        trades: tradesAll.count ?? 0,
-        shared: tradesShared.count ?? 0,
-        scans: scans.count ?? 0,
-        creditsPurchased,
-        top: top.data ?? [],
-      };
+      try {
+        return await getAdminPlatformMetrics({ data: { stepUpToken: token ?? undefined } });
+      } catch (err) {
+        handleStepUpError(err);
+        // Safe non-privileged fallback when step-up has not been unlocked yet
+        const [users, tradesAll, tradesShared, top] = await Promise.all([
+          supabase.from("profiles").select("id", { count: "exact", head: true }),
+          supabase.from("trades").select("id", { count: "exact", head: true }),
+          supabase.from("trades").select("id", { count: "exact", head: true }).eq("shared", true),
+          supabase.from("profiles").select("id,handle,avatar_url,roi,followers_count,risk_per_trade_pct").order("roi", { ascending: false }).limit(5),
+        ]);
+        const sharedCount = tradesShared.count ?? 0;
+        const rlsTotal = tradesAll.count ?? 0;
+        return {
+          totalUsers: users.count ?? 0,
+          totalTradesAll: rlsTotal,
+          sharedCommunityTrades: sharedCount,
+          privateTradesCount: Math.max(0, rlsTotal - sharedCount),
+          shareRatePct: rlsTotal > 0 ? Math.round((sharedCount / rlsTotal) * 1000) / 10 : null,
+          totalScanExecutions: 0,
+          legacyCreditTopupsTotalCr: 0,
+          topCreators: (top.data ?? []).map((t) => ({
+            id: t.id,
+            handle: t.handle,
+            avatar_url: t.avatar_url,
+            roi: t.roi,
+            followers_count: t.followers_count,
+            risk_per_trade_pct: (t as { risk_per_trade_pct?: number | null }).risk_per_trade_pct ?? null,
+          })),
+          scopeNote: "RLS-visible sample only — unlock Admin PIN to load full platform trade totals.",
+        };
+      }
     },
   });
-  const m = metricsQ.data;
-  const fmt = (n: number) => n.toLocaleString();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const m = metricsQ.data as any;
+  const fmt = (n?: number | null) =>
+    typeof n === "number" && Number.isFinite(n) ? n.toLocaleString() : "…";
+  const totalUsers = m?.totalUsers ?? m?.users;
+  const totalScans = m?.totalScanExecutions ?? m?.scans;
+  const totalTradesAll = m?.totalTradesAll ?? m?.trades;
+  const sharedCommunityTrades = m?.sharedCommunityTrades ?? m?.shared;
+  const privateTradesCount =
+    m?.privateTradesCount ??
+    (typeof totalTradesAll === "number" && typeof sharedCommunityTrades === "number"
+      ? Math.max(0, totalTradesAll - sharedCommunityTrades)
+      : null);
+  const legacyTopupsCr = m?.legacyCreditTopupsTotalCr ?? m?.creditsPurchased;
+  const shareRatePct =
+    m?.shareRatePct ??
+    (typeof totalTradesAll === "number" && totalTradesAll > 0 && typeof sharedCommunityTrades === "number"
+      ? Math.round((sharedCommunityTrades / totalTradesAll) * 1000) / 10
+      : null);
+  const topCreators: Array<{
+    id: string;
+    handle: string | null;
+    avatar_url: string | null;
+    roi: number | null;
+    risk_per_trade_pct?: number | null;
+  }> = m?.topCreators ?? m?.top ?? [];
+  const scopeNote = typeof m?.scopeNote === "string" ? m.scopeNote : "";
+
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-2 gap-2">
-        <Stat k="Total users" v={m ? fmt(m.users) : "…"} />
+        <Stat k="Total users" v={m ? fmt(totalUsers) : "…"} />
         <Stat
-          k="Legacy top-up credits (CR)"
-          v={m ? `${fmt(m.creditsPurchased)} CR` : "…"}
-          sub="Incomplete legacy metric (excludes subscriptions until Phase 9C)"
+          k="Scan executions"
+          v={m ? fmt(totalScans) : "…"}
+          sub={m ? `${fmt(legacyTopupsCr)} legacy CR top-ups` : undefined}
         />
-        <Stat k="Trades logged" v={m ? fmt(m.trades) : "…"} />
-        <Stat k="Shared to feed" v={m ? fmt(m.shared) : "…"} sub={m && m.trades > 0 ? `${Math.round((m.shared / m.trades) * 100)}% share rate` : undefined} />
+        <Stat
+          k="Total trades (all)"
+          v={m ? fmt(totalTradesAll) : "…"}
+          sub={
+            m
+              ? `${fmt(privateTradesCount)} private · ${scopeNote.startsWith("Platform") ? "service_role" : "RLS sample"}`
+              : undefined
+          }
+        />
+        <Stat
+          k="Shared to feed"
+          v={m ? fmt(sharedCommunityTrades) : "…"}
+          sub={shareRatePct != null ? `${shareRatePct}% of total trades` : undefined}
+        />
       </div>
       <div className="rounded-2xl border border-border/60 bg-card p-4">
         <div className="text-sm font-bold">Top creators</div>
         <div className="mt-0.5 text-[11px] text-muted-foreground">
-          Anomalous historical ROI values require investigation (sensitive to legacy risk-per-trade settings); stored
-          profile stats are shown unchanged.
+          {scopeNote ||
+            "Anomalous historical ROI values require investigation (sensitive to legacy risk-per-trade settings); stored profile stats are shown unchanged."}
         </div>
-        {!m || m.top.length === 0 ? (
+        {!m || topCreators.length === 0 ? (
           <div className="mt-3 text-xs text-muted-foreground">No creators yet.</div>
         ) : (
           <div className="mt-3 space-y-2">
-            {m.top.map((t, i) => {
+            {topCreators.map((t, i) => {
               const roiVal = Number(t.roi ?? 0);
-              const isAnomalousRoi = Math.abs(roiVal) >= 500;
+              const caveat = getLeaderboardRoiCaveat({
+                roi: roiVal,
+                riskPerTradePct: t.risk_per_trade_pct,
+              });
               return (
               <div key={t.id} className="grid grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-3">
                 <div className="grid h-6 w-6 place-items-center rounded-full bg-secondary text-[11px] font-black">{i + 1}</div>
@@ -681,13 +740,16 @@ function Metrics() {
                 )}
                 <div className="min-w-0">
                   <div className="truncate text-sm font-semibold">@{t.handle}</div>
-                  {isAnomalousRoi && (
-                    <span className="inline-block rounded-full border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[9px] font-bold text-warning">
-                      Anomalous ROI · review
+                  {caveat.flagged && caveat.badge && (
+                    <span
+                      title={caveat.reason ?? undefined}
+                      className="inline-block rounded-full border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[9px] font-bold text-warning"
+                    >
+                      {caveat.badge}
                     </span>
                   )}
                 </div>
-                <div className={cn("text-xs font-bold", isAnomalousRoi ? "text-warning" : "text-primary")}>
+                <div className={cn("text-xs font-bold", caveat.flagged ? "text-warning" : "text-primary")}>
                   {roiVal.toFixed(1)}%
                 </div>
               </div>

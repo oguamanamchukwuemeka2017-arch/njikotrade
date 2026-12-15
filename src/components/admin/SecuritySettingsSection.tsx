@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { History, Lock, Search, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AdminActionConfirmDialog } from "@/components/admin/AdminConfirmDialog";
+import { BackupRecoveryCard } from "@/components/admin/BackupRecoveryCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -266,6 +267,8 @@ export function SecuritySettingsSection() {
         pending={makeAdmin.isPending}
         onConfirm={confirmGrant}
       />
+
+      <BackupRecoveryCard />
     </div>
   );
 }

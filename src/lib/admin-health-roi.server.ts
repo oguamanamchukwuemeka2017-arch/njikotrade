@@ -84,6 +84,11 @@ export type ScannerMonitoringMetrics = {
   medianDurationMs: number | null;
   p95DurationMs: number | null;
   durationSampleCount: number;
+  excludedOutlierDurationCount: number;
+  queueDelayMsAvg: number | null;
+  queueDelaySampleCount: number;
+  endToEndDurationMsAvg: number | null;
+  endToEndSampleCount: number;
   creditRefunds: {
     refundedChargesCount: number;
     totalRefundedCredits: number;
@@ -170,6 +175,7 @@ export type SystemHealthSnapshot = {
   generatedAt: string;
   liveProbesRun: boolean;
   overallStatus: ServiceHealthStatus;
+  overallStatusReason: string | null;
   services: ServiceHealthItem[];
   scanner: ScannerMonitoringMetrics;
   infrastructure: InfraUsageSnapshot;
@@ -322,10 +328,14 @@ export function classifyThresholdStatus(
   return "healthy";
 }
 
-/** Summarizes individual service states into an overall status rollup. */
-export function summarizeServiceHealth(services: readonly ServiceHealthItem[]): {
+/** Summarizes individual service states and optional threshold breaches into an overall status rollup. */
+export function summarizeServiceHealth(
+  services: readonly ServiceHealthItem[],
+  thresholdEvaluations: ReadonlyArray<{ label: string; status: ThresholdStatus }> = [],
+): {
   overall: ServiceHealthStatus;
   counts: Record<ServiceHealthStatus, number>;
+  reason: string | null;
 } {
   const counts: Record<ServiceHealthStatus, number> = {
     healthy: 0,
@@ -338,12 +348,39 @@ export function summarizeServiceHealth(services: readonly ServiceHealthItem[]): 
   for (const s of services) {
     counts[s.status] = (counts[s.status] ?? 0) + 1;
   }
+  const criticalThresholds = thresholdEvaluations.filter((t) => t.status === "critical");
+  const warningThresholds = thresholdEvaluations.filter((t) => t.status === "warning");
+
   let overall: ServiceHealthStatus = "healthy";
-  if (counts.unavailable > 0) overall = "unavailable";
-  else if (counts.degraded > 0) overall = "degraded";
-  else if (counts.healthy === 0 && counts.unknown > 0) overall = "unknown";
-  return { overall, counts };
+  let reason: string | null = null;
+
+  if (counts.unavailable > 0) {
+    overall = "unavailable";
+    reason = `${counts.unavailable} core service(s) reported unavailable.`;
+  } else if (criticalThresholds.length > 0) {
+    overall = "degraded";
+    reason = `CRITICAL threshold breached: ${criticalThresholds.map((t) => t.label).join(", ")}.`;
+  } else if (counts.degraded > 0 || warningThresholds.length > 0) {
+    overall = "degraded";
+    reason =
+      counts.degraded > 0
+        ? `${counts.degraded} service(s) degraded${warningThresholds.length > 0 ? ` and ${warningThresholds.length} warning threshold(s)` : ""}.`
+        : `Warning threshold breached: ${warningThresholds.map((t) => t.label).join(", ")}.`;
+  } else if (counts.healthy === 0 && counts.unknown > 0) {
+    overall = "unknown";
+    reason = "Insufficient live service telemetry to confirm healthy state.";
+  }
+  return { overall, counts, reason };
 }
+
+/** Returns true when a scan_jobs.status string represents a completed scan ("done", "succeeded", "completed"). */
+export function isScanJobSuccessStatus(status: string | null | undefined): boolean {
+  const st = (status ?? "").trim().toLowerCase();
+  return st === "done" || st === "succeeded" || st === "completed";
+}
+
+/** Maximum execution duration (15 min) treated as non-outlier for scanner latency stats. */
+export const MAX_CLEAN_SCAN_EXECUTION_MS = 15 * 60 * 1000;
 
 /** Maps raw `scan_jobs.error_code` values into stable failure categories. */
 export function categorizeScanFailure(errorCode: string | null | undefined): string {
@@ -355,10 +392,10 @@ export function categorizeScanFailure(errorCode: string | null | undefined): str
   if (raw.includes("stale") || raw.includes("reconcil")) {
     return "stale_reconciled";
   }
-  if (raw.includes("quota") || raw.includes("rate_limit") || raw.includes("429")) {
+  if (raw.includes("quota") || raw.includes("rate_limit") || raw.includes("overload") || raw.includes("429")) {
     return "ai_rate_limit";
   }
-  if (raw.includes("gemini") || raw.includes("model") || raw.includes("ai_")) {
+  if (raw.includes("gemini") || raw.includes("model") || raw.includes("ai_") || raw.includes("analysis_failed")) {
     return "ai_provider_error";
   }
   if (raw.includes("image") || raw.includes("storage") || raw.includes("download")) {
@@ -428,7 +465,7 @@ export function bucketScanTrends(
     entry.total += 1;
     const status = (job.status || "").toLowerCase();
     const cat = categorizeScanFailure(job.error_code);
-    if (status === "succeeded" || status === "completed") {
+    if (isScanJobSuccessStatus(status)) {
       entry.succeeded += 1;
     } else if (cat === "timeout" || status === "timed_out") {
       entry.timedOut += 1;
@@ -437,7 +474,13 @@ export function bucketScanTrends(
     } else if (isScanJobStale(job, nowMs)) {
       entry.staleOrStuck += 1;
     }
-    if (typeof job.duration_ms === "number" && Number.isFinite(job.duration_ms) && job.duration_ms >= 0) {
+    if (
+      typeof job.duration_ms === "number" &&
+      Number.isFinite(job.duration_ms) &&
+      job.duration_ms >= 0 &&
+      job.duration_ms <= MAX_CLEAN_SCAN_EXECUTION_MS &&
+      isScanJobSuccessStatus(status)
+    ) {
       entry.durations.push(job.duration_ms);
     }
   }
@@ -712,15 +755,45 @@ export async function getSystemHealthSnapshotServer(
   }>;
 
   const jobsWithDuration = scanJobs.map((j) => {
-    const startMs = j.started_at ? Date.parse(j.started_at) : Date.parse(j.created_at);
-    const endMs = j.finished_at ? Date.parse(j.finished_at) : NaN;
-    const duration_ms = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? endMs - startMs : null;
-    return { ...j, duration_ms };
+    const createdMs = Date.parse(j.created_at);
+    const startedMs = j.started_at ? Date.parse(j.started_at) : NaN;
+    const finishedMs = j.finished_at ? Date.parse(j.finished_at) : NaN;
+    const queue_delay_ms =
+      Number.isFinite(createdMs) &&
+      Number.isFinite(startedMs) &&
+      startedMs >= createdMs &&
+      startedMs - createdMs <= 60 * 60 * 1000
+        ? startedMs - createdMs
+        : null;
+    const execStartMs = Number.isFinite(startedMs) ? startedMs : createdMs;
+    const duration_ms =
+      Number.isFinite(execStartMs) && Number.isFinite(finishedMs) && finishedMs >= execStartMs
+        ? finishedMs - execStartMs
+        : null;
+    const e2e_ms =
+      Number.isFinite(createdMs) && Number.isFinite(finishedMs) && finishedMs >= createdMs
+        ? finishedMs - createdMs
+        : null;
+    return { ...j, queue_delay_ms, duration_ms, e2e_ms };
   });
 
-  const durations = jobsWithDuration
-    .filter((j) => j.duration_ms !== null && (j.status === "succeeded" || j.status === "completed"))
+  const rawSuccessDurations = jobsWithDuration
+    .filter((j) => j.duration_ms !== null && isScanJobSuccessStatus(j.status))
     .map((j) => j.duration_ms as number);
+  const durations = rawSuccessDurations.filter((ms) => ms <= MAX_CLEAN_SCAN_EXECUTION_MS);
+  const excludedOutlierDurationCount = rawSuccessDurations.length - durations.length;
+
+  const queueDelays = jobsWithDuration
+    .filter((j) => j.queue_delay_ms !== null && isScanJobSuccessStatus(j.status))
+    .map((j) => j.queue_delay_ms as number);
+  const endToEndDurations = jobsWithDuration
+    .filter(
+      (j) =>
+        j.e2e_ms !== null &&
+        j.e2e_ms <= MAX_CLEAN_SCAN_EXECUTION_MS * 2 &&
+        isScanJobSuccessStatus(j.status),
+    )
+    .map((j) => j.e2e_ms as number);
 
   let successfulJobs = 0;
   let failedJobs = 0;
@@ -733,7 +806,7 @@ export async function getSystemHealthSnapshotServer(
   for (const j of jobsWithDuration) {
     const st = (j.status || "").toLowerCase();
     const cat = categorizeScanFailure(j.error_code);
-    if (st === "succeeded" || st === "completed") {
+    if (isScanJobSuccessStatus(st)) {
       successfulJobs += 1;
     } else if (st === "timed_out" || cat === "timeout") {
       timedOutJobs += 1;
@@ -931,7 +1004,7 @@ export async function getSystemHealthSnapshotServer(
 
   // 6) Gemini API
   const recent24hJobs = scanJobs.filter((j) => j.created_at >= last24hIso);
-  const recent24hOk = recent24hJobs.filter((j) => j.status === "succeeded" || j.status === "completed").length;
+  const recent24hOk = recent24hJobs.filter((j) => isScanJobSuccessStatus(j.status)).length;
   const recent24hAiErr = recent24hJobs.filter((j) => {
     const c = categorizeScanFailure(j.error_code);
     return c === "ai_provider_error" || c === "ai_rate_limit";
@@ -994,17 +1067,83 @@ export async function getSystemHealthSnapshotServer(
     });
   }
 
-  // 7) Resend email
+  // 7) Resend Email split telemetry (Supabase Auth SMTP vs Direct App Resend API vs Analytics)
   const resendKey = (process.env.RESEND_API_KEY ?? "").trim();
+  const { count: recentSignupCount } = await supabaseAdmin
+    .from("profiles")
+    .select("id", { count: "exact", head: true })
+    .gte("created_at", sinceIso);
+
   services.push({
-    id: "resend_email",
-    name: "Resend Email",
+    id: "resend_auth_smtp",
+    name: "Resend Auth SMTP (Supabase)",
     category: "email",
-    status: resendKey ? "unknown" : "not_configured",
+    status: (recentSignupCount ?? 0) > 0 ? "healthy" : "unknown",
     last_checked: nowIso,
-    reason: resendKey
-      ? "RESEND_API_KEY is present, but no live Resend API probe or email delivery log table exists to confirm delivery health."
-      : "RESEND_API_KEY is not configured in the server environment.",
+    reason:
+      (recentSignupCount ?? 0) > 0
+        ? `Supabase Auth custom SMTP (Resend) active with ${recentSignupCount} new registration(s) in the last ${windowDays}d.`
+        : `Supabase Auth custom SMTP is managed inside Supabase Auth settings; ${recentSignupCount ?? 0} registrations recorded in the last ${windowDays}d.`,
+    latencyMs: null,
+    probeType: "telemetry_only",
+  });
+
+  if (resendKey && options.runLiveProbes) {
+    const resendProbeStart = Date.now();
+    try {
+      const resendRes = await fetch("https://api.resend.com/domains", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${resendKey}` },
+        signal: AbortSignal.timeout(6000),
+      });
+      const lat = Date.now() - resendProbeStart;
+      services.push({
+        id: "resend_direct_api",
+        name: "Direct App Resend API",
+        category: "email",
+        status: resendRes.ok ? "healthy" : resendRes.status === 401 || resendRes.status === 403 ? "unavailable" : "degraded",
+        last_checked: nowIso,
+        reason: resendRes.ok
+          ? `Direct RESEND_API_KEY verified via read-only domains probe (${lat}ms).`
+          : `Direct RESEND_API_KEY domains probe returned HTTP ${resendRes.status}.`,
+        latencyMs: lat,
+        probeType: "live_check",
+      });
+    } catch (err) {
+      services.push({
+        id: "resend_direct_api",
+        name: "Direct App Resend API",
+        category: "email",
+        status: "unavailable",
+        last_checked: nowIso,
+        reason: err instanceof Error ? err.message : "Live Resend probe failed",
+        latencyMs: Date.now() - resendProbeStart,
+        probeType: "live_check",
+      });
+    }
+  } else {
+    services.push({
+      id: "resend_direct_api",
+      name: "Direct App Resend API",
+      category: "email",
+      status: resendKey ? "healthy" : "not_configured",
+      last_checked: nowIso,
+      reason: resendKey
+        ? "RESEND_API_KEY is bound for direct app/campaign email delivery (Auth SMTP runs separately via Supabase). Click Run Live Probes to test API connectivity."
+        : "RESEND_API_KEY env var is not bound on this Worker yet; Supabase Auth SMTP handles signup emails independently.",
+      latencyMs: null,
+      probeType: "config_only",
+    });
+  }
+
+  services.push({
+    id: "resend_email_analytics",
+    name: "Resend Email Delivery Analytics",
+    category: "email",
+    status: "unknown",
+    last_checked: nowIso,
+    reason:
+      "Resend webhook delivery/bounce/complaint ingestion is not connected yet; bounce and open analytics remain unavailable.",
     latencyMs: null,
     probeType: "config_only",
   });
@@ -1160,8 +1299,6 @@ export async function getSystemHealthSnapshotServer(
     probeType: "telemetry_only",
   });
 
-  const { overall } = summarizeServiceHealth(services);
-
   // Build E3 Infrastructure & Usage
   const expenseRows = (expensesRes.data ?? []) as Array<{
     amount: number;
@@ -1228,10 +1365,13 @@ export async function getSystemHealthSnapshotServer(
   const lastReconcileAt =
     ((reconcileLogsRes.data ?? []) as Array<{ created_at: string }>)[0]?.created_at ?? null;
 
+  const { overall, reason: overallStatusReason } = summarizeServiceHealth(services, thresholdEvaluations);
+
   return {
     generatedAt: nowIso,
     liveProbesRun: Boolean(options.runLiveProbes),
     overallStatus: overall,
+    overallStatusReason,
     services,
     scanner: {
       windowDays,
@@ -1247,6 +1387,11 @@ export async function getSystemHealthSnapshotServer(
       medianDurationMs: computeMedian(durations),
       p95DurationMs: computeP95(durations, 5),
       durationSampleCount: durations.length,
+      excludedOutlierDurationCount,
+      queueDelayMsAvg: computeAverage(queueDelays),
+      queueDelaySampleCount: queueDelays.length,
+      endToEndDurationMsAvg: computeAverage(endToEndDurations),
+      endToEndSampleCount: endToEndDurations.length,
       creditRefunds: {
         refundedChargesCount,
         totalRefundedCredits,

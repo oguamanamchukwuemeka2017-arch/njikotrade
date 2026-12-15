@@ -22,6 +22,7 @@ import {
   type AdminSubNavItem,
 } from "@/components/admin/AdminUiShared";
 import {
+  commitHistoricalPaymentReconciliation,
   createAdminExpense,
   createAdminOtherIncome,
   exportAdminFinanceCsv,
@@ -30,16 +31,20 @@ import {
   listAdminExpenses,
   listAdminOtherIncome,
   listPaymentReconciliation,
+  previewHistoricalPaymentReconciliation,
   saveAdminBudgetAllocations,
   updateAdminExpense,
   updateAdminOtherIncome,
   updatePaymentReconciliation,
+  verifyKorapayChargeReadOnly,
   type AdminExpenseRecord,
   type AdminOtherIncomeRecord,
   type BudgetCategory,
   type ExpenseCategory,
   type ExpensePaymentStatus,
   type FinancePeriod,
+  type FinanceTimezone,
+  type HistoricalReconciliationPreviewItem,
   type MetricConfidence,
   type OtherIncomeCategory,
   type ReconciliationRow,
@@ -145,6 +150,7 @@ function confidenceTone(kind: MetricConfidence): "success" | "info" | "warning" 
 export function FinanceCenterSection() {
   const [activeTab, setActiveTab] = useState<FinanceTabId>("overview");
   const [period, setPeriod] = useState<FinancePeriod>("monthly");
+  const [timezone, setTimezone] = useState<FinanceTimezone>("Africa/Lagos");
   const [customStart, setCustomStart] = useState<string>(() => daysAgoIsoDate(29));
   const [customEnd, setCustomEnd] = useState<string>(() => todayIsoDate());
 
@@ -203,12 +209,24 @@ export function FinanceCenterSection() {
               />
             </div>
           )}
+          <div className="ml-auto flex items-center gap-1.5">
+            <span className="text-[10px] font-bold uppercase text-muted-foreground">TZ:</span>
+            <select
+              value={timezone}
+              onChange={(e) => setTimezone(e.target.value as FinanceTimezone)}
+              aria-label="Finance date range timezone"
+              className="h-7 rounded-md border border-border/60 bg-background px-2 text-[11px] font-semibold text-foreground"
+            >
+              <option value="Africa/Lagos">WAT (Africa/Lagos)</option>
+              <option value="UTC">UTC</option>
+            </select>
+          </div>
         </div>
       )}
 
       {activeTab === "overview" && (
         <AdminCardErrorBoundary title="Financial Overview">
-          <OverviewTab period={period} customStart={customStart} customEnd={customEnd} />
+          <OverviewTab period={period} customStart={customStart} customEnd={customEnd} timezone={timezone} />
         </AdminCardErrorBoundary>
       )}
 
@@ -232,7 +250,7 @@ export function FinanceCenterSection() {
 
       {activeTab === "analytics" && (
         <AdminCardErrorBoundary title="Financial Analytics">
-          <AnalyticsTab period={period} customStart={customStart} customEnd={customEnd} />
+          <AnalyticsTab period={period} customStart={customStart} customEnd={customEnd} timezone={timezone} />
         </AdminCardErrorBoundary>
       )}
 
@@ -244,7 +262,7 @@ export function FinanceCenterSection() {
 
       {activeTab === "reports" && (
         <AdminCardErrorBoundary title="Reports & CSV Export">
-          <ReportsTab period={period} customStart={customStart} customEnd={customEnd} />
+          <ReportsTab period={period} customStart={customStart} customEnd={customEnd} timezone={timezone} />
         </AdminCardErrorBoundary>
       )}
     </div>
@@ -259,10 +277,11 @@ function useFinanceOverviewQuery(
   period: FinancePeriod,
   customStart: string,
   customEnd: string,
+  timezone: FinanceTimezone = "UTC",
 ) {
   const { token, handleStepUpError } = useAdminStepUp();
   return useQuery({
-    queryKey: ["admin", "finance", "overview", period, customStart, customEnd, token],
+    queryKey: ["admin", "finance", "overview", period, customStart, customEnd, timezone, token],
     queryFn: async () => {
       try {
         return await getAdminFinanceOverview({
@@ -271,6 +290,7 @@ function useFinanceOverviewQuery(
             period,
             customStart: period === "custom" ? customStart : undefined,
             customEnd: period === "custom" ? customEnd : undefined,
+            timezone,
           },
         });
       } catch (e) {
@@ -285,12 +305,14 @@ function OverviewTab({
   period,
   customStart,
   customEnd,
+  timezone,
 }: {
   period: FinancePeriod;
   customStart: string;
   customEnd: string;
+  timezone: FinanceTimezone;
 }) {
-  const q = useFinanceOverviewQuery(period, customStart, customEnd);
+  const q = useFinanceOverviewQuery(period, customStart, customEnd, timezone);
 
   if (q.isLoading) {
     return (
@@ -331,6 +353,27 @@ function OverviewTab({
         <p className="text-[11px] text-muted-foreground">
           {overview.adSpendReconciliation.note}
         </p>
+        {overview.receiptsSourceBreakdown && (
+          <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-foreground/90">
+            <span>
+              <strong>payment_intents:</strong> {formatNgn(overview.receiptsSourceBreakdown.paymentIntentsNgn)}
+            </span>
+            <span>
+              <strong>Legacy verified descriptions ({overview.receiptsSourceBreakdown.legacyDescriptionCount}):</strong>{" "}
+              {formatNgn(overview.receiptsSourceBreakdown.legacyDescriptionNgn)}
+            </span>
+            {overview.receiptsSourceBreakdown.historicalReconNgn > 0 && (
+              <span>
+                <strong>Admin historical ledger:</strong>{" "}
+                {formatNgn(overview.receiptsSourceBreakdown.historicalReconNgn)}
+              </span>
+            )}
+            <span>
+              <strong>Verified other income:</strong>{" "}
+              {formatNgn(overview.receiptsSourceBreakdown.verifiedOtherIncomeNgn)}
+            </span>
+          </div>
+        )}
       </div>
 
       {hasWarnings && (
@@ -1334,12 +1377,14 @@ function AnalyticsTab({
   period,
   customStart,
   customEnd,
+  timezone,
 }: {
   period: FinancePeriod;
   customStart: string;
   customEnd: string;
+  timezone: FinanceTimezone;
 }) {
-  const q = useFinanceOverviewQuery(period, customStart, customEnd);
+  const q = useFinanceOverviewQuery(period, customStart, customEnd, timezone);
 
   if (q.isLoading) {
     return (
@@ -1430,6 +1475,74 @@ function ReconciliationTab() {
   const [selectedRow, setSelectedRow] = useState<ReconciliationRow | null>(null);
   const [newStatus, setNewStatus] = useState<ReconciliationStatus>("matched");
   const [note, setNote] = useState("");
+  const [korapayRef, setKorapayRef] = useState("");
+  const [korapayLookupResult, setKorapayLookupResult] = useState<string | null>(null);
+  const [histPreview, setHistPreview] = useState<{
+    items: HistoricalReconciliationPreviewItem[];
+    migrationReady: boolean;
+  } | null>(null);
+
+  const histPreviewMut = useMutation({
+    mutationFn: async () =>
+      previewHistoricalPaymentReconciliation({
+        data: { stepUpToken: token ?? undefined },
+      }),
+    onSuccess: (res) => setHistPreview(res),
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Historical preview failed");
+    },
+  });
+
+  const histCommitMut = useMutation({
+    mutationFn: async () => {
+      const ready = (histPreview?.items ?? []).filter(
+        (it) => it.explicitGrossNgn != null && it.explicitGrossNgn > 0,
+      );
+      if (ready.length === 0) throw new Error("No explicit-amount legacy entries to commit.");
+      return commitHistoricalPaymentReconciliation({
+        data: {
+          stepUpToken: token ?? undefined,
+          entries: ready.slice(0, 200).map((it) => ({
+            sourceRecordId: it.sourceRecordId,
+            reference: it.reference,
+            userId: it.userId,
+            provider: it.provider || "unknown",
+            paymentKind: it.paymentKind,
+            grossAmount: it.explicitGrossNgn as number,
+            currency: it.currency || "NGN",
+            verificationStatus: "verified" as const,
+            note: "Committed from explicit checkout description evidence",
+          })),
+        },
+      });
+    },
+    onSuccess: (res) => {
+      toast.success(`Recorded ${res.upsertedCount} historical reconciliation row(s)`);
+      void histPreviewMut.mutate();
+      void qc.invalidateQueries({ queryKey: ["admin", "finance"] });
+    },
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Failed to save historical ledger");
+    },
+  });
+
+  const korapayVerifyMut = useMutation({
+    mutationFn: async () =>
+      verifyKorapayChargeReadOnly({
+        data: { stepUpToken: token ?? undefined, reference: korapayRef },
+      }),
+    onSuccess: (res) => {
+      setKorapayLookupResult(
+        `${res.reference}: ${res.status} (${res.rawStatus}) · ${res.amount ?? "?"} ${res.currency ?? ""}`,
+      );
+    },
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Korapay read-only lookup failed");
+    },
+  });
 
   const q = useQuery({
     queryKey: [
@@ -1720,6 +1833,81 @@ function ReconciliationTab() {
           />
         </div>
       </AdminActionConfirmDialog>
+
+      <div className="rounded-2xl border border-border/60 bg-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-bold">Historical Ledger Backfill &amp; Read-Only Korapay Lookup</div>
+            <p className="text-[11px] text-muted-foreground">
+              Preview legacy topup/subscription ledger rows with explicit checkout amounts or run a read-only Korapay charge check. Never modifies credit balances or triggers webhooks.
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={histPreviewMut.isPending}
+            onClick={() => histPreviewMut.mutate()}
+          >
+            {histPreviewMut.isPending ? "Scanning…" : "Preview Legacy Credit Ledger"}
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            placeholder="Korapay reference (e.g. nt_... or ntsub_...)"
+            value={korapayRef}
+            onChange={(e) => setKorapayRef(e.target.value)}
+            className="h-8 max-w-xs text-xs"
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!korapayRef.trim() || korapayVerifyMut.isPending}
+            onClick={() => korapayVerifyMut.mutate()}
+          >
+            {korapayVerifyMut.isPending ? "Checking…" : "Verify Korapay (Read-Only)"}
+          </Button>
+          {korapayLookupResult && (
+            <span className="font-mono text-[11px] text-primary">{korapayLookupResult}</span>
+          )}
+        </div>
+
+        {histPreview && (
+          <div className="space-y-2 rounded-xl border border-border/60 bg-background/40 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] font-semibold">
+                Found {histPreview.items.length} legacy order(s) without payment_intents (
+                {histPreview.items.filter((i) => i.explicitGrossNgn != null).length} with explicit ₦ amount)
+                {!histPreview.migrationReady ? " · Migration 0029 required to commit" : ""}
+              </div>
+              {histPreview.migrationReady &&
+                histPreview.items.some((i) => i.explicitGrossNgn != null && i.existingStatus !== "verified") && (
+                  <Button
+                    size="sm"
+                    disabled={histCommitMut.isPending}
+                    onClick={() => histCommitMut.mutate()}
+                  >
+                    {histCommitMut.isPending ? "Saving…" : "Commit Verified Explicit Entries"}
+                  </Button>
+                )}
+            </div>
+            <div className="max-h-48 space-y-1 overflow-y-auto text-[11px]">
+              {histPreview.items.slice(0, 25).map((item) => (
+                <div
+                  key={item.sourceRecordId}
+                  className="flex flex-wrap items-center justify-between gap-2 border-t border-border/40 py-1"
+                >
+                  <span className="truncate font-mono">{item.reference}</span>
+                  <span className="text-muted-foreground">{item.description ?? item.paymentKind}</span>
+                  <span className="font-bold tabular-nums">
+                    {item.explicitGrossNgn != null ? formatNgn(item.explicitGrossNgn) : "No amount"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -1732,10 +1920,12 @@ function ReportsTab({
   period,
   customStart,
   customEnd,
+  timezone,
 }: {
   period: FinancePeriod;
   customStart: string;
   customEnd: string;
+  timezone: FinanceTimezone;
 }) {
   const { token, handleStepUpError } = useAdminStepUp();
 
@@ -1747,6 +1937,7 @@ function ReportsTab({
           period,
           customStart: period === "custom" ? customStart : undefined,
           customEnd: period === "custom" ? customEnd : undefined,
+          timezone,
         },
       }),
     onSuccess: (res) => {

@@ -19,6 +19,8 @@ import { useSignupBonusClaim } from "@/lib/bonus";
 import { useReferralAttach } from "@/lib/referral";
 import { FreeTrialPill, FreeTrialBanner } from "@/components/FreeTrialBanner";
 import { useUnreadVideoCount } from "@/lib/tutorials";
+import { registerSafeOfflineShellWorker, useOnlineStatus } from "@/lib/offline-shell";
+import { shouldSuppressWebPushForNative } from "@/lib/native-push";
 
 export type BottomTab = {
   to: "/" | "/scan" | "/leaderboard" | "/wallet" | "/videos" | "/profile";
@@ -69,6 +71,11 @@ export function AppShell({
   useReferralAttach();
   const unreadVideosHook = useUnreadVideoCount();
   const unreadVideos = unreadVideosOverride ?? unreadVideosHook;
+  const online = useOnlineStatus();
+  const suppressWebPush = shouldSuppressWebPushForNative();
+  useEffect(() => {
+    void registerSafeOfflineShellWorker();
+  }, []);
   const unread = notifications.filter((n) => !n.read_at).length;
   const subActive =
     !!(profile as any)?.subscription_expires_at &&
@@ -231,7 +238,15 @@ export function AppShell({
           </header>
         )}
         <FreeTrialBanner />
-        <PushPrompt />
+        {!online && (
+          <div
+            role="status"
+            className="mx-4 mt-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-200"
+          >
+            Offline mode — viewing cached shell only. Live AI scans, wallet balances, subscriptions and payments require a connection.
+          </div>
+        )}
+        {!suppressWebPush && <PushPrompt />}
         <OnboardingTour />
         {(title || subtitle) && (
           <div className="px-4 pt-5">

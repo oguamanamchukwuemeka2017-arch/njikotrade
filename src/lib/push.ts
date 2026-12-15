@@ -14,6 +14,7 @@ import {
 } from "@/lib/push-health";
 
 const SW_URL = "/push-sw.js";
+export const PUSH_DEDICATED_SCOPE = "/push/";
 let lastKnownSwScopeConflict = false;
 
 export function getLastKnownSwScopeConflict(): boolean {
@@ -151,8 +152,78 @@ export async function detectPushScopeConflict(
  * worker untouched without overwriting or unregistering it, and only registers
  * `/push-sw.js` when no conflicting registration occupies `"/"`.
  */
+export async function ensureDedicatedPushWorkerRegistration(
+  swContainer?: ServiceWorkerContainerLike | null,
+): Promise<EnsurePushWorkerResult> {
+  const container = resolveSwContainer(swContainer);
+  if (!container) {
+    return {
+      status: "unsupported",
+      conflict: false,
+      registration: null,
+      reused: false,
+      registered: false,
+      conflictingScriptUrl: null,
+    };
+  }
+
+  let existingScoped: ServiceWorkerRegistrationLike | undefined;
+  try {
+    existingScoped = await container.getRegistration(PUSH_DEDICATED_SCOPE);
+  } catch {
+    existingScoped = undefined;
+  }
+
+  if (existingScoped) {
+    const inspected = inspectRootRegistration(existingScoped, SW_URL);
+    if (inspected.status === "reusable") {
+      return {
+        status: "ready",
+        conflict: false,
+        registration: inspected.registration,
+        reused: true,
+        registered: false,
+        conflictingScriptUrl: null,
+      };
+    }
+  }
+
+  try {
+    const registered = await container.register(SW_URL, { scope: PUSH_DEDICATED_SCOPE });
+    const postCheck = inspectRootRegistration(registered, SW_URL);
+    if (postCheck.status === "conflict") {
+      return {
+        status: "conflict",
+        conflict: true,
+        registration: null,
+        reused: false,
+        registered: false,
+        conflictingScriptUrl: postCheck.conflictingScriptUrl,
+      };
+    }
+    return {
+      status: "ready",
+      conflict: false,
+      registration: registered,
+      reused: false,
+      registered: true,
+      conflictingScriptUrl: null,
+    };
+  } catch {
+    return {
+      status: "unavailable",
+      conflict: false,
+      registration: null,
+      reused: false,
+      registered: false,
+      conflictingScriptUrl: null,
+    };
+  }
+}
+
 export async function ensurePushWorkerRegistration(
   swContainer?: ServiceWorkerContainerLike | null,
+  options?: { allowScopedFallback?: boolean },
 ): Promise<EnsurePushWorkerResult> {
   const container = resolveSwContainer(swContainer);
   if (!container) {
@@ -168,6 +239,9 @@ export async function ensurePushWorkerRegistration(
 
   const inspected = await inspectRootPushRegistration(container);
   if (inspected.status === "conflict") {
+    if (options?.allowScopedFallback) {
+      return ensureDedicatedPushWorkerRegistration(container);
+    }
     return {
       status: "conflict",
       conflict: true,
@@ -233,6 +307,7 @@ export async function registerPushWorker(swContainer?: ServiceWorkerContainerLik
 export type InspectDevicePushDeps = {
   swContainer?: ServiceWorkerContainerLike | null;
   enabled: boolean;
+  allowScopedFallback?: boolean;
   userAgent?: string;
   getHealth?: (args: { data: { endpoint: string | null } }) => Promise<{
     pushConfigured: boolean;
@@ -246,7 +321,9 @@ export type InspectDevicePushDeps = {
 
 /** Inspects device SW ownership, local subscription, and server subscription health safely. */
 export async function inspectDevicePushState(deps: InspectDevicePushDeps) {
-  const ensured = await ensurePushWorkerRegistration(deps.swContainer).catch(
+  const ensured = await ensurePushWorkerRegistration(deps.swContainer, {
+    allowScopedFallback: deps.allowScopedFallback,
+  }).catch(
     (): EnsurePushWorkerResult => ({
       status: "unavailable",
       conflict: false,
@@ -312,6 +389,7 @@ export async function inspectDevicePushState(deps: InspectDevicePushDeps) {
 
 export type PerformPushSubscribeDeps = {
   forceFreshEndpoint: boolean;
+  allowScopedFallback?: boolean;
   swContainer?: ServiceWorkerContainerLike | null;
   getPermission?: () => NotificationPermission;
   requestPermission?: () => Promise<NotificationPermission>;
@@ -339,9 +417,10 @@ export async function performPushSubscribeOrReconnect(deps: PerformPushSubscribe
     throw new Error("Notifications are blocked in browser settings. Enable site notifications first.");
   }
 
-  // Never request notification permission or mutate subscriptions when a foreign SW owns root scope.
+  // Never request notification permission or mutate subscriptions when a foreign SW owns root scope,
+  // unless using dedicated /push/ scope fallback which never touches root `/`.
   const preCheck = await inspectRootPushRegistration(swContainer);
-  if (preCheck.conflict) {
+  if (preCheck.conflict && !deps.allowScopedFallback) {
     throw new Error(PUSH_UNAVAILABLE_CONFLICT_MESSAGE);
   }
 
@@ -355,7 +434,9 @@ export async function performPushSubscribeOrReconnect(deps: PerformPushSubscribe
     throw new Error("Notification permission was not granted.");
   }
 
-  const ensured = await ensurePushWorkerRegistration(swContainer);
+  const ensured = await ensurePushWorkerRegistration(swContainer, {
+    allowScopedFallback: deps.allowScopedFallback,
+  });
   if (ensured.conflict) {
     throw new Error(PUSH_UNAVAILABLE_CONFLICT_MESSAGE);
   }
@@ -365,10 +446,13 @@ export async function performPushSubscribeOrReconnect(deps: PerformPushSubscribe
 
   const readyReg = await swContainer.ready.catch(() => ensured.registration);
   const postReadyCheck = await inspectRootPushRegistration(swContainer);
-  if (postReadyCheck.conflict) {
+  if (postReadyCheck.conflict && !deps.allowScopedFallback) {
     throw new Error(PUSH_UNAVAILABLE_CONFLICT_MESSAGE);
   }
-  const activeReg = readyReg ?? ensured.registration;
+  const activeReg =
+    postReadyCheck.conflict && deps.allowScopedFallback
+      ? ensured.registration
+      : readyReg ?? ensured.registration;
   if (!activeReg.pushManager) {
     throw new Error("Push alerts could not be started on this browser.");
   }
@@ -434,7 +518,7 @@ export function usePushNotifications(
 
   const inspectDeviceState = useCallback(async () => {
     if (!pushSupported()) return;
-    const snapshot = await inspectDevicePushState({ enabled });
+    const snapshot = await inspectDevicePushState({ enabled, allowScopedFallback: true });
     lastKnownSwScopeConflict = snapshot.swScopeConflict;
     setSwScopeConflict(snapshot.swScopeConflict);
     setSubscribed(snapshot.localSubscribed);
@@ -462,7 +546,10 @@ export function usePushNotifications(
     }
     setBusy(true);
     try {
-      const result = await performPushSubscribeOrReconnect({ forceFreshEndpoint });
+      const result = await performPushSubscribeOrReconnect({
+        forceFreshEndpoint,
+        allowScopedFallback: true,
+      });
       lastKnownSwScopeConflict = false;
       setPermission(result.permission);
       setPushConfigured(result.pushConfigured);
@@ -507,6 +594,16 @@ export function usePushNotifications(
         if (sub) {
           await removePushSubscription({ data: { endpoint: sub.endpoint } }).catch(() => undefined);
           await sub.unsubscribe();
+        }
+      }
+      if ("serviceWorker" in navigator) {
+        const scopedReg = await navigator.serviceWorker.getRegistration(PUSH_DEDICATED_SCOPE).catch(() => undefined);
+        if (scopedReg?.pushManager) {
+          const scopedSub = await scopedReg.pushManager.getSubscription();
+          if (scopedSub) {
+            await removePushSubscription({ data: { endpoint: scopedSub.endpoint } }).catch(() => undefined);
+            await scopedSub.unsubscribe();
+          }
         }
       }
       setSubscribed(false);

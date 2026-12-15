@@ -21,7 +21,13 @@ import { CommunitySection } from "@/components/CommunityLinks";
 import { referralLinkFor, REFERRED_REWARD, REFERRER_REWARD } from "@/lib/referral";
 import { RISK_PROFILES, type RiskProfile } from "@/lib/scan-shared";
 import { useMarketingConsent } from "@/lib/meta-pixel";
+import {
+  getMyMarketingPreferences,
+  updateMyMarketingPreferences,
+} from "@/lib/marketing-preferences.functions";
 import { changeAdminPin, getAdminStepUpStatus, revokeAdminStepUp } from "@/lib/admin-security.functions";
+import { deactivateCurrentNativePushDevice } from "@/lib/native-push";
+import { purgeOfflineUserCaches } from "@/lib/offline-shell";
 
 export const Route = createFileRoute("/settings")({
   head: () => ({
@@ -307,6 +313,8 @@ function SettingsPage() {
   const signOut = async () => {
     setSigningOut(true);
     await revokeAdminStepUp({ data: {} }).catch(() => {});
+    await deactivateCurrentNativePushDevice().catch(() => {});
+    await purgeOfflineUserCaches().catch(() => {});
     await supabase.auth.signOut();
     setSigningOut(false);
     navigate({ to: "/auth" });
@@ -339,6 +347,7 @@ function SettingsPage() {
         <AutoRemindersRow />
         <CommunityOutcomeRemindersRow />
         <SubscriptionNotificationsRow />
+        <MarketingChannelPreferencesRow />
         <MarketingConsentRow />
         <Row label="Language" hint="English" soon />
       </Section>
@@ -374,6 +383,94 @@ function SettingsPage() {
         {signingOut ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogOut className="h-4 w-4" />} Sign out
       </Button>
     </AppShell>
+  );
+}
+
+function MarketingChannelPreferencesRow() {
+  const session = useSession();
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+
+  const prefsQ = useQuery({
+    queryKey: ["my-marketing-preferences", session?.user?.id],
+    enabled: Boolean(session?.user?.id),
+    queryFn: async () => getMyMarketingPreferences({ data: {} }),
+  });
+
+  if (!session?.user?.id) return null;
+  const prefs = prefsQ.data;
+  const emailActive = Boolean(prefs?.emailOptInAt) && !prefs?.emailUnsubscribed && !prefs?.marketingOptOut;
+  const pushActive = Boolean(prefs?.pushOptIn) && !prefs?.pushUnsubscribed && !prefs?.marketingOptOut;
+
+  const updatePref = async (patch: {
+    emailOptIn?: boolean;
+    pushOptIn?: boolean;
+    unsubscribeAll?: boolean;
+  }) => {
+    setBusy(true);
+    try {
+      await updateMyMarketingPreferences({ data: patch });
+      await qc.invalidateQueries({ queryKey: ["my-marketing-preferences"] });
+      toast.success(
+        patch.unsubscribeAll
+          ? "Unsubscribed from all marketing communications"
+          : "Marketing preferences updated",
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not update marketing preferences");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <Row
+        label="Product & promotional emails"
+        hint={
+          emailActive
+            ? "Opted in — transactional billing/scan alerts remain active independently"
+            : "Off — explicit opt-in required before marketing emails can reach you"
+        }
+        right={
+          <Switch
+            checked={emailActive}
+            disabled={busy || prefsQ.isLoading}
+            aria-label="Toggle promotional email opt-in"
+            onCheckedChange={(v) => void updatePref({ emailOptIn: v })}
+          />
+        }
+      />
+      <Row
+        label="Promotional push updates"
+        hint={
+          pushActive
+            ? "Opted in — subject to quiet hours & frequency caps"
+            : "Off — scan/reminder alerts stay separate from marketing push"
+        }
+        right={
+          <Switch
+            checked={pushActive}
+            disabled={busy || prefsQ.isLoading}
+            aria-label="Toggle promotional push opt-in"
+            onCheckedChange={(v) => void updatePref({ pushOptIn: v })}
+          />
+        }
+      />
+      {(emailActive || pushActive || !prefs?.marketingOptOut) && (
+        <div className="px-4 py-2">
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            disabled={busy}
+            onClick={() => void updatePref({ unsubscribeAll: true })}
+          >
+            Unsubscribe from all marketing emails &amp; pushes
+          </Button>
+        </div>
+      )}
+    </>
   );
 }
 

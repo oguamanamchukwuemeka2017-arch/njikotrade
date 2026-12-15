@@ -16,8 +16,11 @@ export type {
   ExpensePaymentStatus,
   FinanceDateRange,
   FinancePeriod,
+  FinanceTimezone,
   FinancialAnalyticsSummary,
   FinancialOverviewSummary,
+  HistoricalPaymentReconRecord,
+  HistoricalReconciliationPreviewItem,
   MetricConfidence,
   NormalizedMonthlySubscriptionEstimate,
   OriginalCurrencySubtotal,
@@ -83,10 +86,13 @@ const ReconciliationStatusEnum = z.enum([
   "ignored",
 ]);
 
+const FinanceTimezoneEnum = z.enum(["UTC", "Africa/Lagos"]);
+
 const OverviewInputSchema = StepUpInputSchema.extend({
   period: FinancePeriodEnum.default("monthly"),
   customStart: z.string().max(10).nullable().optional(),
   customEnd: z.string().max(10).nullable().optional(),
+  timezone: FinanceTimezoneEnum.optional(),
 });
 
 const ListExpensesSchema = StepUpInputSchema.extend({
@@ -177,6 +183,7 @@ export const getAdminFinanceOverview = createServerFn({ method: "POST" })
       period: data.period,
       customStart: data.customStart,
       customEnd: data.customEnd,
+      timezone: data.timezone,
     });
   });
 
@@ -335,6 +342,7 @@ export const exportAdminFinanceCsv = createServerFn({ method: "POST" })
       period: data.period,
       customStart: data.customStart,
       customEnd: data.customEnd,
+      timezone: data.timezone,
     });
   });
 
@@ -371,5 +379,77 @@ export const updatePaymentReconciliation = createServerFn({ method: "POST" })
       intentId: data.intentId,
       reconciliationStatus: data.reconciliationStatus,
       reconciliationNote: data.reconciliationNote,
+    });
+  });
+
+const PreviewHistoricalReconSchema = StepUpInputSchema.extend({
+  startDate: z.string().max(10).nullable().optional(),
+  endDate: z.string().max(10).nullable().optional(),
+});
+
+const CommitHistoricalReconSchema = StepUpInputSchema.extend({
+  entries: z
+    .array(
+      z.object({
+        sourceRecordId: z.string().min(1).max(120),
+        reference: z.string().min(1).max(160),
+        userId: z.string().uuid(),
+        provider: z.string().max(60),
+        paymentKind: z.enum(["subscription", "topup"]),
+        grossAmount: z.number().min(0).max(1_000_000_000),
+        currency: z.string().min(3).max(8),
+        verificationStatus: z.enum(["pending_review", "verified", "mismatch", "ignored"]),
+        note: z.string().max(500).nullable().optional(),
+      }),
+    )
+    .min(1)
+    .max(200),
+});
+
+const VerifyKorapayReadOnlySchema = StepUpInputSchema.extend({
+  reference: z.string().min(2).max(160),
+});
+
+export const previewHistoricalPaymentReconciliation = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => PreviewHistoricalReconSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { previewHistoricalPaymentReconciliationServer } = await import(
+      "@/lib/admin-finance.server"
+    );
+    return previewHistoricalPaymentReconciliationServer({
+      actorUserId: context.userId,
+      authSessionId: getAuthSessionId(context.claims),
+      stepUpToken: data.stepUpToken,
+      startDate: data.startDate,
+      endDate: data.endDate,
+    });
+  });
+
+export const commitHistoricalPaymentReconciliation = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => CommitHistoricalReconSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { commitHistoricalPaymentReconciliationServer } = await import(
+      "@/lib/admin-finance.server"
+    );
+    return commitHistoricalPaymentReconciliationServer({
+      actorUserId: context.userId,
+      authSessionId: getAuthSessionId(context.claims),
+      stepUpToken: data.stepUpToken,
+      entries: data.entries,
+    });
+  });
+
+export const verifyKorapayChargeReadOnly = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => VerifyKorapayReadOnlySchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { verifyKorapayChargeReadOnlyServer } = await import("@/lib/admin-finance.server");
+    return verifyKorapayChargeReadOnlyServer({
+      actorUserId: context.userId,
+      authSessionId: getAuthSessionId(context.claims),
+      stepUpToken: data.stepUpToken,
+      reference: data.reference,
     });
   });

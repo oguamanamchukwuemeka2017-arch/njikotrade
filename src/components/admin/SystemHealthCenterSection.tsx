@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AdminActionConfirmDialog } from "@/components/admin/AdminConfirmDialog";
+import { BackupRecoveryCard } from "@/components/admin/BackupRecoveryCard";
 import {
   AdminCardErrorBoundary,
   AdminQueryErrorBanner,
@@ -24,6 +25,7 @@ import {
 } from "@/components/admin/AdminUiShared";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { previewStorageLifecycle } from "@/lib/storage-lifecycle.functions";
 import {
   createOperationalAlert,
   getSystemHealthSnapshot,
@@ -37,7 +39,7 @@ import {
 } from "@/lib/admin-health-roi.functions";
 import { useAdminStepUp } from "@/lib/admin-stepup";
 
-type HealthTab = "services" | "scanner" | "infra" | "alerts";
+type HealthTab = "services" | "scanner" | "infra" | "storage-dr" | "alerts";
 
 function serviceTone(status: ServiceHealthStatus): AdminStatusTone {
   switch (status) {
@@ -123,6 +125,11 @@ export function SystemHealthCenterSection() {
               Honest service telemetry, AI scanner reliability, infrastructure usage, and deduplicated operational alerts.
               {data ? ` Last checked ${new Date(data.generatedAt).toLocaleString()}.` : ""}
             </p>
+            {data?.overallStatusReason && (
+              <p className="text-[11px] font-medium text-amber-400">
+                Status reason: {data.overallStatusReason}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -174,7 +181,8 @@ export function SystemHealthCenterSection() {
           items={[
             { id: "services", label: "Services", badge: data ? data.services.length : undefined },
             { id: "scanner", label: "AI Scanner", badge: data ? data.scanner.totalJobs : undefined },
-            { id: "infra", label: "Infra & Thresholds" },
+            { id: "infra", label: "Infra & Costs" },
+            { id: "storage-dr", label: "Storage, Queues & DR" },
             { id: "alerts", label: "Operational Alerts", badge: openAlertsCount || undefined },
           ]}
         />
@@ -201,6 +209,11 @@ export function SystemHealthCenterSection() {
                 <InfraTab data={data} />
               </AdminCardErrorBoundary>
             )}
+            {tab === "storage-dr" && (
+              <AdminCardErrorBoundary title="Storage, Queues & Disaster Recovery">
+                <StorageDrTab />
+              </AdminCardErrorBoundary>
+            )}
             {tab === "alerts" && (
               <AdminCardErrorBoundary title="Operational Alerts">
                 <AlertsTab alerts={data.alerts} />
@@ -210,6 +223,92 @@ export function SystemHealthCenterSection() {
         ) : null}
       </div>
     </AdminCardErrorBoundary>
+  );
+}
+
+function StorageDrTab() {
+  const { token, handleStepUpError } = useAdminStepUp();
+  const [cutoffDays, setCutoffDays] = useState(30);
+  const dryRunMut = useMutation({
+    mutationFn: async () =>
+      previewStorageLifecycle({
+        data: { stepUpToken: token ?? undefined, cutoffDays },
+      }),
+    onError: (err) => {
+      if (handleStepUpError(err)) return;
+      toast.error(err instanceof Error ? err.message : "Storage dry-run failed");
+    },
+  });
+
+  const dryData = dryRunMut.data;
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl border border-border/60 bg-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-bold">Chart Independence &amp; Reference-Verified Storage Dry Run</div>
+            <p className="text-[11px] text-muted-foreground">
+              Dry-run only — never deletes production objects or modifies trades.image_url or proof screenshots.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              type="number"
+              min={7}
+              max={365}
+              value={cutoffDays}
+              onChange={(e) => setCutoffDays(Number(e.target.value) || 30)}
+              aria-label="Orphan cleanup cutoff days"
+              className="h-8 w-20 text-xs"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={dryRunMut.isPending}
+              onClick={() => dryRunMut.mutate()}
+            >
+              {dryRunMut.isPending ? "Scanning…" : "Run Storage Dry-Run"}
+            </Button>
+          </div>
+        </div>
+
+        {dryData && (
+          <div className="space-y-3 rounded-xl border border-border/60 bg-background/40 p-3 text-xs">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div>
+                <div className="text-[10px] text-muted-foreground">Referenced Paths</div>
+                <div className="font-bold tabular-nums">{dryData.migrationSummary.uniqueReferencedPaths}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground">Live Bucket Sample</div>
+                <div className="font-bold tabular-nums">{dryData.migrationSummary.liveChartBucketObjectsSampled}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground">Protected / Orphan Cand.</div>
+                <div className="font-bold tabular-nums">
+                  {dryData.cleanupSummary.protectedCount} / {dryData.cleanupSummary.candidateCount}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground">Deleted (Locked)</div>
+                <div className="font-bold tabular-nums">{dryData.cleanupSummary.deletedCount}</div>
+              </div>
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              R2 Status: {dryData.targetReadiness.r2Configured ? "Configured" : `Missing ${dryData.targetReadiness.missingEnv.join(", ")}`}
+            </div>
+            <ul className="list-disc space-y-0.5 pl-4 text-[10px] text-muted-foreground">
+              {dryData.targetReadiness.recommendedRetentionPolicy.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      <BackupRecoveryCard />
+    </div>
   );
 }
 
@@ -266,12 +365,20 @@ function ScannerTab({ data }: { data: SystemHealthSnapshot }) {
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <MetricBox label="Avg Duration" value={formatMs(s.avgDurationMs)} sub={`${s.durationSampleCount} samples`} />
-        <MetricBox label="Median Duration" value={formatMs(s.medianDurationMs)} />
         <MetricBox
-          label="P95 Duration"
-          value={formatMs(s.p95DurationMs)}
-          sub={s.p95DurationMs === null ? "Requires >= 5 samples" : undefined}
+          label="Avg Execution Duration"
+          value={formatMs(s.avgDurationMs)}
+          sub={`${s.durationSampleCount} clean samples${s.excludedOutlierDurationCount > 0 ? ` · ${s.excludedOutlierDurationCount} outlier(s) excluded` : ""}`}
+        />
+        <MetricBox
+          label="Median / P95 Exec"
+          value={`${formatMs(s.medianDurationMs)} / ${formatMs(s.p95DurationMs)}`}
+          sub={s.p95DurationMs === null ? "P95 requires >= 5 clean samples" : "Reconciled >15m outliers excluded"}
+        />
+        <MetricBox
+          label="Queue Delay / E2E Avg"
+          value={formatMs(s.queueDelayMsAvg)}
+          sub={`E2E avg: ${formatMs(s.endToEndDurationMsAvg)} (${s.queueDelaySampleCount} queue samples)`}
         />
         <MetricBox
           label="Credit Refunds"
@@ -442,7 +549,7 @@ function InfraTab({ data }: { data: SystemHealthSnapshot }) {
         </div>
 
         <div className="rounded-2xl border border-border/60 bg-card p-4 space-y-1.5">
-          <div className="text-xs font-bold">Infrastructure Expenditure</div>
+          <div className="text-xs font-bold">Infrastructure Cost &amp; Usage Rollup</div>
           {!infra.infraExpenses.available ? (
             <p className="text-[11px] text-muted-foreground">
               admin_expenses table unavailable until Package B migration is applied.
@@ -450,9 +557,21 @@ function InfraTab({ data }: { data: SystemHealthSnapshot }) {
           ) : (
             <div className="text-[11px] text-muted-foreground space-y-1">
               <div>Total logged: <span className="font-bold text-foreground">₦{infra.infraExpenses.totalNgn.toLocaleString()}</span></div>
-              <div>Paid: ₦{infra.infraExpenses.paidNgn.toLocaleString()}</div>
-              <div>Pending/Overdue: ₦{infra.infraExpenses.pendingOrOverdueNgn.toLocaleString()}</div>
+              <div>Paid: ₦{infra.infraExpenses.paidNgn.toLocaleString()} · Pending/Overdue: ₦{infra.infraExpenses.pendingOrOverdueNgn.toLocaleString()}</div>
               <div>Entries: {infra.infraExpenses.entryCount}</div>
+              {infra.infraExpenses.byCategory.length > 0 && (
+                <div className="mt-1.5 space-y-0.5 border-t border-border/40 pt-1.5">
+                  {infra.infraExpenses.byCategory.slice(0, 5).map((cat) => (
+                    <div key={cat.category} className="flex items-center justify-between text-[10px]">
+                      <span className="font-mono">{cat.category} ({cat.count})</span>
+                      <span className="font-semibold text-foreground tabular-nums">₦{cat.totalNgn.toLocaleString()}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="text-[10px] text-muted-foreground/80">
+                Uses admin_expenses only; marketing ad spend is kept separate to avoid double-counting.
+              </div>
             </div>
           )}
         </div>
