@@ -122,6 +122,25 @@ export type InfraUsageSnapshot = {
     healthyCount: number;
     failingCount: number;
   };
+  nativePush?: {
+    fcmConfigured: boolean;
+    projectId: string | null;
+    clientEmailMasked: string | null;
+    configError: string | null;
+    missingSecrets: string[];
+    registeredDevices: number;
+    activeTokens: number;
+    invalidTokens: number;
+    deliverySuccessTotal: number;
+    deliveryFailureTotal: number;
+    lastDeliveredAt: string | null;
+    recentErrors: Array<{
+      platform: string;
+      tokenMasked: string;
+      error: string;
+      at: string | null;
+    }>;
+  };
   scheduledJobs: {
     subscriptionNotifications: {
       total: number;
@@ -854,10 +873,14 @@ export async function getSystemHealthSnapshotServer(
     if (c.free_scan_restored) freeScansRestored += 1;
   }
 
-  // 4. Push subscriptions, scheduled jobs, storage counts
-  const [pushSubsRes, subNotifRes, scanAlertsRes, tradesImgRes, sharedTradesRes, activeJobsRes, outcomeRemRes, subNotifPrefRes] =
+  // 4. Push subscriptions, native FCM devices, scheduled jobs, storage counts
+  const { getFcmServerReadiness, maskTokenForDiagnostics } = await import("@/lib/native-push.server");
+  const fcmReadiness = getFcmServerReadiness();
+
+  const [pushSubsRes, nativeDevicesRes, subNotifRes, scanAlertsRes, tradesImgRes, sharedTradesRes, activeJobsRes, outcomeRemRes, subNotifPrefRes] =
     await Promise.all([
       supabaseAdmin.from("push_subscriptions").select("id,failure_count").limit(5000),
+      (supabaseAdmin as any).from("native_push_devices").select("*").order("updated_at", { ascending: false }).limit(5000),
       supabaseAdmin.from("subscription_notifications").select("status,notified_at").order("created_at", { ascending: false }).limit(1000),
       supabaseAdmin.from("scan_alerts").select("status,notified_at,push_sent_at,last_error").order("created_at", { ascending: false }).limit(1000),
       supabaseAdmin.from("trades").select("id", { count: "exact", head: true }).not("image_url", "is", null),
@@ -869,6 +892,37 @@ export async function getSystemHealthSnapshotServer(
 
   const pushRows = (pushSubsRes.data ?? []) as Array<{ id: string; failure_count: number }>;
   const failingPushCount = pushRows.filter((p) => (p.failure_count ?? 0) > 0).length;
+
+  const nativeRows = ((nativeDevicesRes.error ? [] : nativeDevicesRes.data) ?? []) as Array<{
+    platform: string;
+    fcm_token: string;
+    is_active: boolean;
+    invalidated_reason: string | null;
+    delivery_success_count?: number | null;
+    delivery_failure_count?: number | null;
+    last_delivered_at?: string | null;
+    last_delivery_error?: string | null;
+    last_delivery_error_at?: string | null;
+  }>;
+  const activeNativeTokens = nativeRows.filter((r) => r.is_active).length;
+  const invalidNativeTokens = nativeRows.filter((r) => !r.is_active).length;
+  const nativeDeliverySuccessTotal = nativeRows.reduce((s, r) => s + Number(r.delivery_success_count ?? 0), 0);
+  const nativeDeliveryFailureTotal = nativeRows.reduce((s, r) => s + Number(r.delivery_failure_count ?? 0), 0);
+  const lastNativeDeliveredAt =
+    nativeRows
+      .map((r) => r.last_delivered_at ?? null)
+      .filter((x): x is string => Boolean(x))
+      .sort()
+      .reverse()[0] ?? null;
+  const nativeRecentErrors = nativeRows
+    .filter((r) => Boolean(r.last_delivery_error) || Boolean(r.invalidated_reason))
+    .slice(0, 5)
+    .map((r) => ({
+      platform: r.platform,
+      tokenMasked: maskTokenForDiagnostics(r.fcm_token),
+      error: r.last_delivery_error || r.invalidated_reason || "unknown",
+      at: r.last_delivery_error_at ?? null,
+    }));
 
   const subNotifRows = (subNotifRes.data ?? []) as Array<{ status: string; notified_at: string | null }>;
   const scanAlertRows = (scanAlertsRes.data ?? []) as Array<{
@@ -1280,6 +1334,25 @@ export async function getSystemHealthSnapshotServer(
     probeType: "telemetry_only",
   });
 
+  services.push({
+    id: "firebase_fcm",
+    name: "Native Android FCM",
+    category: "push",
+    status: !fcmReadiness.fcmConfigured
+      ? fcmReadiness.configError
+        ? "unavailable"
+        : "not_configured"
+      : nativeDeliveryFailureTotal > 5 && nativeDeliverySuccessTotal === 0
+        ? "degraded"
+        : "healthy",
+    last_checked: nowIso,
+    reason: fcmReadiness.fcmConfigured
+      ? `FCM v1 configured (${fcmReadiness.projectId}, ${fcmReadiness.clientEmailMasked}). ${activeNativeTokens} active / ${invalidNativeTokens} inactive device(s); ${nativeDeliverySuccessTotal} sent / ${nativeDeliveryFailureTotal} failed.`
+      : fcmReadiness.note,
+    latencyMs: null,
+    probeType: "config_only",
+  });
+
   // 12) Background maintenance jobs
   const subFailed = subNotifRows.filter((r) => r.status === "failed").length;
   const alertFailed = scanAlertRows.filter((r) => r.status === "failed").length;
@@ -1426,6 +1499,20 @@ export async function getSystemHealthSnapshotServer(
         total: pushRows.length,
         healthyCount: pushRows.length - failingPushCount,
         failingCount: failingPushCount,
+      },
+      nativePush: {
+        fcmConfigured: fcmReadiness.fcmConfigured,
+        projectId: fcmReadiness.projectId,
+        clientEmailMasked: fcmReadiness.clientEmailMasked,
+        configError: fcmReadiness.configError,
+        missingSecrets: fcmReadiness.missingSecrets,
+        registeredDevices: nativeRows.length,
+        activeTokens: activeNativeTokens,
+        invalidTokens: invalidNativeTokens,
+        deliverySuccessTotal: nativeDeliverySuccessTotal,
+        deliveryFailureTotal: nativeDeliveryFailureTotal,
+        lastDeliveredAt: lastNativeDeliveredAt,
+        recentErrors: nativeRecentErrors,
       },
       scheduledJobs: {
         subscriptionNotifications: {

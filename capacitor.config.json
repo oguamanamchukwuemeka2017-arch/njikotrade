@@ -20,6 +20,9 @@
     "SplashScreen": {
       "backgroundColor": "#0b0f0d",
       "showSpinner": false
+    },
+    "PushNotifications": {
+      "presentationOptions": ["badge", "sound", "alert"]
     }
   }
 }

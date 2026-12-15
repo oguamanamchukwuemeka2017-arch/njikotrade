@@ -25,6 +25,10 @@ import { useAcquisitionAttribution } from "@/lib/attribution";
 import { MetaConsentBanner } from "@/components/MetaConsentBanner";
 import { initAdMob } from "@/lib/admob-init";
 import { installNativeOAuthListener } from "@/lib/native-oauth";
+import {
+  deactivateCurrentNativePushDevice,
+  initializeNativePushListeners,
+} from "@/lib/native-push";
 import { Toaster } from "@/components/ui/sonner";
 import { AppDownloadBanner } from "@/components/AppDownloadBanner";
 import { RewardedAdModal } from "@/components/RewardedAdModal";
@@ -152,6 +156,58 @@ function AcquisitionAttributionTracker() {
   return null;
 }
 
+function NativePushLifecycleManager() {
+  const session = useSession();
+  const router = useRouter();
+  const uid = session?.user?.id ?? null;
+
+  useEffect(() => {
+    if (!uid) return;
+    let cleanupFn = () => {};
+    let cancelled = false;
+
+    void initializeNativePushListeners({
+      userId: uid,
+      requestIfPrompt: true,
+      onNavigate: (to) => {
+        void router.navigate({ to: to as never });
+      },
+      onForegroundMessage: (msg) => {
+        toast(msg.title, {
+          description: msg.body,
+          action: msg.url
+            ? {
+                label: "Open",
+                onClick: () => {
+                  void router.navigate({ to: msg.url as never });
+                },
+              }
+            : undefined,
+        });
+      },
+    }).then((res) => {
+      if (cancelled) {
+        res.cleanup();
+      } else {
+        cleanupFn = res.cleanup;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      cleanupFn();
+    };
+  }, [uid, router]);
+
+  // Ensure token cleanup runs if a user explicitly logs out and session clears.
+  useEffect(() => {
+    if (uid) return;
+    void deactivateCurrentNativePushDevice();
+  }, [uid]);
+
+  return null;
+}
+
 function MetaPixelRouterTracker() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { consent } = useMarketingConsent();
@@ -209,6 +265,7 @@ function RootComponent() {
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
         <AcquisitionAttributionTracker />
+        <NativePushLifecycleManager />
         <MetaPixelRouterTracker />
         {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
         <Outlet />

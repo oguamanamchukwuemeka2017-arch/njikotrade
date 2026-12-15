@@ -1,29 +1,562 @@
 /**
- * Server-side Native Push Device Registry, Sign-Out Cleanup, Channel Dedup & FCM v1 Readiness (C10).
+ * Server-side Native Push Device Registry, Sign-Out Cleanup, Channel Dedup,
+ * and Cloudflare-Workers-Compatible Firebase Cloud Messaging (FCM HTTP v1) Dispatch (C10 / Activation 1).
+ *
+ * - Uses WebCrypto RS256 JWT + Google OAuth2 token exchange (zero Node-only dependencies).
+ * - Preserves private Firebase service-account credentials strictly server-side.
+ * - Never exposes complete FCM device tokens or private keys in logs or admin responses.
  */
 
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 
 export type NativePushPlatform = "android" | "ios" | "web";
 
+export type AndroidNotificationChannelId =
+  | "njikotrade_alerts"
+  | "njikotrade_reminders"
+  | "njikotrade_billing"
+  | "njikotrade_marketing";
+
 export interface FcmReadinessStatus {
   fcmConfigured: boolean;
+  projectId: string | null;
+  clientEmailMasked: string | null;
   missingSecrets: string[];
+  configError: string | null;
   note: string;
+}
+
+export interface FirebaseServiceAccount {
+  project_id: string;
+  client_email: string;
+  private_key: string;
+}
+
+export interface NativePushDeviceRow {
+  id: string;
+  user_id: string;
+  platform: NativePushPlatform;
+  device_id: string;
+  fcm_token: string;
+  app_version?: string | null;
+  notifications_enabled: boolean;
+  marketing_push_enabled: boolean;
+  is_active: boolean;
+  last_seen_at?: string | null;
+  signed_out_at?: string | null;
+  invalidated_reason?: string | null;
+  delivery_success_count?: number | null;
+  delivery_failure_count?: number | null;
+  last_delivered_at?: string | null;
+  last_delivery_error?: string | null;
+}
+
+export interface FcmSendPayload {
+  title: string;
+  body: string;
+  url?: string;
+  tag?: string;
+  requireInteraction?: boolean;
+}
+
+export interface NativeDispatchSummary {
+  sent: number;
+  failed: number;
+  permanentFailed: number;
+  transientFailed: number;
+  authFailed: number;
+  invalidatedTokens: number;
+  skippedByPreference: number;
+  configError: string | null;
+}
+
+let cachedAccessToken: { token: string; expiresAtMs: number; projectId: string } | null = null;
+
+export function resetFcmAccessTokenCacheForTests(): void {
+  cachedAccessToken = null;
+}
+
+export function maskEmailForDiagnostics(email: string | null | undefined): string | null {
+  const clean = (email ?? "").trim();
+  if (!clean) return null;
+  const at = clean.indexOf("@");
+  if (at <= 2) return `***${clean.slice(Math.max(0, at))}`;
+  return `${clean.slice(0, 3)}***${clean.slice(at)}`;
+}
+
+export function maskTokenForDiagnostics(token: string | null | undefined): string {
+  const clean = (token ?? "").trim();
+  if (clean.length <= 10) return "***";
+  return `${clean.slice(0, 6)}…${clean.slice(-4)}`;
+}
+
+export function parseFirebaseServiceAccount(rawJson: string | null | undefined): {
+  ok: boolean;
+  account: FirebaseServiceAccount | null;
+  error: string | null;
+} {
+  const raw = (rawJson ?? "").trim();
+  if (!raw) {
+    return { ok: false, account: null, error: "FIREBASE_SERVICE_ACCOUNT_JSON is not set." };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirebaseServiceAccount>;
+    const projectId = (process.env.FIREBASE_PROJECT_ID ?? parsed.project_id ?? "").trim();
+    const clientEmail = (parsed.client_email ?? "").trim();
+    const privateKey = (parsed.private_key ?? "").replace(/\\n/g, "\n").trim();
+    if (!projectId) {
+      return { ok: false, account: null, error: "Firebase project_id is missing." };
+    }
+    if (!clientEmail || !clientEmail.includes("@")) {
+      return { ok: false, account: null, error: "Firebase service account client_email is invalid." };
+    }
+    if (!privateKey.includes("BEGIN PRIVATE KEY")) {
+      return { ok: false, account: null, error: "Firebase service account private_key is malformed." };
+    }
+    return {
+      ok: true,
+      account: {
+        project_id: projectId,
+        client_email: clientEmail,
+        private_key: privateKey,
+      },
+      error: null,
+    };
+  } catch {
+    return {
+      ok: false,
+      account: null,
+      error: "FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.",
+    };
+  }
 }
 
 export function getFcmServerReadiness(): FcmReadinessStatus {
   const missing: string[] = [];
-  if (!process.env.FIREBASE_PROJECT_ID?.trim()) missing.push("FIREBASE_PROJECT_ID");
-  if (!process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()) missing.push("FIREBASE_SERVICE_ACCOUNT_JSON");
+  const rawProjectId = process.env.FIREBASE_PROJECT_ID?.trim() ?? "";
+  const rawServiceJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ?? "";
+
+  if (!rawServiceJson) missing.push("FIREBASE_SERVICE_ACCOUNT_JSON");
+  const parsed = parseFirebaseServiceAccount(rawServiceJson);
+  const effectiveProjectId = rawProjectId || parsed.account?.project_id || null;
+  if (!effectiveProjectId) missing.push("FIREBASE_PROJECT_ID");
+
+  const configError = rawServiceJson && !parsed.ok ? parsed.error : null;
+  const fcmConfigured = missing.length === 0 && parsed.ok;
+
   return {
-    fcmConfigured: missing.length === 0,
+    fcmConfigured,
+    projectId: effectiveProjectId,
+    clientEmailMasked: maskEmailForDiagnostics(parsed.account?.client_email),
     missingSecrets: missing,
-    note:
-      missing.length === 0
-        ? "Firebase Cloud Messaging v1 credentials present."
-        : `FCM v1 live push dispatch requires setting ${missing.join(", ")} plus native @capacitor/push-notifications & google-services.json.`,
+    configError,
+    note: fcmConfigured
+      ? `Firebase Cloud Messaging v1 configured for project ${effectiveProjectId}.`
+      : configError
+        ? `FCM configuration invalid: ${configError}`
+        : `FCM live push dispatch awaits server secrets (${missing.join(", ")}) plus android/app/google-services.json.`,
   };
+}
+
+function base64UrlEncode(input: Uint8Array | string): string {
+  const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function pemToPkcs8ArrayBuffer(pem: string): ArrayBuffer {
+  const cleaned = pem
+    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
+    .replace(/-----END PRIVATE KEY-----/g, "")
+    .replace(/\s+/g, "");
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+export async function mintFcmOAuthToken(
+  account: FirebaseServiceAccount,
+  fetchFn: typeof fetch = fetch,
+  nowMs = Date.now(),
+): Promise<string> {
+  if (
+    cachedAccessToken &&
+    cachedAccessToken.projectId === account.project_id &&
+    cachedAccessToken.expiresAtMs - 60_000 > nowMs
+  ) {
+    return cachedAccessToken.token;
+  }
+
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + 3600;
+  const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claimSet = base64UrlEncode(
+    JSON.stringify({
+      iss: account.client_email,
+      scope: "https://www.googleapis.com/auth/firebase.messaging",
+      aud: "https://oauth2.googleapis.com/token",
+      iat,
+      exp,
+    }),
+  );
+  const signingInput = `${header}.${claimSet}`;
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    pemToPkcs8ArrayBuffer(account.private_key),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    new TextEncoder().encode(signingInput),
+  );
+  const assertion = `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
+
+  const tokenRes = await fetchFn("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }).toString(),
+  });
+  const body = (await tokenRes.json().catch(() => null)) as
+    | { access_token?: string; expires_in?: number; error_description?: string; error?: string }
+    | null;
+
+  if (!tokenRes.ok || !body?.access_token) {
+    throw new Error(
+      `fcm_oauth_failed:${body?.error_description || body?.error || tokenRes.status}`,
+    );
+  }
+
+  cachedAccessToken = {
+    token: body.access_token,
+    expiresAtMs: nowMs + Math.max(60, Number(body.expires_in ?? 3600)) * 1000,
+    projectId: account.project_id,
+  };
+  return body.access_token;
+}
+
+export function resolveAndroidNotificationChannel(payload: FcmSendPayload): AndroidNotificationChannelId {
+  const tag = (payload.tag ?? "").toLowerCase();
+  const url = (payload.url ?? "").toLowerCase();
+  if (tag.startsWith("sub-") || url.includes("subscription") || url.includes("/wallet")) {
+    return "njikotrade_billing";
+  }
+  if (tag.includes("community") || tag.includes("outcome")) {
+    return "njikotrade_reminders";
+  }
+  if (tag.startsWith("marketing") || tag.startsWith("campaign")) {
+    return "njikotrade_marketing";
+  }
+  return "njikotrade_alerts";
+}
+
+export function buildFcmV1Message(input: {
+  token: string;
+  payload: FcmSendPayload;
+  channelId?: AndroidNotificationChannelId;
+}): Record<string, unknown> {
+  const channelId = input.channelId ?? resolveAndroidNotificationChannel(input.payload);
+  const safeUrl = input.payload.url || "/";
+  const safeTag = input.payload.tag || channelId;
+
+  return {
+    message: {
+      token: input.token,
+      notification: {
+        title: input.payload.title,
+        body: input.payload.body,
+      },
+      data: {
+        url: safeUrl,
+        tag: safeTag,
+        channelId,
+      },
+      android: {
+        priority: channelId === "njikotrade_marketing" ? "NORMAL" : "HIGH",
+        notification: {
+          channel_id: channelId,
+          sound: "default",
+          tag: safeTag,
+          click_action: "FCM_PLUGIN_ACTIVITY",
+        },
+      },
+      apns: {
+        payload: {
+          aps: {
+            sound: "default",
+          },
+        },
+      },
+    },
+  };
+}
+
+export function classifyFcmErrorResponse(status: number, bodyText: string): {
+  shouldDeactivateToken: boolean;
+  isAuthError: boolean;
+  errorCode: string;
+} {
+  const upper = bodyText.toUpperCase();
+  if (
+    upper.includes("UNREGISTERED") ||
+    upper.includes("SENDER_ID_MISMATCH") ||
+    (status === 404 && !upper.includes("PROJECT"))
+  ) {
+    return {
+      shouldDeactivateToken: true,
+      isAuthError: false,
+      errorCode: upper.includes("SENDER_ID_MISMATCH") ? "fcm_sender_id_mismatch" : "fcm_unregistered",
+    };
+  }
+  if (
+    status === 400 &&
+    (upper.includes("REGISTRATION TOKEN") ||
+      upper.includes("INVALID REGISTRATION") ||
+      upper.includes("NOT A VALID FCM REGISTRATION TOKEN"))
+  ) {
+    return {
+      shouldDeactivateToken: true,
+      isAuthError: false,
+      errorCode: "fcm_invalid_token",
+    };
+  }
+  if (status === 400) {
+    return {
+      shouldDeactivateToken: false,
+      isAuthError: false,
+      errorCode: "fcm_malformed_payload",
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      shouldDeactivateToken: false,
+      isAuthError: true,
+      errorCode: `fcm_auth_${status}`,
+    };
+  }
+  return {
+    shouldDeactivateToken: false,
+    isAuthError: false,
+    errorCode: `fcm_http_${status}`,
+  };
+}
+
+export async function dispatchFcmDevices(
+  devices: readonly NativePushDeviceRow[],
+  payload: FcmSendPayload,
+  deps?: {
+    serviceAccount?: FirebaseServiceAccount | null;
+    fetchFn?: typeof fetch;
+    getAccessTokenFn?: (acc: FirebaseServiceAccount) => Promise<string>;
+    markDeviceResultFn?: (input: {
+      deviceId: string;
+      ok: boolean;
+      errorCode?: string | null;
+      deactivateReason?: string | null;
+    }) => Promise<void>;
+  },
+): Promise<NativeDispatchSummary> {
+  const isMarketing = resolveAndroidNotificationChannel(payload) === "njikotrade_marketing";
+  const eligibleDevices: NativePushDeviceRow[] = [];
+  let skippedByPreference = 0;
+
+  for (const d of devices) {
+    if (!d.is_active || !d.notifications_enabled) {
+      skippedByPreference += 1;
+      continue;
+    }
+    if (isMarketing && !d.marketing_push_enabled) {
+      skippedByPreference += 1;
+      continue;
+    }
+    eligibleDevices.push(d);
+  }
+
+  if (!eligibleDevices.length) {
+    return {
+      sent: 0,
+      failed: 0,
+      permanentFailed: 0,
+      transientFailed: 0,
+      authFailed: 0,
+      invalidatedTokens: 0,
+      skippedByPreference,
+      configError: null,
+    };
+  }
+
+  const account =
+    deps?.serviceAccount !== undefined
+      ? deps.serviceAccount
+      : parseFirebaseServiceAccount(process.env.FIREBASE_SERVICE_ACCOUNT_JSON).account;
+
+  if (!account) {
+    return {
+      sent: 0,
+      failed: 0,
+      permanentFailed: 0,
+      transientFailed: 0,
+      authFailed: 0,
+      invalidatedTokens: 0,
+      skippedByPreference,
+      configError: "fcm_not_configured",
+    };
+  }
+
+  const fetchFn = deps?.fetchFn ?? fetch;
+  let accessToken: string;
+  try {
+    accessToken = deps?.getAccessTokenFn
+      ? await deps.getAccessTokenFn(account)
+      : await mintFcmOAuthToken(account, fetchFn);
+  } catch (err) {
+    return {
+      sent: 0,
+      failed: eligibleDevices.length,
+      permanentFailed: 0,
+      transientFailed: 0,
+      authFailed: eligibleDevices.length,
+      invalidatedTokens: 0,
+      skippedByPreference,
+      configError: err instanceof Error ? err.message : "fcm_oauth_failed",
+    };
+  }
+
+  let sent = 0;
+  let failed = 0;
+  let permanentFailed = 0;
+  let transientFailed = 0;
+  let authFailed = 0;
+  let invalidatedTokens = 0;
+
+  const markResult =
+    deps?.markDeviceResultFn ??
+    (async ({ deviceId, ok, errorCode, deactivateReason }) => {
+      const nowIso = new Date().toISOString();
+      const target = eligibleDevices.find((dev) => dev.id === deviceId);
+      const patch: Record<string, unknown> = { updated_at: nowIso };
+      if (ok) {
+        patch.last_seen_at = nowIso;
+        patch.last_delivered_at = nowIso;
+        patch.last_delivery_error = null;
+        patch.delivery_success_count = Number(target?.delivery_success_count ?? 0) + 1;
+      } else {
+        patch.last_delivery_error = errorCode ?? "fcm_delivery_failed";
+        patch.last_delivery_error_at = nowIso;
+        patch.delivery_failure_count = Number(target?.delivery_failure_count ?? 0) + 1;
+        if (deactivateReason) {
+          patch.is_active = false;
+          patch.invalidated_reason = deactivateReason;
+        }
+      }
+      // Graceful write: fallback without telemetry columns if migration 0030 is not yet applied
+      const res = await (supabaseAdmin as any)
+        .from("native_push_devices")
+        .update(patch)
+        .eq("id", deviceId);
+      if (res.error && deactivateReason) {
+        await (supabaseAdmin as any)
+          .from("native_push_devices")
+          .update({
+            is_active: false,
+            invalidated_reason: deactivateReason,
+            updated_at: nowIso,
+          })
+          .eq("id", deviceId);
+      }
+    });
+
+  const endpoint = `https://fcm.googleapis.com/v1/projects/${account.project_id}/messages:send`;
+
+  await Promise.all(
+    eligibleDevices.map(async (dev) => {
+      try {
+        const body = buildFcmV1Message({ token: dev.fcm_token, payload });
+        const resp = await fetchFn(endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+
+        if (resp.ok) {
+          sent += 1;
+          await markResult({ deviceId: dev.id, ok: true }).catch(() => {});
+          return;
+        }
+
+        const rawErr = await resp.text().catch(() => "");
+        const classified = classifyFcmErrorResponse(resp.status, rawErr);
+        failed += 1;
+        if (classified.isAuthError) authFailed += 1;
+        if (classified.shouldDeactivateToken) {
+          permanentFailed += 1;
+          invalidatedTokens += 1;
+        } else {
+          transientFailed += 1;
+        }
+
+        await markResult({
+          deviceId: dev.id,
+          ok: false,
+          errorCode: classified.errorCode,
+          deactivateReason: classified.shouldDeactivateToken ? classified.errorCode : null,
+        }).catch(() => {});
+      } catch (err) {
+        failed += 1;
+        transientFailed += 1;
+        const msg = err instanceof Error ? err.message.slice(0, 120) : "network_error";
+        await markResult({
+          deviceId: dev.id,
+          ok: false,
+          errorCode: msg,
+        }).catch(() => {});
+      }
+    }),
+  );
+
+  return {
+    sent,
+    failed,
+    permanentFailed,
+    transientFailed,
+    authFailed,
+    invalidatedTokens,
+    skippedByPreference,
+    configError: null,
+  };
+}
+
+export async function listActiveNativePushDevicesForUsers(
+  userIds: readonly string[],
+): Promise<NativePushDeviceRow[]> {
+  if (!userIds.length) return [];
+  const rows: NativePushDeviceRow[] = [];
+  for (let i = 0; i < userIds.length; i += 100) {
+    const chunk = userIds.slice(i, i + 100);
+    const { data, error } = await (supabaseAdmin as any)
+      .from("native_push_devices")
+      .select("*")
+      .in("user_id", chunk)
+      .eq("is_active", true);
+    if (!error && data?.length) {
+      rows.push(...(data as NativePushDeviceRow[]));
+    }
+  }
+  return rows;
 }
 
 export async function registerNativePushDeviceServer(input: {
@@ -48,6 +581,16 @@ export async function registerNativePushDeviceServer(input: {
     .eq("fcm_token", cleanToken)
     .neq("user_id", input.userId);
 
+  const { data: profilePrefs } = await (supabaseAdmin as any)
+    .from("profiles")
+    .select("auto_scan_reminders,marketing_push_opt_in,marketing_opt_out")
+    .eq("id", input.userId)
+    .maybeSingle();
+
+  const notificationsEnabled = profilePrefs?.auto_scan_reminders !== false;
+  const marketingPushEnabled =
+    Boolean(profilePrefs?.marketing_push_opt_in) && !profilePrefs?.marketing_opt_out;
+
   const { error } = await (supabaseAdmin as any)
     .from("native_push_devices")
     .upsert(
@@ -57,6 +600,8 @@ export async function registerNativePushDeviceServer(input: {
         device_id: cleanDevice,
         fcm_token: cleanToken,
         app_version: input.appVersion?.trim() || null,
+        notifications_enabled: notificationsEnabled,
+        marketing_push_enabled: marketingPushEnabled,
         is_active: true,
         signed_out_at: null,
         invalidated_reason: null,
@@ -92,20 +637,24 @@ export async function deactivateNativePushDeviceServer(input: {
 
 export async function updateNativePushPreferencesServer(input: {
   userId: string;
-  deviceId: string;
+  deviceId?: string | null;
   notificationsEnabled: boolean;
   marketingPushEnabled: boolean;
 }): Promise<{ ok: true }> {
-  const { error } = await (supabaseAdmin as any)
+  let q = (supabaseAdmin as any)
     .from("native_push_devices")
     .update({
       notifications_enabled: input.notificationsEnabled,
       marketing_push_enabled: input.marketingPushEnabled,
       updated_at: new Date().toISOString(),
     })
-    .eq("user_id", input.userId)
-    .eq("device_id", input.deviceId.trim());
+    .eq("user_id", input.userId);
 
+  if (input.deviceId?.trim()) {
+    q = q.eq("device_id", input.deviceId.trim());
+  }
+
+  const { error } = await q;
   if (error) throw new Error(error.message);
   return { ok: true };
 }
@@ -113,7 +662,7 @@ export async function updateNativePushPreferencesServer(input: {
 /**
  * Pure deduplication helper: when a user has active native FCM tokens and
  * also holds Web Push subscriptions, avoid sending duplicate mobile notifications
- * while preserving desktop/other web targets when desired.
+ * while preserving desktop/iPhone Safari PWA Web Push subscriptions untouched.
  */
 export function selectPreferredPushChannels<
   TWeb extends { id: string; user_agent?: string | null },

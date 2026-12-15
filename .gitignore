@@ -29,6 +29,7 @@ dist-ssr
 *.jks
 keystore.properties
 google-services.json
+*firebase-adminsdk*.json
 
 # Migration exports, operator scripts, and logs
 njikotrade-migration-plan/

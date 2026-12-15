@@ -545,6 +545,42 @@ function InfraTab({ data }: { data: SystemHealthSnapshot }) {
               Opted-in profiles: {infra.scheduledJobs.profilesWithOutcomeReminders} outcome reminders ·{" "}
               {infra.scheduledJobs.profilesWithSubNotifications} sub notifications
             </div>
+            {infra.nativePush && (
+              <div className="mt-2 border-t border-border/40 pt-2 space-y-1">
+                <div className="flex items-center justify-between gap-2 font-semibold text-foreground">
+                  <span>Native Android FCM</span>
+                  <AdminStatusBadge
+                    status={infra.nativePush.fcmConfigured ? "configured" : "pending credentials"}
+                    tone={infra.nativePush.fcmConfigured ? "success" : "warning"}
+                  />
+                </div>
+                <div>
+                  Project: <span className="font-mono">{infra.nativePush.projectId ?? "Not configured"}</span>
+                  {infra.nativePush.clientEmailMasked ? ` · ${infra.nativePush.clientEmailMasked}` : ""}
+                </div>
+                <div>
+                  Devices: {infra.nativePush.registeredDevices} ({infra.nativePush.activeTokens} active /{" "}
+                  {infra.nativePush.invalidTokens} inactive)
+                </div>
+                <div>
+                  Deliveries: {infra.nativePush.deliverySuccessTotal} ok · {infra.nativePush.deliveryFailureTotal} failed
+                  {infra.nativePush.lastDeliveredAt
+                    ? ` · Last: ${new Date(infra.nativePush.lastDeliveredAt).toLocaleString()}`
+                    : ""}
+                </div>
+                {(infra.nativePush.configError || infra.nativePush.missingSecrets.length > 0) && (
+                  <div className="text-[10px] text-amber-400">
+                    {infra.nativePush.configError ??
+                      `Missing server secrets: ${infra.nativePush.missingSecrets.join(", ")}`}
+                  </div>
+                )}
+                {infra.nativePush.recentErrors.length > 0 && (
+                  <div className="text-[10px] text-destructive">
+                    Latest error: {infra.nativePush.recentErrors[0].tokenMasked} ({infra.nativePush.recentErrors[0].error})
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

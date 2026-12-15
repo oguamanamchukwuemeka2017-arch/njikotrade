@@ -10,9 +10,11 @@ export type PushPayload = {
 
 type SubscriptionRow = {
   id: string;
+  user_id?: string;
   endpoint: string;
   p256dh: string;
   auth: string;
+  user_agent?: string | null;
 };
 
 export function isPushConfigured(): boolean {
@@ -71,6 +73,10 @@ export type PushSendSummary = {
   skipped?: number;
   truncated?: boolean;
   configError?: string | null;
+  nativeSent?: number;
+  nativeFailed?: number;
+  nativePruned?: number;
+  suppressedWebCount?: number;
 };
 
 /**
@@ -152,24 +158,81 @@ export async function dispatchPushSubscriptions(
  * Only definitively expired/unsubscribed endpoints (404/410) are pruned.
  */
 export async function sendPushToUser(userId: string, payload: PushPayload) {
-  // Validate VAPID config before checking subscriptions so callers can
-  // classify configuration absence distinctly if needed.
-  vapid();
+  const {
+    dispatchFcmDevices,
+    getFcmServerReadiness,
+    listActiveNativePushDevicesForUsers,
+    selectPreferredPushChannels,
+  } = await import("@/lib/native-push.server");
+
+  const webPushConfigured = isPushConfigured();
+  const fcmReady = getFcmServerReadiness().fcmConfigured;
+  if (!webPushConfigured && !fcmReady) {
+    vapid(); // Preserve push_not_configured throw contract when neither push channel is ready.
+  }
 
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  const { data: subs } = await supabaseAdmin
-    .from("push_subscriptions")
-    .select("id, endpoint, p256dh, auth")
-    .eq("user_id", userId);
+  const [{ data: subs }, nativeDevices] = await Promise.all([
+    supabaseAdmin
+      .from("push_subscriptions")
+      .select("id, user_id, endpoint, p256dh, auth, user_agent")
+      .eq("user_id", userId),
+    listActiveNativePushDevicesForUsers([userId]),
+  ]);
 
-  return dispatchPushSubscriptions(
-    (subs ?? []) as SubscriptionRow[],
-    payload,
-    sendToSubscription,
-    async (dead) => {
-      await supabaseAdmin.from("push_subscriptions").delete().in("id", dead);
-    },
-  );
+  const { nativeTargets, webTargets, suppressedMobileWebCount } = selectPreferredPushChannels({
+    nativeDevices,
+    webSubscriptions: (subs ?? []) as SubscriptionRow[],
+  });
+
+  const [webSummary, nativeSummary] = await Promise.all([
+    webPushConfigured && webTargets.length > 0
+      ? dispatchPushSubscriptions(
+          webTargets,
+          payload,
+          sendToSubscription,
+          async (dead) => {
+            await supabaseAdmin.from("push_subscriptions").delete().in("id", dead);
+          },
+        )
+      : Promise.resolve<PushSendSummary>({
+          sent: 0,
+          failed: 0,
+          permanentFailed: 0,
+          transientFailed: 0,
+          authFailed: 0,
+          payloadRejected: 0,
+          gonePruned: 0,
+        }),
+    nativeTargets.length > 0
+      ? dispatchFcmDevices(nativeTargets, payload)
+      : Promise.resolve({
+          sent: 0,
+          failed: 0,
+          permanentFailed: 0,
+          transientFailed: 0,
+          authFailed: 0,
+          invalidatedTokens: 0,
+          skippedByPreference: 0,
+          configError: null,
+        }),
+  ]);
+
+  return {
+    sent: webSummary.sent + nativeSummary.sent,
+    failed: webSummary.failed + nativeSummary.failed,
+    permanentFailed: webSummary.permanentFailed + nativeSummary.permanentFailed,
+    transientFailed: webSummary.transientFailed + nativeSummary.transientFailed,
+    authFailed: webSummary.authFailed + nativeSummary.authFailed,
+    payloadRejected: webSummary.payloadRejected ?? 0,
+    gonePruned: webSummary.gonePruned + nativeSummary.invalidatedTokens,
+    nativeSent: nativeSummary.sent,
+    nativeFailed: nativeSummary.failed,
+    nativePruned: nativeSummary.invalidatedTokens,
+    suppressedWebCount: suppressedMobileWebCount,
+    configError:
+      webSummary.configError ?? (nativeSummary.configError && webTargets.length === 0 ? nativeSummary.configError : null),
+  };
 }
 
 export async function dispatchPushBatchWithCap(
@@ -252,7 +315,17 @@ export async function sendPushToUsersBatch(
   payload: PushPayload,
   opts?: { batchSize?: number; budgetMs?: number; maxSubscriptions?: number },
 ): Promise<PushSendSummary> {
-  if (!userIds.length || !isPushConfigured()) {
+  const {
+    dispatchFcmDevices,
+    getFcmServerReadiness,
+    listActiveNativePushDevicesForUsers,
+    selectPreferredPushChannels,
+  } = await import("@/lib/native-push.server");
+
+  const webPushConfigured = isPushConfigured();
+  const fcmReady = getFcmServerReadiness().fcmConfigured;
+
+  if (!userIds.length || (!webPushConfigured && !fcmReady)) {
     return {
       sent: 0,
       failed: 0,
@@ -264,7 +337,7 @@ export async function sendPushToUsersBatch(
       totalSubscriptions: 0,
       skipped: 0,
       truncated: false,
-      configError: isPushConfigured() ? null : "push_not_configured",
+      configError: webPushConfigured || fcmReady ? null : "push_not_configured",
     };
   }
 
@@ -274,20 +347,85 @@ export async function sendPushToUsersBatch(
     const chunk = userIds.slice(i, i + 100);
     const { data: subs } = await supabaseAdmin
       .from("push_subscriptions")
-      .select("id, endpoint, p256dh, auth")
+      .select("id, user_id, endpoint, p256dh, auth, user_agent")
       .in("user_id", chunk);
     if (subs?.length) {
       allSubs.push(...(subs as SubscriptionRow[]));
     }
   }
 
-  return dispatchPushBatchWithCap(
-    allSubs,
-    payload,
-    sendToSubscription,
-    async (deadIds) => {
-      await supabaseAdmin.from("push_subscriptions").delete().in("id", deadIds);
-    },
-    opts,
-  );
+  const nativeDevices = await listActiveNativePushDevicesForUsers(userIds);
+  const nativeByUser = new Map<string, typeof nativeDevices>();
+  for (const d of nativeDevices) {
+    const arr = nativeByUser.get(d.user_id) ?? [];
+    arr.push(d);
+    nativeByUser.set(d.user_id, arr);
+  }
+
+  const filteredWebSubs: SubscriptionRow[] = [];
+  let suppressedWebCount = 0;
+  for (const sub of allSubs) {
+    const userNatives = sub.user_id ? (nativeByUser.get(sub.user_id) ?? []) : [];
+    const dedup = selectPreferredPushChannels({
+      nativeDevices: userNatives,
+      webSubscriptions: [sub],
+    });
+    if (dedup.webTargets.length > 0) filteredWebSubs.push(sub);
+    else suppressedWebCount += dedup.suppressedMobileWebCount;
+  }
+
+  const [webSummary, nativeSummary] = await Promise.all([
+    webPushConfigured && filteredWebSubs.length > 0
+      ? dispatchPushBatchWithCap(
+          filteredWebSubs,
+          payload,
+          sendToSubscription,
+          async (deadIds) => {
+            await supabaseAdmin.from("push_subscriptions").delete().in("id", deadIds);
+          },
+          opts,
+        )
+      : Promise.resolve<PushSendSummary>({
+          sent: 0,
+          failed: 0,
+          permanentFailed: 0,
+          transientFailed: 0,
+          authFailed: 0,
+          payloadRejected: 0,
+          gonePruned: 0,
+          totalSubscriptions: 0,
+          skipped: 0,
+          truncated: false,
+        }),
+    fcmReady && nativeDevices.length > 0
+      ? dispatchFcmDevices(nativeDevices.slice(0, opts?.maxSubscriptions ?? 30), payload)
+      : Promise.resolve({
+          sent: 0,
+          failed: 0,
+          permanentFailed: 0,
+          transientFailed: 0,
+          authFailed: 0,
+          invalidatedTokens: 0,
+          skippedByPreference: 0,
+          configError: null,
+        }),
+  ]);
+
+  return {
+    sent: webSummary.sent + nativeSummary.sent,
+    failed: webSummary.failed + nativeSummary.failed,
+    permanentFailed: webSummary.permanentFailed + nativeSummary.permanentFailed,
+    transientFailed: webSummary.transientFailed + nativeSummary.transientFailed,
+    authFailed: webSummary.authFailed + nativeSummary.authFailed,
+    payloadRejected: webSummary.payloadRejected ?? 0,
+    gonePruned: webSummary.gonePruned + nativeSummary.invalidatedTokens,
+    totalSubscriptions: (webSummary.totalSubscriptions ?? 0) + nativeDevices.length,
+    skipped: (webSummary.skipped ?? 0) + nativeSummary.skippedByPreference,
+    truncated: webSummary.truncated,
+    nativeSent: nativeSummary.sent,
+    nativeFailed: nativeSummary.failed,
+    nativePruned: nativeSummary.invalidatedTokens,
+    suppressedWebCount,
+    configError: webSummary.configError ?? nativeSummary.configError,
+  };
 }

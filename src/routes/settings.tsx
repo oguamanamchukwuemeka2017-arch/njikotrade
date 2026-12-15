@@ -26,7 +26,12 @@ import {
   updateMyMarketingPreferences,
 } from "@/lib/marketing-preferences.functions";
 import { changeAdminPin, getAdminStepUpStatus, revokeAdminStepUp } from "@/lib/admin-security.functions";
-import { deactivateCurrentNativePushDevice } from "@/lib/native-push";
+import {
+  deactivateCurrentNativePushDevice,
+  getNativePushReadiness,
+  initializeNativePushListeners,
+  syncNativePushPreferences,
+} from "@/lib/native-push";
 import { purgeOfflineUserCaches } from "@/lib/offline-shell";
 
 export const Route = createFileRoute("/settings")({
@@ -110,6 +115,10 @@ function AutoRemindersRow() {
       toast.error("Couldn't save that setting");
       return;
     }
+    void syncNativePushPreferences({
+      notificationsEnabled: v,
+      marketingPushEnabled: Boolean((profile as any)?.marketing_push_opt_in) && !(profile as any)?.marketing_opt_out,
+    });
     qc.invalidateQueries({ queryKey: ["profile", "me"] });
   };
   return (
@@ -140,6 +149,10 @@ function CommunityOutcomeRemindersRow() {
       toast.error("Couldn't save that setting");
       return;
     }
+    void syncNativePushPreferences({
+      notificationsEnabled: v,
+      marketingPushEnabled: Boolean((profile as any)?.marketing_push_opt_in) && !(profile as any)?.marketing_opt_out,
+    });
     qc.invalidateQueries({ queryKey: ["profile", "me"] });
   };
   return (
@@ -170,6 +183,10 @@ function SubscriptionNotificationsRow() {
       toast.error("Couldn't save that setting");
       return;
     }
+    void syncNativePushPreferences({
+      notificationsEnabled: v,
+      marketingPushEnabled: Boolean((profile as any)?.marketing_push_opt_in) && !(profile as any)?.marketing_opt_out,
+    });
     qc.invalidateQueries({ queryKey: ["profile", "me"] });
   };
   return (
@@ -200,7 +217,81 @@ function PushRow() {
     refreshHealth,
   } = usePushNotifications(Boolean(session), autoScanReminders);
   const [env, setEnv] = useState({ supported: false, iosNeedsInstall: false });
-  useEffect(() => setEnv(pushEnvironment()), []);
+  const [nativeInfo, setNativeInfo] = useState(() => getNativePushReadiness());
+  const [nativeBusy, setNativeBusy] = useState(false);
+  useEffect(() => {
+    setEnv(pushEnvironment());
+    setNativeInfo(getNativePushReadiness());
+  }, []);
+
+  if (nativeInfo.isNativePlatform) {
+    return (
+      <>
+        <Row
+          label="Android push notifications (FCM)"
+          hint={
+            !session
+              ? "Sign in to register this Android device for alerts"
+              : !autoScanReminders
+                ? "Paused — scan reminder alerts are turned off below"
+                : "Native Firebase Cloud Messaging delivers Check Back, Setup Expiry, Community & Subscription alerts even when NjikoTrade is closed."
+          }
+          right={
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 rounded-full text-[11px]"
+              disabled={!session || nativeBusy || !autoScanReminders}
+              onClick={async () => {
+                if (!session?.user?.id) return;
+                setNativeBusy(true);
+                try {
+                  const res = await initializeNativePushListeners({
+                    userId: session.user.id,
+                    requestIfPrompt: true,
+                  });
+                  await syncNativePushPreferences({
+                    notificationsEnabled: autoScanReminders,
+                    marketingPushEnabled:
+                      Boolean((profile as any)?.marketing_push_opt_in) && !(profile as any)?.marketing_opt_out,
+                  });
+                  if (res.active) {
+                    toast.success("Native Android notifications active");
+                  } else {
+                    toast.error(res.reason || "Could not enable Android notifications");
+                  }
+                } finally {
+                  setNativeBusy(false);
+                }
+              }}
+            >
+              {nativeBusy ? "Activating…" : "Enable / Refresh"}
+            </Button>
+          }
+        />
+        {session && autoScanReminders && (
+          <div className="px-4 py-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 rounded-full text-[11px]"
+              disabled={nativeBusy}
+              onClick={() =>
+                sendTestPush({ data: undefined })
+                  .then((r) => {
+                    if (r.sent > 0) toast.success(`Test sent to ${r.sent} device(s)`);
+                    else toast.error(r.configError || "No active native/web push token registered yet");
+                  })
+                  .catch(() => toast.error("Could not send test notification"))
+              }
+            >
+              Send test notification
+            </Button>
+          </div>
+        )}
+      </>
+    );
+  }
 
   const hint = env.iosNeedsInstall
     ? "iPhone: tap Share → Add to Home Screen, then open the app icon"
@@ -410,6 +501,12 @@ function MarketingChannelPreferencesRow() {
     setBusy(true);
     try {
       await updateMyMarketingPreferences({ data: patch });
+      if (typeof patch.pushOptIn === "boolean" || patch.unsubscribeAll) {
+        await syncNativePushPreferences({
+          notificationsEnabled: true,
+          marketingPushEnabled: patch.unsubscribeAll ? false : Boolean(patch.pushOptIn),
+        });
+      }
       await qc.invalidateQueries({ queryKey: ["my-marketing-preferences"] });
       toast.success(
         patch.unsubscribeAll
