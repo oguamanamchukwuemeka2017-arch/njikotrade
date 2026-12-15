@@ -7,7 +7,9 @@ import {
   Brain,
   Coins,
   GraduationCap,
+  Link2,
   Lock,
+  Mail,
   Menu,
   PieChart,
   Server,
@@ -26,8 +28,10 @@ export const ADMIN_SECTIONS = [
   { id: "community", label: "Community", description: "Trades, unresolved & links", icon: Share2 },
   { id: "academy", label: "Academy", description: "YouTube training library", icon: GraduationCap },
   { id: "monetization", label: "Monetization", description: "Scan gate & ad networks", icon: Coins },
+  { id: "engagement", label: "Engagement", description: "Reactivation campaigns & deliveries", icon: Mail },
+  { id: "referrals", label: "Referrals & Affiliates", description: "Referral tracking & affiliate foundation", icon: Link2 },
   { id: "integrations", label: "Integrations", description: "Payments, Gemini & data feed", icon: Server },
-  { id: "system-health", label: "System Health", description: "Chart upload storage footprint", icon: Activity },
+  { id: "system-health", label: "System Health", description: "Services, scanner & storage footprint", icon: Activity },
   { id: "security", label: "Security & Settings", description: "Admin grants & Admin PIN info", icon: Lock },
 ] as const;
 

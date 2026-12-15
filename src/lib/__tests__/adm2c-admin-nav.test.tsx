@@ -309,7 +309,7 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
     });
   });
 
-  it("defines the exact 11 grouped Admin sections in order", () => {
+  it("defines the exact 13 grouped Admin sections in order", () => {
     expect(ADMIN_SECTIONS.map((s) => s.label)).toEqual([
       "Overview",
       "Customers",
@@ -319,6 +319,8 @@ describe("ADM-2C — Responsive Admin Navigation & Section Placement", () => {
       "Community",
       "Academy",
       "Monetization",
+      "Engagement",
+      "Referrals & Affiliates",
       "Integrations",
       "System Health",
       "Security & Settings",

@@ -6,8 +6,16 @@ import { OnboardingFunnelCard } from "@/components/admin/OnboardingFunnelCard";
 import { MinStopCard } from "@/components/admin/MinStopCard";
 import { UnresolvedTradesCard } from "@/components/admin/UnresolvedTradesCard";
 import { AdminNavShell, ADMIN_SECTIONS, type AdminSectionId } from "@/components/admin/AdminNavShell";
+import { AdminCardErrorBoundary, AdminSubNav } from "@/components/admin/AdminUiShared";
 import { SecuritySettingsSection } from "@/components/admin/SecuritySettingsSection";
 import { IntegrationsSection } from "@/components/admin/IntegrationsSection";
+import { FinanceCenterSection } from "@/components/admin/FinanceCenterSection";
+import { AdsAnalyticsSection } from "@/components/admin/AdsAnalyticsSection";
+import { RetentionCenterSection } from "@/components/admin/RetentionCenterSection";
+import { CommunityRoiIntegrityCard } from "@/components/admin/CommunityRoiIntegrityCard";
+import { SystemHealthCenterSection } from "@/components/admin/SystemHealthCenterSection";
+import { EngagementCenterSection } from "@/components/admin/EngagementCenterSection";
+import { ReferralAffiliateSection } from "@/components/admin/ReferralAffiliateSection";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -100,51 +108,232 @@ function Admin() {
   );
 }
 
+function CustomersSection() {
+  const [subTab, setSubTab] = useState<"users" | "retention">("users");
+  return (
+    <div className="space-y-4">
+      <AdminSubNav
+        ariaLabel="Customers sub-navigation"
+        activeId={subTab}
+        onSelect={setSubTab}
+        items={[
+          { id: "users", label: "Users" },
+          { id: "retention", label: "Retention & Segments" },
+        ]}
+      />
+      {subTab === "users" && (
+        <AdminCardErrorBoundary title="Users">
+          <UsersTab showMakeAdmin={false} />
+        </AdminCardErrorBoundary>
+      )}
+      {subTab === "retention" && (
+        <AdminCardErrorBoundary title="Retention & Segments">
+          <RetentionCenterSection />
+        </AdminCardErrorBoundary>
+      )}
+    </div>
+  );
+}
+
+function FinanceSection() {
+  const [subTab, setSubTab] = useState<"settings" | "ledger">("settings");
+  return (
+    <div className="space-y-4">
+      <AdminSubNav
+        ariaLabel="Finance sub-navigation"
+        activeId={subTab}
+        onSelect={setSubTab}
+        items={[
+          { id: "settings", label: "Settings & Payouts" },
+          { id: "ledger", label: "Overview & Ledger" },
+        ]}
+      />
+      {subTab === "settings" && (
+        <div className="space-y-4">
+          <AdminCardErrorBoundary title="Payment Methods">
+            <PaymentMethodsCard />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Creator Revenue Share">
+            <CreatorRevenueShareCard />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Payouts">
+            <PayoutsCard />
+          </AdminCardErrorBoundary>
+        </div>
+      )}
+      {subTab === "ledger" && (
+        <AdminCardErrorBoundary title="Finance Overview & Ledger">
+          <FinanceCenterSection />
+        </AdminCardErrorBoundary>
+      )}
+    </div>
+  );
+}
+
+function GrowthSection() {
+  const [subTab, setSubTab] = useState<"funnels" | "ads">("funnels");
+  return (
+    <div className="space-y-4">
+      <AdminSubNav
+        ariaLabel="Growth & Analytics sub-navigation"
+        activeId={subTab}
+        onSelect={setSubTab}
+        items={[
+          { id: "funnels", label: "Funnels" },
+          { id: "ads", label: "Ads & Attribution" },
+        ]}
+      />
+      {subTab === "funnels" && (
+        <div className="space-y-4">
+          <AdminCardErrorBoundary title="Drop-off Funnel">
+            <DropoffFunnelCard />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Onboarding Funnel">
+            <OnboardingFunnelCard />
+          </AdminCardErrorBoundary>
+        </div>
+      )}
+      {subTab === "ads" && (
+        <AdminCardErrorBoundary title="Ads & Attribution">
+          <AdsAnalyticsSection />
+        </AdminCardErrorBoundary>
+      )}
+    </div>
+  );
+}
+
+function CommunitySection() {
+  const [subTab, setSubTab] = useState<"moderation" | "roi">("moderation");
+  return (
+    <div className="space-y-4">
+      <AdminSubNav
+        ariaLabel="Community sub-navigation"
+        activeId={subTab}
+        onSelect={setSubTab}
+        items={[
+          { id: "moderation", label: "Moderation & Links" },
+          { id: "roi", label: "ROI Integrity" },
+        ]}
+      />
+      {subTab === "moderation" && (
+        <div className="space-y-4">
+          <AdminCardErrorBoundary title="Trades">
+            <TradesTab />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Unresolved Trades">
+            <UnresolvedTradesCard />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Community Links">
+            <CommunityLinksCard />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Follow & Earn Links">
+            <div className="space-y-2">
+              <div className="px-1 text-xs font-bold uppercase tracking-widest text-muted-foreground">
+                Follow &amp; Earn links
+              </div>
+              <SocialLinksCard />
+            </div>
+          </AdminCardErrorBoundary>
+        </div>
+      )}
+      {subTab === "roi" && (
+        <AdminCardErrorBoundary title="Community ROI Integrity">
+          <CommunityRoiIntegrityCard />
+        </AdminCardErrorBoundary>
+      )}
+    </div>
+  );
+}
+
+function SystemHealthSection() {
+  const [subTab, setSubTab] = useState<"storage" | "services">("storage");
+  return (
+    <div className="space-y-4">
+      <AdminSubNav
+        ariaLabel="System Health sub-navigation"
+        activeId={subTab}
+        onSelect={setSubTab}
+        items={[
+          { id: "storage", label: "Storage" },
+          { id: "services", label: "Services & Scanner" },
+        ]}
+      />
+      {subTab === "storage" && (
+        <AdminCardErrorBoundary title="Chart Storage">
+          <StorageUsageCard />
+        </AdminCardErrorBoundary>
+      )}
+      {subTab === "services" && (
+        <AdminCardErrorBoundary title="System Health Center">
+          <SystemHealthCenterSection />
+        </AdminCardErrorBoundary>
+      )}
+    </div>
+  );
+}
+
 export function AdminSectionContent({ section }: { section: AdminSectionId }) {
   return (
     <>
-      {section === "overview" && <Metrics />}
-      {section === "customers" && <UsersTab showMakeAdmin={false} />}
-      {section === "finance" && (
-        <div className="space-y-4">
-          <PaymentMethodsCard />
-          <CreatorRevenueShareCard />
-          <PayoutsCard />
-        </div>
+      {section === "overview" && (
+        <AdminCardErrorBoundary title="Overview">
+          <Metrics />
+        </AdminCardErrorBoundary>
       )}
-      {section === "growth" && (
-        <div className="space-y-4">
-          <DropoffFunnelCard />
-          <OnboardingFunnelCard />
-        </div>
-      )}
+      {section === "customers" && <CustomersSection />}
+      {section === "finance" && <FinanceSection />}
+      {section === "growth" && <GrowthSection />}
       {section === "ai-trading" && (
         <div className="space-y-4">
-          <ScanStatsPanel />
-          <ScanAuditPanel />
-          <MinStopCard />
-          <FieldMapCard />
-          <AiTab />
+          <AdminCardErrorBoundary title="Scan Stats">
+            <ScanStatsPanel />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Scan Audit">
+            <ScanAuditPanel />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Minimum Stop">
+            <MinStopCard />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Field Map">
+            <FieldMapCard />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="AI Prompts">
+            <AiTab />
+          </AdminCardErrorBoundary>
         </div>
       )}
-      {section === "community" && (
-        <div className="space-y-4">
-          <TradesTab />
-          <UnresolvedTradesCard />
-          <CommunityLinksCard />
-          <div className="space-y-2">
-            <div className="px-1 text-xs font-bold uppercase tracking-widest text-muted-foreground">
-              Follow &amp; Earn links
-            </div>
-            <SocialLinksCard />
-          </div>
-        </div>
+      {section === "community" && <CommunitySection />}
+      {section === "academy" && (
+        <AdminCardErrorBoundary title="Academy">
+          <VideoLibraryCard />
+        </AdminCardErrorBoundary>
       )}
-      {section === "academy" && <VideoLibraryCard />}
-      {section === "monetization" && <MonetizationCard />}
-      {section === "integrations" && <IntegrationsSection />}
-      {section === "system-health" && <StorageUsageCard />}
-      {section === "security" && <SecuritySettingsSection />}
+      {section === "monetization" && (
+        <AdminCardErrorBoundary title="Monetization">
+          <MonetizationCard />
+        </AdminCardErrorBoundary>
+      )}
+      {section === "engagement" && (
+        <AdminCardErrorBoundary title="Engagement">
+          <EngagementCenterSection />
+        </AdminCardErrorBoundary>
+      )}
+      {section === "referrals" && (
+        <AdminCardErrorBoundary title="Referrals & Affiliates">
+          <ReferralAffiliateSection />
+        </AdminCardErrorBoundary>
+      )}
+      {section === "integrations" && (
+        <AdminCardErrorBoundary title="Integrations">
+          <IntegrationsSection />
+        </AdminCardErrorBoundary>
+      )}
+      {section === "system-health" && <SystemHealthSection />}
+      {section === "security" && (
+        <AdminCardErrorBoundary title="Security & Settings">
+          <SecuritySettingsSection />
+        </AdminCardErrorBoundary>
+      )}
     </>
   );
 }

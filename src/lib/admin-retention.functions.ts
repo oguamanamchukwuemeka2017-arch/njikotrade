@@ -1,0 +1,254 @@
+import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+
+export type {
+  ActivityMetrics,
+  AdminCampaignDeliveryRow,
+  AdminCampaignRow,
+  AffiliateCommissionRow,
+  AffiliateProfileRow,
+  CampaignChannel,
+  CampaignKind,
+  CampaignStatus,
+  CampaignTemplateDef,
+  CohortRow,
+  ReferralLedgerItem,
+  ReferralProgramSettingsRow,
+  RetentionAndChurnMetrics,
+  RetentionOverviewResult,
+  RetentionSegmentKey,
+  SegmentPreviewUser,
+  SegmentSummary,
+} from "@/lib/admin-retention.server";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function getAuthSessionId(claims: unknown): string | null {
+  return ((claims as any)?.session_id as string | undefined) ?? null;
+}
+
+const StepUpInputSchema = z.object({
+  stepUpToken: z.string().max(256).optional(),
+});
+
+const SegmentKeySchema = z.enum([
+  "newly_registered",
+  "never_scanned",
+  "unused_free_scans",
+  "partial_free_scans",
+  "completed_free_scans",
+  "never_purchased",
+  "active_subscribers",
+  "expiring_subscribers",
+  "expired_subscribers",
+  "former_paying",
+  "repeat_buyers",
+  "inactive_7d",
+  "inactive_14d",
+  "inactive_30d",
+  "inactive_60d",
+  "active_community",
+]);
+
+const SegmentPreviewSchema = StepUpInputSchema.extend({
+  segmentKey: SegmentKeySchema,
+  page: z.number().int().min(1).max(1000).optional(),
+  pageSize: z.number().int().min(1).max(50).optional(),
+});
+
+const SaveCampaignSchema = StepUpInputSchema.extend({
+  id: z.string().uuid().optional(),
+  kind: z.enum(["reactivation", "engagement"]),
+  templateKey: z.string().min(1).max(100),
+  name: z.string().min(1).max(160),
+  channel: z.enum(["email", "push", "in_app"]),
+  segmentKey: SegmentKeySchema,
+  subject: z.string().max(240).nullable().optional(),
+  body: z.string().min(1).max(5000),
+  status: z.enum(["draft", "paused", "cancelled"]),
+  isTransactional: z.boolean(),
+  testMode: z.literal(true).optional(),
+  scheduledFor: z.string().max(64).nullable().optional(),
+  frequencyCapHours: z.number().int().min(0).max(720),
+  quietHoursStart: z.number().int().min(0).max(23),
+  quietHoursEnd: z.number().int().min(0).max(23),
+});
+
+const PreviewAudienceSchema = StepUpInputSchema.extend({
+  campaignId: z.string().uuid().optional(),
+  segmentKey: SegmentKeySchema,
+  channel: z.enum(["email", "push", "in_app"]),
+  isTransactional: z.boolean(),
+  frequencyCapHours: z.number().int().min(0).max(720),
+  quietHoursStart: z.number().int().min(0).max(23),
+  quietHoursEnd: z.number().int().min(0).max(23),
+});
+
+const CampaignIdSchema = StepUpInputSchema.extend({
+  campaignId: z.string().uuid(),
+});
+
+const ReferralOverviewSchema = StepUpInputSchema.extend({
+  page: z.number().int().min(1).max(1000).optional(),
+  pageSize: z.number().int().min(1).max(50).optional(),
+});
+
+const SaveReferralSettingsSchema = StepUpInputSchema.extend({
+  proposedAffiliateCommissionPct: z.number().min(0).max(50),
+  affiliateRulesActive: z.literal(false),
+});
+
+const SaveAffiliateProfileSchema = StepUpInputSchema.extend({
+  affiliateCode: z.string().min(2).max(40),
+  displayName: z.string().min(1).max(120),
+  status: z.enum(["draft", "active", "paused"]),
+  proposedCommissionPct: z.number().min(0).max(50),
+  commissionActive: z.literal(false).optional(),
+  notes: z.string().max(500).nullable().optional(),
+});
+
+const ReviewCommissionSchema = StepUpInputSchema.extend({
+  commissionId: z.string().uuid(),
+  status: z.enum(["approved", "rejected", "void"]),
+  reviewNote: z.string().max(500).nullable().optional(),
+});
+
+// ---------------------------------------------------------------------------
+// Workstream C: Retention Center
+// ---------------------------------------------------------------------------
+
+export const getRetentionOverview = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => StepUpInputSchema.parse(d ?? {}))
+  .handler(async ({ data, context }) => {
+    const { getRetentionOverviewServer } = await import("@/lib/admin-retention.server");
+    return getRetentionOverviewServer(context.userId, {
+      stepUpToken: data.stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const getRetentionSegmentPreview = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => SegmentPreviewSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { getRetentionSegmentPreviewServer } = await import("@/lib/admin-retention.server");
+    return getRetentionSegmentPreviewServer(
+      context.userId,
+      { segmentKey: data.segmentKey, page: data.page, pageSize: data.pageSize },
+      { stepUpToken: data.stepUpToken, authSessionId: getAuthSessionId(context.claims) },
+    );
+  });
+
+// ---------------------------------------------------------------------------
+// Workstream G & H: Reactivation & Engagement Center
+// ---------------------------------------------------------------------------
+
+export const listCampaignsAdmin = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => StepUpInputSchema.parse(d ?? {}))
+  .handler(async ({ data, context }) => {
+    const { listCampaignsAdminServer } = await import("@/lib/admin-retention.server");
+    return listCampaignsAdminServer(context.userId, {
+      stepUpToken: data.stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const saveCampaignDraft = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => SaveCampaignSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { saveCampaignDraftServer } = await import("@/lib/admin-retention.server");
+    const { stepUpToken, ...payload } = data;
+    return saveCampaignDraftServer(context.userId, payload, {
+      stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const previewCampaignAudience = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => PreviewAudienceSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { previewCampaignAudienceServer } = await import("@/lib/admin-retention.server");
+    const { stepUpToken, ...payload } = data;
+    return previewCampaignAudienceServer(context.userId, payload, {
+      stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const simulateTestDelivery = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => CampaignIdSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { simulateTestDeliveryServer } = await import("@/lib/admin-retention.server");
+    return simulateTestDeliveryServer(context.userId, data.campaignId, {
+      stepUpToken: data.stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const cancelCampaignAdmin = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => CampaignIdSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { cancelCampaignAdminServer } = await import("@/lib/admin-retention.server");
+    return cancelCampaignAdminServer(context.userId, data.campaignId, {
+      stepUpToken: data.stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+// ---------------------------------------------------------------------------
+// Workstream I: Referral & Affiliate Center
+// ---------------------------------------------------------------------------
+
+export const getReferralAffiliateOverview = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => ReferralOverviewSchema.parse(d ?? {}))
+  .handler(async ({ data, context }) => {
+    const { getReferralAffiliateOverviewServer } = await import("@/lib/admin-retention.server");
+    return getReferralAffiliateOverviewServer(
+      context.userId,
+      { page: data.page, pageSize: data.pageSize },
+      { stepUpToken: data.stepUpToken, authSessionId: getAuthSessionId(context.claims) },
+    );
+  });
+
+export const saveReferralProgramSettings = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => SaveReferralSettingsSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { saveReferralProgramSettingsServer } = await import("@/lib/admin-retention.server");
+    const { stepUpToken, ...payload } = data;
+    return saveReferralProgramSettingsServer(context.userId, payload, {
+      stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const saveAffiliateProfile = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => SaveAffiliateProfileSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { saveAffiliateProfileServer } = await import("@/lib/admin-retention.server");
+    const { stepUpToken, ...payload } = data;
+    return saveAffiliateProfileServer(context.userId, payload, {
+      stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const reviewAffiliateCommission = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => ReviewCommissionSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { reviewAffiliateCommissionServer } = await import("@/lib/admin-retention.server");
+    const { stepUpToken, ...payload } = data;
+    return reviewAffiliateCommissionServer(context.userId, payload, {
+      stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
