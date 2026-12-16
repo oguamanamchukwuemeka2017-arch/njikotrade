@@ -35,8 +35,8 @@ import {
 import { changeAdminPin, getAdminStepUpStatus, revokeAdminStepUp } from "@/lib/admin-security.functions";
 import {
   deactivateCurrentNativePushDevice,
+  enableNativePushFromSettings,
   getNativePushReadiness,
-  initializeNativePushListeners,
   syncNativePushPreferences,
 } from "@/lib/native-push";
 import { purgeOfflineUserCaches } from "@/lib/offline-shell";
@@ -226,6 +226,10 @@ function PushRow() {
   const [env, setEnv] = useState({ supported: false, iosNeedsInstall: false });
   const [nativeInfo, setNativeInfo] = useState(() => getNativePushReadiness());
   const [nativeBusy, setNativeBusy] = useState(false);
+  const [nativeStatus, setNativeStatus] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
   useEffect(() => {
     setEnv(pushEnvironment());
     setNativeInfo(getNativePushReadiness());
@@ -250,23 +254,32 @@ function PushRow() {
               className="h-8 rounded-full text-[11px]"
               disabled={!session || nativeBusy || !autoScanReminders}
               onClick={async () => {
-                if (!session?.user?.id) return;
+                if (!session?.user?.id || nativeBusy) return;
                 setNativeBusy(true);
+                setNativeStatus(null);
                 try {
-                  const res = await initializeNativePushListeners({
+                  const outcome = await enableNativePushFromSettings({
                     userId: session.user.id,
-                    requestIfPrompt: true,
-                  });
-                  await syncNativePushPreferences({
                     notificationsEnabled: autoScanReminders,
                     marketingPushEnabled:
                       Boolean((profile as any)?.marketing_push_opt_in) && !(profile as any)?.marketing_opt_out,
                   });
-                  if (res.active) {
-                    toast.success("Native Android notifications active");
+                  setNativeStatus({
+                    kind: outcome.ok ? "success" : "error",
+                    message: outcome.message,
+                  });
+                  if (outcome.ok) {
+                    toast.success(outcome.message);
                   } else {
-                    toast.error(res.reason || "Could not enable Android notifications");
+                    toast.error(outcome.message);
                   }
+                } catch (err) {
+                  const msg =
+                    err instanceof Error && err.message
+                      ? err.message
+                      : "Could not enable Android notifications";
+                  setNativeStatus({ kind: "error", message: msg });
+                  toast.error(msg);
                 } finally {
                   setNativeBusy(false);
                 }
@@ -276,6 +289,16 @@ function PushRow() {
             </Button>
           }
         />
+        {nativeStatus && (
+          <p
+            role="status"
+            className={`px-4 pb-1 text-[11px] ${
+              nativeStatus.kind === "success" ? "text-emerald-400" : "text-destructive"
+            }`}
+          >
+            {nativeStatus.message}
+          </p>
+        )}
         {session && autoScanReminders && (
           <div className="px-4 py-2">
             <Button

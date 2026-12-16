@@ -8,7 +8,7 @@ import {
   HeadContent,
   Scripts,
 } from "@tanstack/react-router";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { toast } from "sonner";
 import {
   captureAuthCallbackFlowFromLocation,
@@ -159,10 +159,14 @@ function AcquisitionAttributionTracker() {
 function NativePushLifecycleManager() {
   const session = useSession();
   const router = useRouter();
+  const routerRef = useRef(router);
+  routerRef.current = router;
   const uid = session?.user?.id ?? null;
+  const hadSessionRef = useRef(false);
 
   useEffect(() => {
     if (!uid) return;
+    hadSessionRef.current = true;
     let cleanupFn = () => {};
     let cancelled = false;
 
@@ -170,7 +174,7 @@ function NativePushLifecycleManager() {
       userId: uid,
       requestIfPrompt: true,
       onNavigate: (to) => {
-        void router.navigate({ to: to as never });
+        void routerRef.current.navigate({ to: to as never });
       },
       onForegroundMessage: (msg) => {
         toast(msg.title, {
@@ -179,11 +183,14 @@ function NativePushLifecycleManager() {
             ? {
                 label: "Open",
                 onClick: () => {
-                  void router.navigate({ to: msg.url as never });
+                  void routerRef.current.navigate({ to: msg.url as never });
                 },
               }
             : undefined,
         });
+      },
+      onError: (reason) => {
+        console.warn("[native-push]", reason);
       },
     }).then((res) => {
       if (cancelled) {
@@ -197,11 +204,12 @@ function NativePushLifecycleManager() {
       cancelled = true;
       cleanupFn();
     };
-  }, [uid, router]);
+  }, [uid]);
 
-  // Ensure token cleanup runs if a user explicitly logs out and session clears.
+  // Ensure token cleanup runs if a signed-in user logs out and session clears.
   useEffect(() => {
-    if (uid) return;
+    if (uid || !hadSessionRef.current) return;
+    hadSessionRef.current = false;
     void deactivateCurrentNativePushDevice();
   }, [uid]);
 

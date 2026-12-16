@@ -12,10 +12,10 @@ import { supabaseAdmin } from "@/integrations/supabase/client.server";
 export type NativePushPlatform = "android" | "ios" | "web";
 
 export type AndroidNotificationChannelId =
-  | "njikotrade_alerts"
-  | "njikotrade_reminders"
-  | "njikotrade_billing"
-  | "njikotrade_marketing";
+  | "njikotrade_alerts_v2"
+  | "njikotrade_reminders_v2"
+  | "njikotrade_billing_v2"
+  | "njikotrade_marketing_v2";
 
 export interface FcmReadinessStatus {
   fcmConfigured: boolean;
@@ -57,6 +57,45 @@ export interface FcmSendPayload {
   url?: string;
   tag?: string;
   requireInteraction?: boolean;
+  /** When true (or tagged as private/dm/chat), replaces lock-screen body with generic copy. */
+  isPrivateMessage?: boolean;
+}
+
+/**
+ * Prevents exposing private direct/chat message bodies on device lock screens
+ * by substituting generic notification copy while preserving safe deep-link routing.
+ */
+export function redactPrivatePushPayload(payload: FcmSendPayload): {
+  title: string;
+  body: string;
+  url: string;
+  tag?: string;
+} {
+  const tagLower = (payload.tag ?? "").toLowerCase();
+  const urlLower = (payload.url ?? "").toLowerCase();
+  const isPrivate =
+    payload.isPrivateMessage === true ||
+    tagLower.startsWith("dm-") ||
+    tagLower.startsWith("private-") ||
+    tagLower.startsWith("chat-") ||
+    urlLower.startsWith("/messages") ||
+    urlLower.startsWith("/chat");
+
+  if (!isPrivate) {
+    return {
+      title: payload.title,
+      body: payload.body,
+      url: payload.url || "/",
+      tag: payload.tag,
+    };
+  }
+
+  return {
+    title: "NjikoTrade",
+    body: "You have a new private message. Open NjikoTrade to view.",
+    url: payload.url || "/notifications",
+    tag: payload.tag,
+  };
 }
 
 export interface NativeDispatchSummary {
@@ -250,15 +289,15 @@ export function resolveAndroidNotificationChannel(payload: FcmSendPayload): Andr
   const tag = (payload.tag ?? "").toLowerCase();
   const url = (payload.url ?? "").toLowerCase();
   if (tag.startsWith("sub-") || url.includes("subscription") || url.includes("/wallet")) {
-    return "njikotrade_billing";
+    return "njikotrade_billing_v2";
   }
   if (tag.includes("community") || tag.includes("outcome")) {
-    return "njikotrade_reminders";
+    return "njikotrade_reminders_v2";
   }
   if (tag.startsWith("marketing") || tag.startsWith("campaign")) {
-    return "njikotrade_marketing";
+    return "njikotrade_marketing_v2";
   }
-  return "njikotrade_alerts";
+  return "njikotrade_alerts_v2";
 }
 
 export function buildFcmV1Message(input: {
@@ -266,16 +305,17 @@ export function buildFcmV1Message(input: {
   payload: FcmSendPayload;
   channelId?: AndroidNotificationChannelId;
 }): Record<string, unknown> {
+  const safePayload = redactPrivatePushPayload(input.payload);
   const channelId = input.channelId ?? resolveAndroidNotificationChannel(input.payload);
-  const safeUrl = input.payload.url || "/";
-  const safeTag = input.payload.tag || channelId;
+  const safeUrl = safePayload.url || "/";
+  const safeTag = safePayload.tag || channelId;
 
   return {
     message: {
       token: input.token,
       notification: {
-        title: input.payload.title,
-        body: input.payload.body,
+        title: safePayload.title,
+        body: safePayload.body,
       },
       data: {
         url: safeUrl,
@@ -283,7 +323,7 @@ export function buildFcmV1Message(input: {
         channelId,
       },
       android: {
-        priority: channelId === "njikotrade_marketing" ? "NORMAL" : "HIGH",
+        priority: channelId === "njikotrade_marketing_v2" ? "NORMAL" : "HIGH",
         notification: {
           channel_id: channelId,
           sound: "default",
@@ -367,7 +407,7 @@ export async function dispatchFcmDevices(
     }) => Promise<void>;
   },
 ): Promise<NativeDispatchSummary> {
-  const isMarketing = resolveAndroidNotificationChannel(payload) === "njikotrade_marketing";
+  const isMarketing = resolveAndroidNotificationChannel(payload) === "njikotrade_marketing_v2";
   const eligibleDevices: NativePushDeviceRow[] = [];
   let skippedByPreference = 0;
 
@@ -542,97 +582,126 @@ export async function dispatchFcmDevices(
 
 export async function listActiveNativePushDevicesForUsers(
   userIds: readonly string[],
+  deps?: {
+    rpcFn?: (
+      fn: string,
+      params: Record<string, unknown>,
+    ) => Promise<{ data: unknown; error: { message: string } | null }>;
+  },
 ): Promise<NativePushDeviceRow[]> {
   if (!userIds.length) return [];
+  const callRpc =
+    deps?.rpcFn ??
+    (async (fn: string, params: Record<string, unknown>) =>
+      (supabaseAdmin as any).rpc(fn, params));
   const rows: NativePushDeviceRow[] = [];
   for (let i = 0; i < userIds.length; i += 100) {
     const chunk = userIds.slice(i, i + 100);
-    const { data, error } = await (supabaseAdmin as any)
-      .from("native_push_devices")
-      .select("*")
-      .in("user_id", chunk)
-      .eq("is_active", true);
-    if (!error && data?.length) {
+    const { data, error } = await callRpc("list_active_native_push_devices_for_users_fenced", {
+      p_user_ids: chunk,
+    });
+    if (!error && Array.isArray(data) && data.length) {
       rows.push(...(data as NativePushDeviceRow[]));
     }
   }
   return rows;
 }
 
-export async function registerNativePushDeviceServer(input: {
-  userId: string;
-  platform: NativePushPlatform;
-  deviceId: string;
-  fcmToken: string;
-  appVersion?: string | null;
-}): Promise<{ ok: true; deviceId: string }> {
-  const nowIso = new Date().toISOString();
+export async function registerNativePushDeviceServer(
+  input: {
+    userId: string;
+    sessionId: string;
+    platform: NativePushPlatform;
+    deviceId: string;
+    fcmToken: string;
+    appVersion?: string | null;
+    attemptSeq?: number;
+  },
+  deps?: {
+    rpcFn?: (
+      fn: string,
+      params: Record<string, unknown>,
+    ) => Promise<{ data: unknown; error: { message: string } | null }>;
+  },
+): Promise<{ ok: true; deviceId: string; sessionId?: string; registrationSeq?: number }> {
   const cleanToken = input.fcmToken.trim();
   const cleanDevice = input.deviceId.trim();
+  const callRpc =
+    deps?.rpcFn ??
+    (async (fn: string, params: Record<string, unknown>) =>
+      (supabaseAdmin as any).rpc(fn, params));
 
-  // Deactivate any stale user binding holding the same active FCM token (token rotation / account switch).
-  await (supabaseAdmin as any)
-    .from("native_push_devices")
-    .update({
-      is_active: false,
-      invalidated_reason: "token_reassigned",
-      updated_at: nowIso,
-    })
-    .eq("fcm_token", cleanToken)
-    .neq("user_id", input.userId);
+  const { data, error } = await callRpc("register_native_push_device_fenced", {
+    p_user_id: input.userId,
+    p_session_id: input.sessionId,
+    p_platform: input.platform,
+    p_device_id: cleanDevice,
+    p_fcm_token: cleanToken,
+    p_app_version: input.appVersion?.trim() || null,
+    p_attempt_seq: Math.max(1, Math.trunc(input.attemptSeq ?? 1)),
+  });
 
-  const { data: profilePrefs } = await (supabaseAdmin as any)
-    .from("profiles")
-    .select("auto_scan_reminders,marketing_push_opt_in,marketing_opt_out")
-    .eq("id", input.userId)
-    .maybeSingle();
-
-  const notificationsEnabled = profilePrefs?.auto_scan_reminders !== false;
-  const marketingPushEnabled =
-    Boolean(profilePrefs?.marketing_push_opt_in) && !profilePrefs?.marketing_opt_out;
-
-  const { error } = await (supabaseAdmin as any)
-    .from("native_push_devices")
-    .upsert(
-      {
-        user_id: input.userId,
-        platform: input.platform,
-        device_id: cleanDevice,
-        fcm_token: cleanToken,
-        app_version: input.appVersion?.trim() || null,
-        notifications_enabled: notificationsEnabled,
-        marketing_push_enabled: marketingPushEnabled,
-        is_active: true,
-        signed_out_at: null,
-        invalidated_reason: null,
-        last_seen_at: nowIso,
-        updated_at: nowIso,
-      },
-      { onConflict: "user_id,device_id" },
-    );
-
-  if (error) throw new Error(error.message);
-  return { ok: true, deviceId: cleanDevice };
+  if (error) {
+    throw new Error(error.message);
+  }
+  const result = (data ?? {}) as {
+    ok?: boolean;
+    reason?: string;
+    deviceId?: string;
+    sessionId?: string;
+    registrationSeq?: number;
+  };
+  if (!result.ok) {
+    throw new Error(result.reason || "native_push_registration_rejected");
+  }
+  return {
+    ok: true,
+    deviceId: result.deviceId || cleanDevice,
+    sessionId: result.sessionId,
+    registrationSeq: result.registrationSeq,
+  };
 }
 
-export async function deactivateNativePushDeviceServer(input: {
-  userId: string;
-  deviceId: string;
-  reason?: string;
-}): Promise<{ ok: true }> {
-  const nowIso = new Date().toISOString();
-  await (supabaseAdmin as any)
-    .from("native_push_devices")
-    .update({
-      is_active: false,
-      signed_out_at: nowIso,
-      invalidated_reason: input.reason ?? "user_sign_out",
-      updated_at: nowIso,
-    })
-    .eq("user_id", input.userId)
-    .eq("device_id", input.deviceId.trim());
+export async function deactivateNativePushDeviceServer(
+  input: {
+    userId: string;
+    sessionId: string;
+    deviceId: string;
+    reason?: string;
+    attemptSeq?: number;
+  },
+  deps?: {
+    rpcFn?: (
+      fn: string,
+      params: Record<string, unknown>,
+    ) => Promise<{ data: unknown; error: { message: string } | null }>;
+  },
+): Promise<{ ok: true; deactivated?: boolean; reason?: string }> {
+  const callRpc =
+    deps?.rpcFn ??
+    (async (fn: string, params: Record<string, unknown>) =>
+      (supabaseAdmin as any).rpc(fn, params));
 
-  return { ok: true };
+  const { data, error } = await callRpc("deactivate_native_push_device_fenced", {
+    p_user_id: input.userId,
+    p_device_id: input.deviceId.trim(),
+    p_session_id: input.sessionId,
+    p_reason: input.reason ?? "user_sign_out",
+    p_attempt_seq: input.attemptSeq !== undefined ? Math.max(0, Math.trunc(input.attemptSeq)) : null,
+  });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+  const result = (data ?? {}) as { ok?: boolean; deactivated?: boolean; reason?: string };
+  if (result.ok === false) {
+    throw new Error(result.reason || "native_push_deactivation_rejected");
+  }
+  return {
+    ok: true,
+    deactivated: result.deactivated,
+    reason: result.reason,
+  };
 }
 
 export async function updateNativePushPreferencesServer(input: {
