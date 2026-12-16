@@ -112,6 +112,8 @@ export function useMyProfile() {
   return useQuery({
     queryKey: ["profile", "me", userId],
     enabled: !!userId,
+    staleTime: 0,
+    refetchOnMount: "always",
     queryFn: async () => {
       // Use SECURITY DEFINER RPC — base table no longer grants credits/cash_ngn columns to authenticated
       const { data, error } = await supabase.rpc("get_my_profile");

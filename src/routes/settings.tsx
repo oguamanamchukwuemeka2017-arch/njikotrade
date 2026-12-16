@@ -20,6 +20,13 @@ import { ShareReferralButton } from "@/components/ShareReferralButton";
 import { CommunitySection } from "@/components/CommunityLinks";
 import { referralLinkFor, REFERRED_REWARD, REFERRER_REWARD } from "@/lib/referral";
 import { RISK_PROFILES, type RiskProfile } from "@/lib/scan-shared";
+import {
+  buildRiskAcknowledgementSpec,
+  computeEffectiveRiskPct,
+  hasMatchingRiskAcknowledgement,
+  loadRiskAcknowledgement,
+  saveRiskAcknowledgement,
+} from "@/lib/scan-profile-context";
 import { useMarketingConsent } from "@/lib/meta-pixel";
 import {
   getMyMarketingPreferences,
@@ -735,6 +742,7 @@ function TradingProfileSection() {
   const [risk, setRisk] = useState<string>("");
   const [riskProfile, setRiskProfile] = useState<RiskProfile>("Balanced");
   const [tz, setTz] = useState<string>("WAT");
+  const [riskAckChecked, setRiskAckChecked] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -774,9 +782,24 @@ function TradingProfileSection() {
     setTz(profile.timezone || guessTz());
   }, [profile]);
 
+  const riskAckSpec = buildRiskAcknowledgementSpec({
+    accountType,
+    riskPerTradePct: risk,
+    riskProfile,
+  });
+
+  useEffect(() => {
+    const stored = loadRiskAcknowledgement(session?.user?.id);
+    setRiskAckChecked(hasMatchingRiskAcknowledgement(stored, riskAckSpec));
+  }, [session?.user?.id, riskAckSpec.fingerprint, riskAckSpec.required]);
+
   if (!session) return null;
 
   const save = async () => {
+    if (riskAckSpec.required && !riskAckChecked) {
+      setErr("Please acknowledge that effective risk exceeds your Risk / trade baseline before saving.");
+      return;
+    }
     setSaving(true);
     setErr(null);
     setSaved(false);
@@ -810,6 +833,9 @@ function TradingProfileSection() {
     if (error) {
       setErr(error.message);
       return;
+    }
+    if (riskAckSpec.required && riskAckChecked) {
+      saveRiskAcknowledgement(session.user.id, riskAckSpec);
     }
     setSaved(true);
     qc.invalidateQueries({ queryKey: ["profile", "me"] });
@@ -895,10 +921,35 @@ function TradingProfileSection() {
             ))}
           </div>
           <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-            Position sizing only — Safe 0.5x, Balanced 1x, Aggressive 1.5x of your baseline size.
-            Never changes the grade, confidence or levels, and is always capped by your risk per
-            trade and prop firm drawdown limits.
+            Position sizing only — Safe (0.5x), Balanced (1x), or Aggressive (1.5x) scales your
+            baseline risk (Risk / trade % on Personal; capped at 0.5% baseline on Prop firm; halved
+            under drawdown/loss throttle). Never changes grade, confidence, or levels.
           </p>
+          {(() => {
+            if (riskAckSpec.required && riskAckSpec.effectiveRiskPct != null) {
+              return (
+                <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-2.5 py-2 text-[11px] text-warning">
+                  <input
+                    type="checkbox"
+                    checked={riskAckChecked}
+                    onChange={(e) => {
+                      setRiskAckChecked(e.target.checked);
+                      if (e.target.checked) setErr(null);
+                    }}
+                    className="mt-0.5 shrink-0 accent-primary"
+                  />
+                  <span>
+                    Aggressive (1.5x) scales effective risk to{" "}
+                    <strong>{Number(riskAckSpec.effectiveRiskPct.toFixed(2))}%</strong> per trade,
+                    above your configured <strong>{riskAckSpec.riskPerTradePct}%</strong> Risk /
+                    trade baseline. I acknowledge this elevated exposure and want it applied to
+                    future automatic sizing (remembered until your risk settings change).
+                  </span>
+                </label>
+              );
+            }
+            return null;
+          })()}
         </div>
 
         <div className="flex items-start gap-3 rounded-xl border border-border/60 bg-background/40 p-3">
@@ -976,7 +1027,7 @@ function TradingProfileSection() {
                         targetUnit === u ? "bg-primary/15 text-primary" : "bg-background text-muted-foreground",
                       )}
                     >
-                      {u === "percent" ? "%" : "$"}
+                      {u === "percent" ? "%" : accountCurrency}
                     </button>
                   ))}
                 </div>

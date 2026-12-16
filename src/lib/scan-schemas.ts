@@ -6,6 +6,8 @@ export const OpenPositionInput = z.object({
   sl: z.number().finite().positive().nullable().optional(),
   tp: z.number().finite().positive().nullable().optional(),
   lot_size: z.number().finite().nonnegative().max(1000).nullable().optional(),
+  ticket: z.string().max(40).nullable().optional(),
+  trade_id: z.string().max(64).nullable().optional(),
 });
 
 export const AnalyzeInput = z.object({
@@ -40,6 +42,8 @@ export const AnalyzeInput = z.object({
   prior_trade_outcome: z.enum(["Win", "Loss", "Breakeven", "Didn't take it"]).nullable().optional(),
   /** Sizing-only risk mode (Section 5B). Defaults to Balanced. */
   risk_profile: z.enum(["Safe", "Balanced", "Aggressive"]).nullable().optional(),
+  /** Explicit confirmation when Aggressive (1.5x) raises effective risk above configured baseline %. */
+  confirm_higher_risk: z.boolean().optional(),
   /** Consecutive losing outcomes today; drives the auto-downgrade breaker. */
   consecutive_losses_today: z.number().int().min(0).max(100).nullable().optional(),
 });

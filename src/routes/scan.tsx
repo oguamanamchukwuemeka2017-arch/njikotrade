@@ -102,6 +102,12 @@ import {
   RISK_PROFILES,
   type RiskProfile,
 } from "@/lib/scan-shared";
+import {
+  buildRiskAcknowledgementSpec,
+  hasMatchingRiskAcknowledgement,
+  loadRiskAcknowledgement,
+  saveRiskAcknowledgement,
+} from "@/lib/scan-profile-context";
 
 export const Route = createFileRoute("/scan")({
   validateSearch: (search: Record<string, unknown>): { trade?: string; job?: string } => ({
@@ -168,13 +174,32 @@ function Scan() {
   const [sessionCtx, setSessionCtx] = useState<"London" | "New York" | "Asian" | "Other">("London");
   const [strategy, setStrategy] = useState<"SMC" | "Price Action" | "Retail" | "Other">("SMC");
   const [riskProfile, setRiskProfile] = useState<RiskProfile>("Balanced");
+  const [confirmHigherRisk, setConfirmHigherRisk] = useState(false);
   const savedRiskProfile = (profile as any)?.risk_profile as string | undefined;
+  const scanRiskAckSpec = buildRiskAcknowledgementSpec({
+    accountType: (profile as any)?.account_type,
+    riskPerTradePct: (profile as any)?.risk_per_trade_pct,
+    riskProfile,
+  });
+  const scanRiskAlreadyAcknowledged =
+    type === "Binary" ||
+    !scanRiskAckSpec.required ||
+    hasMatchingRiskAcknowledgement(loadRiskAcknowledgement(session?.user?.id), scanRiskAckSpec);
   // Seed from the saved Trading Profile setting; the pills stay a per-scan override.
   useEffect(() => {
     if (savedRiskProfile && (RISK_PROFILES as readonly string[]).includes(savedRiskProfile)) {
       setRiskProfile(savedRiskProfile as RiskProfile);
     }
   }, [savedRiskProfile]);
+  useEffect(() => {
+    if (type === "Binary" || !scanRiskAckSpec.required) {
+      setConfirmHigherRisk(false);
+      return;
+    }
+    setConfirmHigherRisk(
+      hasMatchingRiskAcknowledgement(loadRiskAcknowledgement(session?.user?.id), scanRiskAckSpec),
+    );
+  }, [session?.user?.id, type, scanRiskAckSpec.fingerprint, scanRiskAckSpec.required]);
   const [detecting, setDetecting] = useState(false);
   const [detected, setDetected] = useState(false);
   const [binaryTimer, setBinaryTimer] = useState<string | null>(null);
@@ -312,12 +337,16 @@ function Scan() {
     if (profile && profile.has_seen_demo_scan === false) setDemoOpen(true);
   }, [profile?.has_seen_demo_scan]);
 
-  // Binary account / instrument users land straight on the Binary trade type.
+  // Binary account / instrument users land straight on the Binary trade type,
+  // and switching back to Personal/Prop firm clears a leftover Binary default.
   useEffect(() => {
-    if (profile?.account_type === "binary" || (profile as any)?.instrument_type === "Binary") {
+    if (!profile) return;
+    if (profile.account_type === "binary" || (profile as any)?.instrument_type === "Binary") {
       setType("Binary");
+    } else {
+      setType((prev) => (prev === "Binary" ? "Single" : prev));
     }
-  }, [profile?.account_type, (profile as any)?.instrument_type]);
+  }, [profile, profile?.account_type, (profile as any)?.instrument_type]);
 
   const closeDemo = async () => {
     setDemoOpen(false);
@@ -361,6 +390,7 @@ function Scan() {
         session_context: sessionCtx,
         strategy,
         risk_profile: riskProfile,
+        confirm_higher_risk: confirmHigherRisk,
         open_positions: openPositions,
         open_position: openPositions[0] ?? null,
         current_price:
@@ -758,6 +788,7 @@ function Scan() {
             userTimeZone={(profile as any)?.timezone ?? null}
             autoScanReminders={(profile as any)?.auto_scan_reminders !== false}
             balance={Number(profile?.current_balance ?? profile?.account_size ?? 0)}
+            accountCurrency={((profile as any)?.account_currency as string) || "USD"}
             hasPaidEntitlement={entitlement.hasPaidEntitlement}
             onUpgrade={() => setPaywallOpen(true)}
           />
@@ -1108,7 +1139,9 @@ function Scan() {
             {RISK_PROFILES.map((r) => (
               <button
                 key={r}
-                onClick={() => setRiskProfile(r)}
+                onClick={() => {
+                  setRiskProfile(r);
+                }}
                 className={cn(
                   "rounded-full border px-3 py-1.5 text-xs font-semibold",
                   riskProfile === r
@@ -1121,9 +1154,49 @@ function Scan() {
             ))}
           </div>
           <p className="mt-2 text-[11px] text-muted-foreground">
-            Affects position size only (Safe 0.5x · Balanced 1x · Aggressive 1.5x) — never the grade,
-            confidence or levels. Always capped by your account risk limits.
+            Position sizing only (Safe 0.5x · Balanced 1x · Aggressive 1.5x of baseline risk:
+            Personal uses Risk/trade %, Prop firm uses up to 0.5% baseline, halved if throttled) —
+            never changes grade, confidence, or levels.
           </p>
+          {(() => {
+            if (type !== "Binary" && scanRiskAckSpec.required && scanRiskAckSpec.effectiveRiskPct != null) {
+              if (scanRiskAlreadyAcknowledged && confirmHigherRisk) {
+                return (
+                  <p className="mt-2 rounded-xl border border-primary/30 bg-primary/5 px-2.5 py-2 text-[11px] text-muted-foreground">
+                    Elevated effective risk{" "}
+                    <strong className="text-foreground">
+                      {Number(scanRiskAckSpec.effectiveRiskPct.toFixed(2))}%
+                    </strong>{" "}
+                    (above your {scanRiskAckSpec.riskPerTradePct}% baseline) acknowledged. You
+                    won&apos;t be asked again unless your risk settings change.
+                  </p>
+                );
+              }
+              return (
+                <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-xl border border-warning/40 bg-warning/10 p-2.5 text-[11px] text-warning">
+                  <input
+                    type="checkbox"
+                    checked={confirmHigherRisk}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setConfirmHigherRisk(next);
+                      if (next) {
+                        saveRiskAcknowledgement(session?.user?.id, scanRiskAckSpec);
+                      }
+                    }}
+                    className="mt-0.5 shrink-0 accent-primary"
+                  />
+                  <span>
+                    Aggressive (1.5x) increases effective risk to{" "}
+                    <strong>{Number(scanRiskAckSpec.effectiveRiskPct.toFixed(2))}%</strong>, above
+                    your configured <strong>{scanRiskAckSpec.riskPerTradePct}%</strong> baseline.
+                    Tick once to confirm and remember for this risk setting.
+                  </span>
+                </label>
+              );
+            }
+            return null;
+          })()}
         </div>
       </div>
 
@@ -1570,6 +1643,27 @@ export function ScanResultView({
   const pendingUntil = !sample && pendingType && scannedAt
     ? pendingValidUntil({ scannedAt, timeframe: detectedTf, orderType: pendingType })
     : null;
+  const session = useSession();
+  const riskBreakdown = ((data as any)?.risk_breakdown ?? null) as Record<string, any> | null;
+  const resultRiskAckSpec =
+    riskBreakdown?.exceeds_configured_baseline
+      ? buildRiskAcknowledgementSpec({
+          accountType: riskBreakdown?.account_type,
+          riskPerTradePct: riskBreakdown?.configured_baseline_risk_pct,
+          riskProfile: riskBreakdown?.selected_risk_profile,
+        })
+      : null;
+  const [elevatedRiskConfirmed, setElevatedRiskConfirmed] = useState(
+    () =>
+      Boolean((data as any)?.elevated_risk_confirmed) ||
+      Boolean(
+        resultRiskAckSpec &&
+          hasMatchingRiskAcknowledgement(loadRiskAcknowledgement(session?.user?.id), resultRiskAckSpec),
+      ),
+  );
+  const requiresElevatedRiskConfirm = Boolean(
+    riskBreakdown?.exceeds_configured_baseline && !elevatedRiskConfirmed,
+  );
   const isConditional = /CONDITIONAL/i.test(String(data?.trade_bias ?? ""));
   const marketLive = actionable && !pendingType;
   const extractedReminders =
@@ -1762,6 +1856,39 @@ export function ScanResultView({
         {riskAssessment && <StatCard label="Risk assessment" value={riskAssessment} />}
       </div>
 
+      {!(hasLevels || (hasPendingLevels && pendingType)) &&
+        (isConditional || Boolean(riskBreakdown)) && (
+          <div className="rounded-2xl border border-border/60 bg-card p-4">
+            <div className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+              Execution &amp; risk status
+            </div>
+            <div className="mt-2 space-y-1 text-xs leading-relaxed">
+              <div>
+                <span className="font-semibold">Execution status:</span>{" "}
+                {isConditional
+                  ? "Awaiting confirmation — no order placed"
+                  : "No valid setup — no order placed"}
+              </div>
+              <div>
+                <span className="font-semibold">Actual planned trade risk:</span> Not applicable (no
+                executable entry or lot size)
+              </div>
+              {riskBreakdown?.effective_risk_pct != null && (
+                <div className="text-muted-foreground">
+                  <span className="font-semibold text-foreground">
+                    Configured account risk budget:
+                  </span>{" "}
+                  {Number(Number(riskBreakdown.effective_risk_pct).toFixed(2))}% per trade (
+                  {riskBreakdown.selected_risk_profile ?? "Balanced"}{" "}
+                  {riskBreakdown.risk_multiplier ?? 1}x on{" "}
+                  {riskBreakdown.configured_baseline_risk_pct ?? "—"}% baseline
+                  {riskBreakdown.prop_firm_baseline_capped ? "; prop baseline capped at 0.5%" : ""})
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
       {hasLevels ? (
         hasZone || tps.length > 1 ? (
           <div className="space-y-2">
@@ -1854,7 +1981,8 @@ export function ScanResultView({
             <CopyStat label="Stop loss" value={String((data as any).pending_stop_loss ?? "—")} />
             <CopyStat label="Take profit" value={String((data as any).pending_take_profit ?? "—")} />
           </div>
-          {typeof (data as any).pending_lot_size === "number" && (
+          {typeof (data as any).pending_lot_size === "number" &&
+            data?.lot_sizing_mode !== "automatic" && (
             <div className="mt-2">
               <CopyStat label="Lot size" value={String((data as any).pending_lot_size)} />
             </div>
@@ -1917,7 +2045,9 @@ export function ScanResultView({
         </div>
       )}
 
-      {typeof (data as any)?.conditional_entry === "string" &&
+      {!(hasPendingLevels && pendingType) &&
+        !marketLive &&
+        typeof (data as any)?.conditional_entry === "string" &&
         (data as any).conditional_entry.trim() && (
           <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
             <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
@@ -1948,25 +2078,83 @@ export function ScanResultView({
       )}
 
 
-      {data?.lot_sizing_mode === "automatic" && ((hasLevels || hasPendingLevels) && hasResultValue(data?.suggested_lot_size) || (data as any)?.suggested_lot_below_min) ? (
+      {data?.lot_sizing_mode === "automatic" &&
+      ((hasLevels || hasPendingLevels) &&
+        (hasResultValue(data?.suggested_lot_size) ||
+          Boolean((data as any)?.lot_sizing_note) ||
+          Boolean((data as any)?.suggested_lot_below_min))) ? (
         <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
           <div className="text-[10px] font-bold uppercase tracking-widest text-primary">Suggested Lot Size (Automatic)</div>
-          <div className="mt-1 text-2xl font-black">
-            {typeof data?.suggested_lot_size === "number" && (hasLevels || hasPendingLevels) && hasResultValue(data.suggested_lot_size)
-              ? data.suggested_lot_size.toFixed(2)
-              : (data as any)?.suggested_lot_below_min
-                ? "N/A (stop too wide for this account)"
-                : "—"}
-          </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            {!hasLevels
-              ? "Not applicable — no valid entry location."
-              : typeof data?.suggested_lot_size === "number"
-              ? "Based on your current balance and risk %. Confirm before entering any trade."
-              : (data as any)?.suggested_lot_below_min
-                ? "Your risk amount is too small for this stop distance at the 0.01 minimum lot."
-                : "Not enough data (stop-loss distance missing) to compute a lot size."}
-          </div>
+          {requiresElevatedRiskConfirm && typeof data?.suggested_lot_size === "number" ? (
+            <div className="mt-2 space-y-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs">
+              <div className="font-semibold text-warning">
+                Confirmation required before displaying elevated lot size
+              </div>
+              <p className="leading-relaxed text-muted-foreground">
+                Aggressive (1.5x) scales effective risk to{" "}
+                <strong>{Number(Number(riskBreakdown?.effective_risk_pct ?? 0).toFixed(2))}%</strong>
+                , above your configured{" "}
+                <strong>{riskBreakdown?.configured_baseline_risk_pct ?? "—"}%</strong> baseline.
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setElevatedRiskConfirmed(true);
+                  if (resultRiskAckSpec) {
+                    saveRiskAcknowledgement(session?.user?.id, resultRiskAckSpec);
+                  }
+                }}
+              >
+                Confirm {Number(Number(riskBreakdown?.effective_risk_pct ?? 0).toFixed(2))}% risk sizing
+              </Button>
+            </div>
+          ) : (
+            <>
+              <div className="mt-1 text-2xl font-black">
+                {typeof data?.suggested_lot_size === "number" && (hasLevels || hasPendingLevels) && hasResultValue(data.suggested_lot_size)
+                  ? data.suggested_lot_size.toFixed(2)
+                  : (data as any)?.suggested_lot_below_min
+                    ? "N/A (stop too wide for this account)"
+                    : (data as any)?.lot_sizing_note
+                      ? "Manual sizing required"
+                      : "—"}
+              </div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {!(hasLevels || hasPendingLevels)
+                  ? "Not applicable — no valid entry location."
+                  : typeof data?.suggested_lot_size === "number"
+                  ? "Based on your current balance and risk %. Confirm before entering any trade."
+                  : (data as any)?.suggested_lot_below_min
+                    ? "Your risk amount is too small for this stop distance at the 0.01 minimum lot."
+                    : (data as any)?.lot_sizing_note
+                      ? String((data as any).lot_sizing_note)
+                      : "Not enough data (stop-loss distance missing) to compute a lot size."}
+              </div>
+              {riskBreakdown && (
+                <div className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
+                  <div>
+                    Configured baseline: {riskBreakdown.configured_baseline_risk_pct ?? "—"}% ·{" "}
+                    Multiplier: {riskBreakdown.risk_multiplier ?? 1}x ({riskBreakdown.selected_risk_profile ?? "Balanced"})
+                    {riskBreakdown.prop_firm_baseline_capped ? " · Prop baseline cap: 0.5%" : ""}
+                    {riskBreakdown.throttle_halved ? " · Throttle: 0.5x" : ""}
+                    {" · "}Effective: {riskBreakdown.effective_risk_pct != null ? `${Number(Number(riskBreakdown.effective_risk_pct).toFixed(2))}%` : "—"}
+                  </div>
+                  {riskBreakdown.actual_planned_cash_risk != null && (
+                    <div>
+                      Actual planned cash risk after lot rounding:{" "}
+                      <span className="font-semibold text-foreground">
+                        {riskBreakdown.account_currency === "USD"
+                          ? `$${Number(riskBreakdown.actual_planned_cash_risk).toFixed(2)}`
+                          : `${Number(riskBreakdown.actual_planned_cash_risk).toFixed(2)} ${riskBreakdown.account_currency}`}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
           {(data as any)?.risk_profile_applied && (
             <div className="mt-2 text-[11px] font-semibold text-muted-foreground">
               Risk profile applied: {(data as any).risk_profile_applied}
@@ -2207,6 +2395,7 @@ function BinaryResultView({
   userTimeZone = null,
   autoScanReminders = true,
   balance,
+  accountCurrency = "USD",
   hasPaidEntitlement = false,
   onUpgrade,
 }: {
@@ -2219,6 +2408,7 @@ function BinaryResultView({
   userTimeZone?: string | null;
   autoScanReminders?: boolean;
   balance?: number;
+  accountCurrency?: string;
   hasPaidEntitlement?: boolean;
   onUpgrade?: () => void;
 }) {
@@ -2334,7 +2524,7 @@ function BinaryResultView({
           {investPct.toFixed(1)}% of balance
           {stake != null && (
             <span className="ml-2 text-sm font-semibold text-muted-foreground">
-              ≈ {stake.toFixed(2)}
+              ≈ {stake.toFixed(2)} {accountCurrency}
             </span>
           )}
         </div>

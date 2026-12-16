@@ -16,7 +16,13 @@ const RETRYABLE = new Set([408, 429, 500, 502, 503, 504]);
 const KEY_FAILURE = new Set([400, 401, 403, 429]);
 
 export type GeminiCallResult =
-  | { ok: true; body: any }
+  | {
+      ok: true;
+      body: any;
+      model?: string;
+      requestedModel?: string;
+      fallbackUsed?: boolean;
+    }
   | { ok: false; status: number; detail: string; retryable: boolean };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -94,7 +100,14 @@ export async function geminiChat(
           });
           if (res.ok) {
             noteSuccess(model);
-            return { ok: true, body: await res.json() };
+            const requestedModel = models[0] ?? model;
+            return {
+              ok: true,
+              body: await res.json(),
+              model,
+              requestedModel,
+              fallbackUsed: model !== requestedModel,
+            };
           }
           const detail = (await res.text().catch(() => "")).slice(0, 500);
           const retryable = RETRYABLE.has(res.status);

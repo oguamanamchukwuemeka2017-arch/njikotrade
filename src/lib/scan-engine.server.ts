@@ -30,12 +30,21 @@ import {
 import type { AnalyzeInputT } from "@/lib/scan-schemas";
 import { tryParseJson } from "@/lib/json-utils";
 import { geminiChat, GRADING_MODELS } from "@/lib/gemini-fetch.server";
-import { dailyLoggedLoss, scanTimeLocal } from "@/lib/scan-prompt-input";
+import { localDayStart, scanTimeLocal, summarizeDailyRealizedLoss } from "@/lib/scan-prompt-input";
 import {
   derivePendingRewardRatio,
   isNonActionableScanResult,
   parseRewardRatio,
 } from "@/lib/result-display";
+import {
+  buildScanProfileContext,
+  canAutoPostScanResult,
+  enforceMandatoryConfirmationAndVerdictRules,
+  extractBrokerPositionTicket,
+  filterMatchingOpenPositionHistory,
+  reconcilePostNormalizationScanResult,
+  resolveLotSizingForScan,
+} from "@/lib/scan-profile-context";
 import { repairScanSafety, safetyKeepsFullCharge } from "@/lib/scan-safety";
 import { buildReminderSourceSnapshot } from "@/lib/scan-reminders.server";
 
@@ -118,6 +127,8 @@ export type AnalyzeResult = {
   risk_profile_requested?: RiskProfile;
   risk_profile_auto_downgraded?: boolean;
   risk_profile_note?: string | null;
+  risk_breakdown?: Record<string, any> | null;
+  elevated_risk_confirmed?: boolean;
   detected_position?: {
     direction?: string | null;
     entry?: number | null;
@@ -447,6 +458,21 @@ function binaryInstruction(timeframe: string, timerLabel?: string | null, readTf
   );
 }
 
+async function computePromptHash(content: string): Promise<string | null> {
+  try {
+    if (typeof crypto !== "undefined" && crypto.subtle) {
+      const bytes = new TextEncoder().encode(content);
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+  } catch {
+    // Non-critical telemetry hashing must never block scan execution.
+  }
+  return null;
+}
+
 export async function runAnalysis(
   data: AnalyzeInputT,
   ctx: EngineCtx,
@@ -458,14 +484,6 @@ export async function runAnalysis(
     let safetyReason: string | null = null;
     let originalSafetyReason: string | null = null;
     const isManagement = data.scan_mode === "management";
-    // Binary options mode: directional call only — no SL/TP on those platforms.
-    const isBinary = !isManagement && data.trade_type === "Binary";
-    // Expiry timer read off the binary platform (Quotex et al). When present it
-    // drives both which candles the model reads and the expiry it answers for.
-    const binaryTimerMinutes = isBinary ? parseBinaryTimerMinutes(data.binary_timer) : null;
-    const binaryTimerLabel = binaryTimerMinutes != null ? formatBinaryTimer(binaryTimerMinutes) : null;
-    const binaryReadTimeframe =
-      binaryTimerMinutes != null ? timeframeForBinaryTimer(binaryTimerMinutes) : null;
     const cost = isManagement ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[data.trade_type];
     // Direct Google Gemini API (OpenAI-compatible endpoint) — no Lovable AI Gateway.
     // Admin-managed key wins; falls back to the GEMINI_API_KEY environment variable.
@@ -498,35 +516,21 @@ export async function runAnalysis(
       (promptRow.version_label as string | null) ??
       String(promptRow.content).split("\n")[0]?.trim().slice(0, 120) ??
       null;
+    const promptHash = await computePromptHash(String(promptRow.content));
     const profile = (profRows as any[])?.[0] ?? {};
-    const account_type = profile.account_type || "personal";
-    const prop_firm_stage = account_type === "prop_firm" ? profile.prop_firm_stage || "Phase 1" : "";
-    const account_size = profile.account_size ?? 10000;
-    const current_balance = profile.current_balance ?? account_size;
-    const lot_sizing_mode = (profile.lot_sizing_mode as string) || "manual";
-    const account_currency = ((profile as any).account_currency as string) || "USD";
-    const risk_per_trade_pct = profile.risk_per_trade_pct ?? 1.0;
+    const account_type =
+      profile.account_type === "prop_firm"
+        ? "prop_firm"
+        : profile.account_type === "binary"
+          ? "binary"
+          : "personal";
+    // Binary options mode: applies when trade_type is Binary OR the saved account_type is binary.
+    const isBinary = !isManagement && (data.trade_type === "Binary" || account_type === "binary");
+    const binaryTimerMinutes = isBinary ? parseBinaryTimerMinutes(data.binary_timer) : null;
+    const binaryTimerLabel = binaryTimerMinutes != null ? formatBinaryTimer(binaryTimerMinutes) : null;
+    const binaryReadTimeframe =
+      binaryTimerMinutes != null ? timeframeForBinaryTimer(binaryTimerMinutes) : null;
     const user_timezone = profile.timezone || "WAT";
-    const prop_firm_rules =
-      account_type === "prop_firm"
-        ? {
-            firm_name: profile.prop_firm_name ?? null,
-            stage: prop_firm_stage || null,
-            account_size,
-            profit_target: profile.profit_target_value != null
-              ? {
-                  value: Number(profile.profit_target_value),
-                  unit: profile.profit_target_unit === "amount" ? "amount" : "percent",
-                }
-              : null,
-            max_daily_drawdown_pct: profile.max_daily_drawdown_pct ?? null,
-            max_overall_drawdown_pct: profile.max_overall_drawdown_pct ?? null,
-            phase_time_limit_days: profile.no_time_limit ? null : (profile.phase_time_limit_days ?? null),
-            no_time_limit: !!profile.no_time_limit,
-            min_trading_days: profile.min_trading_days ?? null,
-            consistency_rule_cap_pct: profile.consistency_rule_cap_pct ?? null,
-          }
-        : null;
 
     // Phase 2 + 8D-2 onboarding/paid authorization: atomically consume 1 eligible
     // onboarding free scan or deduct subscription/wallet credits under job lock.
@@ -592,8 +596,8 @@ export async function runAnalysis(
     // Throttle + memory context: derived from CLOSED trades only (trades the
     // user settled via the Close trade form). Scans, scan volume and scan
     // frequency are never counted anywhere in the throttle.
-    const dayStart = new Date();
-    dayStart.setUTCHours(0, 0, 0, 0);
+    const promptNow = new Date();
+    const dayStart = localDayStart(promptNow, user_timezone);
     const normalizedPair = normalizePair(data.pair) || data.pair.trim().toUpperCase();
     const [{ data: lastClosedRows }, { data: lastOutcomeRows }] = await Promise.all([
       ctx.supabase
@@ -641,32 +645,7 @@ export async function runAnalysis(
       }
       consecutiveLossesToday = streak;
     }
-    const currentDrawdownPct =
-      Number(account_size) > 0
-        ? Math.max(0, ((Number(account_size) - Number(current_balance)) / Number(account_size)) * 100)
-        : 0;
-    // Throttle: active only when 3+ of the last 5 closed trades are losses, or
-    // the account drawdown has reached its max overall drawdown limit.
-    const maxOverallDd = prop_firm_rules?.max_overall_drawdown_pct ?? null;
-    const drawdownBreached =
-      maxOverallDd != null && Number(maxOverallDd) > 0 && currentDrawdownPct >= Number(maxOverallDd);
-    const throttleActive = closedLosses >= 3 || drawdownBreached;
-    const throttleReason = !throttleActive
-      ? null
-      : closedLosses >= 3 && drawdownBreached
-        ? `${closedLosses} of the last 5 closed trades are losses and drawdown (${currentDrawdownPct.toFixed(1)}%) has reached the max overall drawdown limit (${maxOverallDd}%)`
-        : closedLosses >= 3
-          ? `${closedLosses} of the last 5 closed trades are losses`
-          : `Drawdown (${currentDrawdownPct.toFixed(1)}%) has reached the max overall drawdown limit (${maxOverallDd}%)`;
-    const riskProfile = resolveRiskProfile({
-      requested: (data as any).risk_profile,
-      consecutiveLossesToday,
-      currentDrawdownPct,
-      maxDailyDrawdownPct: prop_firm_rules?.max_daily_drawdown_pct ?? null,
-    });
 
-    // Additional prompt inputs only; existing throttle, scoring and billing stay untouched.
-    const promptNow = new Date();
     const [{ data: dailyClosedRows }, { data: previousScanRows }] = await Promise.all([
       ctx.supabase.from("trades")
         .select("closed_at, status, result_currency")
@@ -682,14 +661,63 @@ export async function runAnalysis(
         .order("created_at", { ascending: false })
         .limit(1),
     ]);
+    const closedLossesToday = ((dailyClosedRows as any[]) ?? []).filter((t) => {
+      if (!t?.closed_at) return false;
+      const c = new Date(t.closed_at);
+      if (!Number.isFinite(c.getTime()) || c < dayStart || c > promptNow) return false;
+      return String(t.status ?? "").toLowerCase() === "loss" || (typeof t.result_currency === "number" && t.result_currency < 0);
+    }).length;
+    const rawAccountSize =
+      profile.account_size != null && Number.isFinite(Number(profile.account_size))
+        ? Number(profile.account_size)
+        : 10000;
+    const rawCurrentBalance =
+      profile.current_balance != null && Number.isFinite(Number(profile.current_balance))
+        ? Number(profile.current_balance)
+        : rawAccountSize;
+    const currentDrawdownPct =
+      rawAccountSize > 0
+        ? Math.max(0, ((rawAccountSize - rawCurrentBalance) / rawAccountSize) * 100)
+        : 0;
+    const maxOverallDd =
+      account_type === "prop_firm" ? (profile.max_overall_drawdown_pct ?? null) : null;
+    const drawdownBreached =
+      maxOverallDd != null && Number(maxOverallDd) > 0 && currentDrawdownPct >= Number(maxOverallDd);
+    const throttleActive = closedLosses >= 3 || drawdownBreached;
+    const throttleReason = !throttleActive
+      ? null
+      : closedLosses >= 3 && drawdownBreached
+        ? `${closedLosses} of the last 5 closed trades are losses and drawdown (${currentDrawdownPct.toFixed(1)}%) has reached the max overall drawdown limit (${maxOverallDd}%)`
+        : closedLosses >= 3
+          ? `${closedLosses} of the last 5 closed trades are losses`
+          : `Drawdown (${currentDrawdownPct.toFixed(1)}%) has reached the max overall drawdown limit (${maxOverallDd}%)`;
+
+    const dailyLossSummary = summarizeDailyRealizedLoss(dailyClosedRows ?? [], user_timezone, promptNow);
+    const profileContext = buildScanProfileContext({
+      profile,
+      requestedRiskProfile: (data as any).risk_profile,
+      isBinaryScan: isBinary,
+      consecutiveLossesToday,
+      closedLosses,
+      currentDrawdownPct,
+      throttleActive,
+      dailyRealizedLoss: dailyLossSummary.amount,
+      dailyRealizedLossStatus: dailyLossSummary.status,
+    });
+    const {
+      account_size,
+      current_balance,
+      account_currency,
+      risk_per_trade_pct,
+      lot_sizing_mode,
+      riskProfile,
+      prop_firm_stage,
+      prop_firm_rules,
+    } = profileContext;
 
     const structuredInput = {
       scan_time_local: scanTimeLocal(new Date(scanStarted), user_timezone),
-      daily_realized_loss_usd: account_currency === "USD"
-        ? dailyLoggedLoss(dailyClosedRows ?? [], user_timezone, promptNow)
-        : null,
-      starting_balance: Number(account_size),
-      balance: Number(current_balance),
+      ...profileContext.structuredProfileFields,
       previous_scan_verdict: previousScanRows?.[0]?.trade_bias ?? null,
       market: data.market,
       pair: normalizePair(data.pair) || data.pair,
@@ -697,28 +725,16 @@ export async function runAnalysis(
       symbol_note:
         "broker_symbol is the raw MT4/MT5 symbol including any broker suffix (e.g. EURNZDm, XAUUSDm); pair is the normalized instrument. Treat them as the same instrument and never let a suffix change your read.",
       timeframe: data.timeframe,
-      trade_type: data.trade_type,
+      trade_type: isBinary ? "Binary" : data.trade_type,
       session_context: data.session_context ?? null,
       strategy: data.strategy ?? null,
-      account_type,
       platform_type: isBinary ? "binary_options" : "spot_cfd",
       binary_platform: isBinary ? (data.platform ?? null) : undefined,
       binary_platform_timer: isBinary ? binaryTimerLabel : undefined,
       binary_read_timeframe: isBinary ? (binaryReadTimeframe ?? data.timeframe) : undefined,
       binary_expiry_guide: isBinary ? (binaryTimerLabel ?? binaryExpiryLabel(data.timeframe)) : undefined,
-      prop_firm_stage,
-      account_size: String(account_size),
-      current_balance: String(current_balance),
-      lot_sizing_mode,
-      account_currency,
-      risk_per_trade_pct: String(risk_per_trade_pct),
-      risk_profile: riskProfile.applied,
-      risk_profile_requested: riskProfile.requested,
-      consecutive_losses_today: consecutiveLossesToday,
       risk_profile_note:
-        "risk_profile modifies POSITION SIZING ONLY (Safe 0.5x, Balanced 1.0x, Aggressive 1.5x of baseline). It must NEVER influence gate scoring, confidence, hard-blocks, entry/SL/TP levels, or whether a trade is shown. Sizing must never exceed the account's configured risk_per_trade_pct or the prop firm's drawdown limits.",
-      prop_firm_rules,
-      user_timezone,
+        "risk_profile modifies POSITION SIZING ONLY (Safe 0.5x, Balanced 1.0x, Aggressive 1.5x of baseline). Personal = risk_pct x multiplier; Prop Firm = min(risk_pct, 0.5) x multiplier (halved under throttle); Binary stake capped at 2%. It must NEVER influence gate scoring, confidence, hard-blocks, entry/SL/TP levels, or whether a trade is shown.",
       current_time: new Date().toISOString(),
       /**
        * No economic-calendar provider is wired up yet, so this is intentionally
@@ -736,7 +752,8 @@ export async function runAnalysis(
       throttle_active: throttleActive,
       throttle_reason: throttleReason,
       scan_mode: isManagement ? "trade_management" : "entry",
-      open_positions: inputPositions,
+      open_positions_state: inputPositions.length > 0 ? "user_supplied" : "unknown_no_broker_connection",
+      open_positions: isManagement || inputPositions.length > 0 ? inputPositions : "not provided",
       open_position: primaryInput,
       current_price: suppliedCurrentPrice,
       floating_check: isManagement
@@ -752,7 +769,8 @@ export async function runAnalysis(
         : undefined,
     };
 
-    // Consistency context: prior management verdicts on the same rough position.
+    // Consistency context: prior management verdicts ONLY for the exact position
+    // identity — never grouped loosely by symbol across unrelated historical trades.
     const providedKey = primaryInput
       ? buildPositionKey(
           data.pair,
@@ -762,25 +780,29 @@ export async function runAnalysis(
         )
       : null;
     let priorScans: { action: string; at: string; new_sl: number | null }[] = [];
-    if (isManagement) {
-      let q = ctx.supabase
+    const providedTicket = extractBrokerPositionTicket({
+      ticket: primaryInput?.ticket,
+      label: primaryInput?.label,
+    });
+    const providedTradeId =
+      typeof primaryInput?.trade_id === "string" && primaryInput.trade_id.trim()
+        ? primaryInput.trade_id.trim()
+        : null;
+    if (isManagement && providedKey && (providedTicket || providedTradeId)) {
+      const { data: rows } = await ctx.supabase
         .from("trades")
-        .select("management_action, management_new_sl, created_at, position_key")
+        .select("id, management_action, management_new_sl, created_at, position_key, closed_at, sl, tp, open_position")
         .eq("user_id", ctx.userId)
         .eq("scan_mode", "management")
+        .eq("position_key", providedKey)
         .order("created_at", { ascending: false })
-        .limit(5);
-      q = providedKey
-        ? q.eq("position_key", providedKey)
-        : q.eq("pair", normalizePair(data.pair));
-      const { data: rows } = await q;
-      priorScans = ((rows ?? []) as any[])
-        .filter((r) => r.management_action)
-        .map((r) => ({
-          action: r.management_action as string,
-          at: r.created_at as string,
-          new_sl: (r.management_new_sl as number | null) ?? null,
-        }));
+        .limit(10);
+      priorScans = filterMatchingOpenPositionHistory((rows ?? []) as any[], {
+        verifiedPositionTicket: providedTicket,
+        explicitTradeId: providedTradeId,
+        sl: primaryInput?.sl ?? null,
+        tp: primaryInput?.tp ?? null,
+      });
     }
 
     const managementInstruction =
@@ -807,6 +829,13 @@ export async function runAnalysis(
 
     try {
     let parsed: AnalyzeResult | null = null;
+    const requestedModel: string | null = GRADING_MODELS[0] ?? null;
+    let geminiModel: string | null = null;
+    let fallbackUsed = false;
+    let repairRequestedModel: string | null = null;
+    let repairRespondingModel: string | null = null;
+    let repairFallbackUsed = false;
+    let rawTradeBias: string | null = null;
     try {
       const dataUrl = `data:${data.image_mime};base64,${data.image_base64}`;
       const call = await geminiChat(
@@ -875,6 +904,11 @@ export async function runAnalysis(
         throw e;
       }
       const body = call.body as any;
+      geminiModel = call.model ?? (typeof body?.model === "string" ? body.model : null);
+      fallbackUsed =
+        typeof call.fallbackUsed === "boolean"
+          ? call.fallbackUsed
+          : Boolean(geminiModel && requestedModel && geminiModel !== requestedModel);
       const content = body?.choices?.[0]?.message?.content ?? "";
       parsed = tryParseJson(typeof content === "string" ? content : JSON.stringify(content));
       if (!parsed || typeof parsed !== "object") {
@@ -883,6 +917,7 @@ export async function runAnalysis(
         Object.assign(e, ref);
         throw e;
       }
+      rawTradeBias = typeof parsed.trade_bias === "string" ? parsed.trade_bias : null;
       // Admin-configured aliasing: lets a custom master prompt emit its own
       // field names while the app's logic keeps reading canonical keys.
       // Empty mapping (the default) is a no-op, so v23 output is untouched.
@@ -974,6 +1009,7 @@ export async function runAnalysis(
       const safety = await repairScanSafety(parsed, normalizedPair || data.pair, cfg, async (issue) => {
         const repairModel = GRADING_MODELS[0];
         if (!repairModel) return null;
+        repairRequestedModel = repairModel;
         const remainingForRepair = Math.max(
           15_000,
           Math.min(45_000, 165_000 - (Date.now() - scanStarted)),
@@ -994,6 +1030,8 @@ export async function runAnalysis(
           totalBudgetMs: remainingForRepair,
         });
         if (!repairCall.ok) return null;
+        repairRespondingModel = repairCall.model ?? repairModel;
+        repairFallbackUsed = Boolean(repairRespondingModel && repairRespondingModel !== repairModel);
         const content = repairCall.body?.choices?.[0]?.message?.content;
         const raw = tryParseJson(typeof content === "string" ? content : JSON.stringify(content));
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -1260,7 +1298,30 @@ export async function runAnalysis(
         providedKey ??
         buildPositionKey(data.pair, position.direction, position.entry, position.lot_size);
       parsed.position_key = positionKey;
-      parsed.previous_actions = priorScans.map((p) => ({ action: p.action, at: p.at }));
+      let resolvedPriorScans = priorScans;
+      const detectedTicket =
+        providedTicket ??
+        extractBrokerPositionTicket({
+          ticket: (rawPositions[0] as any)?.ticket ?? null,
+          label: position.label,
+        });
+      if (!providedKey && positionKey && (detectedTicket || providedTradeId)) {
+        const { data: exactRows } = await ctx.supabase
+          .from("trades")
+          .select("id, management_action, management_new_sl, created_at, position_key, closed_at, sl, tp, open_position")
+          .eq("user_id", ctx.userId)
+          .eq("scan_mode", "management")
+          .eq("position_key", positionKey)
+          .order("created_at", { ascending: false })
+          .limit(10);
+        resolvedPriorScans = filterMatchingOpenPositionHistory((exactRows ?? []) as any[], {
+          verifiedPositionTicket: detectedTicket,
+          explicitTradeId: providedTradeId,
+          sl: position.sl,
+          tp: position.tp,
+        });
+      }
+      parsed.previous_actions = resolvedPriorScans.map((p) => ({ action: p.action, at: p.at }));
 
       const mgmtTradeRow = {
         user_id: ctx.userId,
@@ -1276,7 +1337,19 @@ export async function runAnalysis(
         scan_audit: {
           account_type,
           active_model: parsed.active_model ?? null,
+          requested_model: requestedModel,
+          responding_model: geminiModel,
+          gemini_model: geminiModel,
+          fallback_used: fallbackUsed,
+          raw_trade_bias: rawTradeBias,
+          normalized_verdict: parsed.recommended_action ?? parsed.trade_bias ?? null,
+          retry_used: false,
+          repair_used: false,
+          safety_downgraded: false,
+          safety_check_reason: null,
+          safety_original_reason: null,
           prompt_version: promptVersion,
+          prompt_hash: promptHash,
           scan_job_id: ctx.scanJobId ?? null,
           ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
           reminder_sources: buildReminderSourceSnapshot(parsed, "trade_management"),
@@ -1323,6 +1396,28 @@ export async function runAnalysis(
       return { trade_id: persistedMgmt.tradeId, result: parsed, scanned_at: scannedAt };
     }
 
+    // Enforce mandatory confirmation & low-confidence/gate rules BEFORE billing & sizing
+    // so unresolved confirmation holds (e.g. missing structural break / displacement +
+    // wait_for_confirmation) never bill or size as an executable pending/live order.
+    const confirmationCheck = enforceMandatoryConfirmationAndVerdictRules(parsed, {
+      isBinary,
+      isManagement,
+      safetyDowngraded,
+    });
+    if (confirmationCheck.blockedForConfirmation && !safetyReason) {
+      safetyReason = `Confirmation required before execution (${confirmationCheck.enforcedVerdict ?? "CONDITIONAL"})`;
+    }
+
+    // Clear any spurious pending/spot fields on Binary or non-actionable outputs BEFORE billing & sizing.
+    if (isBinary || isNonActionableScanResult(parsed) || safetyDowngraded) {
+      parsed.pending_order_type = null;
+      parsed.pending_entry = null;
+      parsed.pending_stop_loss = null;
+      parsed.pending_take_profit = null;
+      parsed.pending_lot_size = null;
+      parsed.pending_note = null;
+    }
+
     // Deterministic lot-size math — computed in code, not taken from the AI's own recommendation.
     // Verdict-based pricing: a setup that hands the user a complete order
     // (Entry + SL + TP) is FULLY DELIVERABLE and charges 100% of the selected
@@ -1340,6 +1435,8 @@ export async function runAnalysis(
     // it is not a WAIT and gets the full-price charge with no refund.
     const hasPending =
       !isBinary &&
+      !isNonActionableScanResult(parsed) &&
+      !safetyDowngraded &&
       !!parsed.pending_order_type &&
       typeof parsed.pending_entry === "number" &&
       typeof parsed.pending_stop_loss === "number" &&
@@ -1400,46 +1497,60 @@ export async function runAnalysis(
       }
     }
 
-    let suggested_lot_size: number | undefined;
     const aggressiveCapped = !!(parsed as any).__risk_cap_flag;
-    if (lot_sizing_mode === "automatic") {
-      // Single shared sizing function (also used by feed cards): the AI's own
-      // lot_size is ignored. Live entries use the entry zone's worst fill;
-      // pending orders use the trigger price.
-      const { computeLotSize } = await import("@/lib/lot-size");
-      const isPending = typeof parsed.entry !== "number" && typeof parsed.pending_entry === "number";
-      const lotEntry = isPending ? (parsed.pending_entry as number) : (parsed.entry as number | null);
-      const lotSl =
-        typeof parsed.stop_loss === "number"
-          ? parsed.stop_loss
-          : (parsed.pending_stop_loss as number | null);
-      const dirStr = String(parsed.trade_bias ?? (parsed as any).direction ?? "").toUpperCase();
-      const isSell =
-        dirStr.startsWith("S") ||
-        (typeof lotEntry === "number" && typeof lotSl === "number" && lotSl > lotEntry);
-      const r = computeLotSize({
-        pair: normalizedPair || data.pair,
-        market: data.market,
-        balance: Number(current_balance),
-        riskPct: Number(risk_per_trade_pct),
-        riskProfile: riskProfile.applied,
-        isPropFirm: account_type === "prop_firm",
-        throttleActive,
-        accountCurrency: account_currency,
-        entry: lotEntry,
-        stopLoss: lotSl,
-        isSell,
-        entryZoneLow: isPending ? null : (numOrUndef((parsed as any).entry_zone_low) ?? null),
-        entryZoneHigh: isPending ? null : (numOrUndef((parsed as any).entry_zone_high) ?? null),
-      });
-      suggested_lot_size = r.lot ?? undefined;
-      if (r.belowMinimum) (parsed as any).suggested_lot_below_min = true;
-    }
+    const isPendingForLot = typeof parsed.entry !== "number" && typeof parsed.pending_entry === "number";
+    const lotEntry = isPendingForLot ? (parsed.pending_entry as number) : (parsed.entry as number | null);
+    const lotSl =
+      typeof parsed.stop_loss === "number"
+        ? parsed.stop_loss
+        : (parsed.pending_stop_loss as number | null);
+    const dirStr = String(parsed.trade_bias ?? (parsed as any).direction ?? "").toUpperCase();
+    const isSellForLot =
+      dirStr.startsWith("S") ||
+      (typeof lotEntry === "number" && typeof lotSl === "number" && lotSl > lotEntry);
+    const lotResolution = resolveLotSizingForScan({
+      isBinary,
+      isManagement,
+      nonActionable: isNonActionableScanResult(parsed) || safetyDowngraded,
+      lotSizingMode: lot_sizing_mode,
+      pair: normalizedPair || data.pair,
+      market: data.market,
+      balance: current_balance,
+      riskPct: risk_per_trade_pct,
+      riskProfileApplied: riskProfile.applied,
+      isPropFirm: account_type === "prop_firm",
+      throttleActive,
+      accountCurrency: account_currency,
+      entry: lotEntry,
+      stopLoss: lotSl,
+      isSell: isSellForLot,
+      entryZoneLow: isPendingForLot ? null : (numOrUndef((parsed as any).entry_zone_low) ?? null),
+      entryZoneHigh: isPendingForLot ? null : (numOrUndef((parsed as any).entry_zone_high) ?? null),
+      isPending: isPendingForLot,
+    });
+    const suggested_lot_size = lotResolution.suggested_lot_size;
+    if (lotResolution.suggested_lot_below_min) (parsed as any).suggested_lot_below_min = true;
 
     parsed.suggested_lot_size = suggested_lot_size;
     parsed.user_lot_size = data.user_lot_size;
     parsed.lot_sizing_mode = lot_sizing_mode;
+    parsed.elevated_risk_confirmed = Boolean((data as any).confirm_higher_risk);
     delete (parsed as any).__risk_cap_flag;
+
+    reconcilePostNormalizationScanResult(parsed, {
+      isBinary,
+      isManagement,
+      safetyDowngraded,
+      profile: profileContext,
+      suggestedLotSize: suggested_lot_size,
+      suggestedLotBelowMin: lotResolution.suggested_lot_below_min,
+      lotSizingNote: lotResolution.lot_sizing_note,
+      actualPlannedCashRisk: lotResolution.actual_planned_cash_risk,
+      closedLossesToday,
+      throttleActive,
+      dailyRealizedLossStatus: dailyLossSummary.status,
+      openPositionsProvided: inputPositions.length > 0,
+    });
 
     // Section 5B reporting: what was ACTUALLY used for sizing this scan.
     parsed.risk_profile_applied = riskProfile.applied;
@@ -1473,7 +1584,14 @@ export async function runAnalysis(
       scan_audit: {
         account_type,
         active_model: parsed.active_model ?? null,
+        requested_model: requestedModel,
+        responding_model: geminiModel,
+        gemini_model: geminiModel,
+        fallback_used: fallbackUsed,
+        raw_trade_bias: rawTradeBias,
+        normalized_verdict: parsed.trade_bias ?? null,
         prompt_version: promptVersion,
+        prompt_hash: promptHash,
         kill_zone: (parsed as any).kill_zone ?? (parsed as any).killzone ?? data.session_context ?? null,
         entry_order_type: parsed.entry_order_type ?? parsed.pending_order_type ?? null,
         entry_zone_low: parsed.entry_zone_low ?? parsed.entry ?? parsed.pending_entry ?? null,
@@ -1484,7 +1602,12 @@ export async function runAnalysis(
         safety_check_reason: safetyReason,
         safety_original_reason: originalSafetyReason,
         retry_used: safetyRetryUsed,
+        repair_used: safetyRetryUsed,
+        repair_requested_model: repairRequestedModel,
+        repair_responding_model: repairRespondingModel,
+        repair_fallback_used: repairFallbackUsed,
         safety_downgraded: safetyDowngraded,
+        confirmation_downgraded: confirmationCheck.blockedForConfirmation,
         reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
         scan_job_id: ctx.scanJobId ?? null,
         ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
@@ -1595,14 +1718,19 @@ export async function runAnalysis(
       "@/lib/scan-field-map"
     );
     const gateTally = countGates(parsed);
+    const autoPostDecision = canAutoPostScanResult({
+      autoPostEnabled,
+      binaryResult,
+      safetyDowngraded,
+      parsed,
+      actionable,
+      hasPending,
+      gateTally,
+      liveThreshold: AUTO_POST_GATE_RATIO,
+      pendingThreshold: PENDING_AUTO_POST_GATE_RATIO,
+    });
     let shouldNotifyFollowers = false;
-    if (
-      autoPostEnabled &&
-      actionable &&
-      !binaryResult &&
-      gateTally.total > 0 &&
-      gateTally.ratio >= AUTO_POST_GATE_RATIO
-    ) {
+    if (autoPostDecision.live) {
       const AUTO_POST_UNLOCK_COST = 50;
       const { error: shareErr } = await ctx.supabase
         .from("trades")
@@ -1622,14 +1750,7 @@ export async function runAnalysis(
     // hasn't triggered yet. Gate floor is 40% of gates (2/5 on v23) vs 60% for
     // live calls: a valid R:R alone isn't confluence, and viewers pay before
     // anything triggers.
-    if (
-      autoPostEnabled &&
-      hasPending &&
-      !actionable &&
-      !binaryResult &&
-      gateTally.total > 0 &&
-      gateTally.ratio >= PENDING_AUTO_POST_GATE_RATIO
-    ) {
+    if (autoPostDecision.pending) {
       const PENDING_AUTO_POST_UNLOCK_COST = 20;
       const { error: pendShareErr } = await ctx.supabase
         .from("trades")
