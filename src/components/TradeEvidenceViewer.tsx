@@ -35,6 +35,8 @@ export function TradeEvidenceViewer({
   badgeLabel,
   platform,
   isVerified,
+  didNotTake = false,
+  fetchEvidenceUrl,
   open,
   onOpenChange,
 }: {
@@ -44,6 +46,13 @@ export function TradeEvidenceViewer({
   badgeLabel: string;
   platform: OutcomePlatform | null;
   isVerified: boolean;
+  didNotTake?: boolean;
+  fetchEvidenceUrl?: (
+    tradeId: string,
+  ) => Promise<
+    | { ok: true; url: string; expiresIn: number }
+    | { ok: false; reason: string }
+  >;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -66,7 +75,9 @@ export function TradeEvidenceViewer({
     setStatus("loading");
     setErrorReason(null);
     try {
-      const res = await getTradeEvidenceUrl({ data: { tradeId } });
+      const res = fetchEvidenceUrl
+        ? await fetchEvidenceUrl(tradeId)
+        : await getTradeEvidenceUrl({ data: { tradeId } });
       if (!res.ok) {
         setSignedUrl(null);
         setErrorReason(res.reason || "Trade evidence is currently unavailable.");
@@ -80,7 +91,7 @@ export function TradeEvidenceViewer({
       setErrorReason(err instanceof Error ? err.message : "Could not load trade evidence.");
       setStatus("error");
     }
-  }, [tradeId]);
+  }, [fetchEvidenceUrl, tradeId]);
 
   useEffect(() => {
     if (!open) {
@@ -196,7 +207,9 @@ export function TradeEvidenceViewer({
           <DialogDescription className="text-[11px] text-muted-foreground">
             {isVerified
               ? "Verified outcome screenshot"
-              : "User-reported outcome evidence · separate from leaderboard verification"}
+              : didNotTake
+                ? "Didn't Take Trade evidence · unverified & separate from leaderboard metrics"
+                : "User-reported outcome evidence · not automatically verified"}
           </DialogDescription>
         </DialogHeader>
 

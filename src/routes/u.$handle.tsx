@@ -2,11 +2,13 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Loader2, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { AccountabilityBadgePill } from "@/components/AccountabilityBadgePill";
+import { AccountabilityStatsCard } from "@/components/AccountabilityStatsCard";
 import { TradeCard } from "@/components/TradeCard";
 import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
 import { useSession } from "@/lib/session";
-import { FEED_TRADE_COLUMNS, useFollowing } from "@/lib/feed";
+import { FEED_TRADE_COLUMNS, useFollowing, useTraderAccountabilityBatch } from "@/lib/feed";
 import { useFollowMutation } from "@/lib/follow";
 import { avatarFor } from "@/lib/mock";
 import type { Creator, FeedTrade } from "@/lib/feed";
@@ -57,6 +59,8 @@ function PublicProfile() {
   });
 
   const creatorId = profileQ.data?.id;
+  const accountabilityQ = useTraderAccountabilityBatch(creatorId ? [creatorId] : []);
+  const accountability = creatorId ? accountabilityQ.data?.get(creatorId) : undefined;
   const tradesQ = useQuery({
     queryKey: ["publicProfile", "trades", creatorId],
     enabled: !!creatorId,
@@ -121,9 +125,13 @@ function PublicProfile() {
           className="h-16 w-16 shrink-0 rounded-2xl border border-border/60"
         />
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <h1 className="truncate text-xl font-black">@{profile.handle}</h1>
             <ShieldCheck className="h-4 w-4 shrink-0 text-primary" />
+            <AccountabilityBadgePill
+              badge={accountability?.badge}
+              reportingPct={accountability?.reportingPct}
+            />
           </div>
           <div className="truncate text-[11px] text-muted-foreground">
             {profile.display_name || "Trader"} · {(profile.followers_count ?? 0).toLocaleString()} followers
@@ -166,6 +174,8 @@ function PublicProfile() {
         />
       </div>
 
+      <AccountabilityStatsCard summary={accountability} />
+
       <h2 className="mt-6 text-sm font-bold">Shared setups</h2>
       <div className="mt-2 space-y-3">
         {tradesQ.isLoading ? (
@@ -182,6 +192,7 @@ function PublicProfile() {
               key={t.id}
               trade={t}
               creator={profile}
+              accountability={accountability}
               isUnlocked={unlockedIds.has(t.id)}
               isFollowing={isFollowing}
             />

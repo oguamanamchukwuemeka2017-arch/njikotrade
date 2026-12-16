@@ -3,6 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useSession } from "@/lib/session";
 import { expiresAt } from "@/lib/expiry";
+import { getTraderAccountabilityBatch } from "@/lib/trader-accountability.functions";
+import type { TraderAccountabilitySummary } from "@/lib/trader-accountability";
 
 /** Shared column list so feed and profile cards get identical trade shapes. */
 export const FEED_TRADE_COLUMNS =
@@ -138,6 +140,8 @@ export function useFeed() {
     },
   });
 
+  const accountabilityQ = useTraderAccountabilityBatch(userIds);
+
   const unlocksQ = useQuery({
     // Keyed by user only — the previous per-trade-id key thrashed the cache on
     // every feed refresh and re-queried on each poll.
@@ -162,6 +166,7 @@ export function useFeed() {
     },
     trades,
     creators: creatorsQ.data ?? new Map<string, Creator>(),
+    accountability: accountabilityQ.data ?? new Map<string, TraderAccountabilitySummary>(),
     unlockedIds: unlocksQ.data ?? new Set<string>(),
   };
 }
@@ -265,6 +270,27 @@ export function orderFeedWithFocusedTrade(
   if (idx <= 0) return merged;
   const target = merged[idx];
   return [target, ...merged.slice(0, idx), ...merged.slice(idx + 1)];
+}
+
+/**
+ * Batched creator accountability summary query (<= 50 creators per call, zero N+1).
+ */
+export function useTraderAccountabilityBatch(userIds: readonly string[]) {
+  const uniqueIds = useMemo(
+    () => Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean))).sort().slice(0, 50),
+    [userIds],
+  );
+  return useQuery({
+    queryKey: ["feed", "accountability", uniqueIds.join(",")],
+    enabled: uniqueIds.length > 0,
+    staleTime: 60_000,
+    retry: 1,
+    placeholderData: (prev) => prev,
+    queryFn: async () => {
+      const record = await getTraderAccountabilityBatch({ data: { userIds: uniqueIds } });
+      return new Map<string, TraderAccountabilitySummary>(Object.entries(record));
+    },
+  });
 }
 
 /** Fetches a single shared trade post (and its creator) for exact-post deep links. */

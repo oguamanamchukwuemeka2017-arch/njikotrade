@@ -82,6 +82,12 @@ const SetCreatorFlagsSchema = StepUpInputSchema.extend({
 
 const ListTradesSchema = StepUpInputSchema.extend({
   filter: z.enum(["All", "OPEN", "PENDING", "WIN", "LOSS", "BE", "VOID"]).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  offset: z.number().int().min(0).max(10_000).optional(),
+});
+
+const TradeEvidenceSchema = StepUpInputSchema.extend({
+  tradeId: z.string().uuid(),
 });
 
 const SetTradeStatusSchema = StepUpInputSchema.extend({
@@ -325,7 +331,22 @@ export const adminListTrades = createServerFn({ method: "POST" })
       authSessionId: getAuthSessionId(context.claims),
       stepUpToken: data.stepUpToken,
       filter: data.filter,
+      limit: data.limit,
+      offset: data.offset,
     })) as Record<string, string | number | boolean | null>[];
+  });
+
+export const adminGetTradeEvidenceUrl = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => TradeEvidenceSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { adminGetTradeEvidenceUrlServer } = await import("@/lib/admin-security.server");
+    return adminGetTradeEvidenceUrlServer({
+      actorUserId: context.userId,
+      authSessionId: getAuthSessionId(context.claims),
+      stepUpToken: data.stepUpToken,
+      tradeId: data.tradeId,
+    });
   });
 
 export const setTradeStatusAdmin = createServerFn({ method: "POST" })

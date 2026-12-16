@@ -29,6 +29,8 @@ import { computeLotSize } from "@/lib/lot-size";
 import { latestEntryLine } from "@/lib/latest-entry";
 import { hasResultValue, resultValue, resultRewardRatio, resolveDisplayScore, showPendingResult } from "@/lib/result-display";
 import { OUTCOME_PLATFORM_LABELS, resolveTradeOutcomeDisplay } from "@/lib/trade-outcomes";
+import type { TraderAccountabilitySummary } from "@/lib/trader-accountability";
+import { AccountabilityBadgePill } from "@/components/AccountabilityBadgePill";
 import { useAdNetworks, usePostAdUnlockStatus, useClaimPostAdUnlock, playRewardedAd } from "@/lib/ads";
 
 async function downloadTrade(trade: FeedTrade, handle?: string, lot?: number | null) {
@@ -79,6 +81,7 @@ const marketTag = (m: string) => {
 export function TradeCard({
   trade,
   creator,
+  accountability,
   isUnlocked,
   showDownload,
   isFollowing,
@@ -87,6 +90,7 @@ export function TradeCard({
 }: {
   trade: FeedTrade;
   creator?: Creator;
+  accountability?: TraderAccountabilitySummary;
   isUnlocked: boolean;
   showDownload?: boolean;
   isFollowing?: boolean;
@@ -299,10 +303,15 @@ export function TradeCard({
             <img src={avatar} alt="" className="h-10 w-10 shrink-0 rounded-full border border-border/60" />
           </CreatorLink>
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <CreatorLink handle={creator?.handle} className="truncate text-sm font-bold">
                 {handle}
               </CreatorLink>
+              <AccountabilityBadgePill
+                badge={accountability?.badge}
+                reportingPct={accountability?.reportingPct}
+                compact
+              />
               {!isMine && (
                 <button
                   onClick={() => {

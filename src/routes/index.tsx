@@ -12,6 +12,7 @@ import {
   useFeed,
   useFeedTradeById,
   useTopTraders,
+  useTraderAccountabilityBatch,
   useFollowing,
   useCreatorSearch,
 } from "@/lib/feed";
@@ -68,7 +69,7 @@ function Feed() {
   const [scope, setScope] = useState("All");
   const [market, setMarket] = useState("All");
   const [search, setSearch] = useState("");
-  const { trades, creators, unlockedIds, isLoading, isError, refetch } = useFeed();
+  const { trades, creators, accountability, unlockedIds, isLoading, isError, refetch } = useFeed();
   const hasTargetInFeed = Boolean(targetTradeId && trades.some((t) => t.id === targetTradeId));
   const focusedQ = useFeedTradeById(targetTradeId, Boolean(targetTradeId && !hasTargetInFeed));
   const focusedResolvedTrade = hasTargetInFeed
@@ -86,6 +87,11 @@ function Feed() {
   const following = followingQ.data ?? new Set<string>();
   const followMut = useFollowMutation();
   const creatorResults = useCreatorSearch(search);
+
+  const focusedCreatorId = focusedQ.data?.creator?.id;
+  const focusedAcctQ = useTraderAccountabilityBatch(
+    focusedCreatorId && !accountability.has(focusedCreatorId) ? [focusedCreatorId] : [],
+  );
 
   const mergedCreators = useMemo(() => {
     const fc = focusedQ.data?.creator;
@@ -378,6 +384,7 @@ function Feed() {
               key={t.id}
               trade={t}
               creator={mergedCreators.get(t.user_id)}
+              accountability={accountability.get(t.user_id) ?? focusedAcctQ.data?.get(t.user_id)}
               isUnlocked={unlockedIds.has(t.id)}
               isFollowing={following.has(t.user_id)}
               isShared

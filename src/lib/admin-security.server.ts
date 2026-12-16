@@ -162,7 +162,13 @@ export type AdminSecurityDeps = {
     creatorAccess?: boolean | null;
     payoutApproved?: boolean | null;
   }) => Promise<void>;
-  listTrades: (filter: AdminTradeFilter) => Promise<Record<string, unknown>[]>;
+  listTrades: (
+    filter: AdminTradeFilter,
+    opts?: { limit?: number; offset?: number },
+  ) => Promise<Record<string, unknown>[]>;
+  getTradeEvidenceUrl?: (
+    tradeId: string,
+  ) => Promise<{ ok: true; url: string; expiresIn: number } | { ok: false; reason: string }>;
   setTradeStatus: (input: {
     actorUserId: string;
     tradeId: string;
@@ -480,14 +486,16 @@ export async function defaultAdminSecurityDeps(): Promise<AdminSecurityDeps> {
       if (error) throw new Error(error.message);
     },
 
-    async listTrades(filter) {
+    async listTrades(filter, opts) {
+      const limit = Math.min(Math.max(Number(opts?.limit ?? 50), 1), 100);
+      const offset = Math.max(Number(opts?.offset ?? 0), 0);
       let q = admin
         .from("trades")
         .select(
-          "id,user_id,market,pair,timeframe,trade_type,status,score,created_at,shared,settled_at,execution_state,user_outcome,outcome_target,outcome_provenance,settlement_verified,verification_method",
+          "id,user_id,market,pair,timeframe,trade_type,status,score,created_at,shared,settled_at,execution_state,user_outcome,outcome_target,outcome_platform,outcome_provenance,settlement_verified,verification_method,settlement_note,settlement_proof_path",
         )
         .order("created_at", { ascending: false })
-        .limit(50);
+        .range(offset, offset + limit - 1);
 
       if (filter === "WIN" || filter === "LOSS" || filter === "BE" || filter === "VOID") {
         q = q.or(`status.eq.${filter},user_outcome.eq.${filter}`);
@@ -499,7 +507,43 @@ export async function defaultAdminSecurityDeps(): Promise<AdminSecurityDeps> {
 
       const { data, error } = await q;
       if (error) throw new Error(error.message);
-      return (data ?? []) as Record<string, unknown>[];
+      // Never return private settlement_proof_path strings to the browser; expose boolean has_proof only.
+      return ((data ?? []) as Array<Record<string, unknown>>).map((row) => {
+        const { settlement_proof_path, ...safeRow } = row;
+        return {
+          ...safeRow,
+          has_proof: Boolean(settlement_proof_path),
+        };
+      });
+    },
+
+    async getTradeEvidenceUrl(tradeId) {
+      const { isValidLegacyUploadObjectPath, isValidTradeProofObjectPath } = await import(
+        "@/lib/trade-outcomes"
+      );
+      const { data: row, error } = await admin
+        .from("trades")
+        .select("id,user_id,settlement_proof_path")
+        .eq("id", tradeId)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      if (!row || !row.settlement_proof_path) {
+        return { ok: false as const, reason: "Trade evidence screenshot is unavailable." };
+      }
+      const proofPath = String(row.settlement_proof_path).trim();
+      const validScoped =
+        isValidTradeProofObjectPath(String(row.user_id ?? ""), String(row.id ?? ""), proofPath) ||
+        isValidLegacyUploadObjectPath(String(row.user_id ?? ""), proofPath);
+      if (!validScoped) {
+        return { ok: false as const, reason: "Trade evidence path is invalid." };
+      }
+      const { data: signed, error: signErr } = await admin.storage
+        .from("chart-uploads")
+        .createSignedUrl(proofPath, 600);
+      if (signErr || !signed?.signedUrl) {
+        return { ok: false as const, reason: "Could not load trade evidence screenshot." };
+      }
+      return { ok: true as const, url: String(signed.signedUrl), expiresIn: 600 };
     },
 
     async setTradeStatus({ actorUserId, tradeId, status }) {
@@ -1326,11 +1370,15 @@ export async function adminListTradesServer(
     authSessionId?: string | null;
     stepUpToken?: string | null;
     filter?: AdminTradeFilter;
+    limit?: number;
+    offset?: number;
   },
   depsArg?: AdminSecurityDeps,
 ): Promise<Record<string, unknown>[]> {
   const deps = depsArg ?? (await defaultAdminSecurityDeps());
   const filter = input.filter ?? "All";
+  const limit = Math.min(Math.max(input.limit ?? 50, 1), 100);
+  const offset = Math.max(input.offset ?? 0, 0);
   return runAuditedAdminAction(
     {
       actorUserId: input.actorUserId,
@@ -1338,11 +1386,46 @@ export async function adminListTradesServer(
       stepUpToken: input.stepUpToken,
       action: "admin_trades.list",
       resourceType: "trades",
-      metadata: { filter },
+      metadata: { filter, limit, offset },
     },
     deps,
-    () => deps.listTrades(filter),
-    (rows) => ({ filter, count: rows.length }),
+    () => deps.listTrades(filter, { limit, offset }),
+    (rows) => ({ filter, limit, offset, count: rows.length }),
+  );
+}
+
+/**
+ * Generates a short-lived signed evidence URL for step-up-verified administrators
+ * reviewing user-submitted outcome proofs. Read-only: never alters `settlement_verified`.
+ */
+export async function adminGetTradeEvidenceUrlServer(
+  input: {
+    actorUserId: string;
+    authSessionId?: string | null;
+    stepUpToken?: string | null;
+    tradeId: string;
+  },
+  depsArg?: AdminSecurityDeps,
+): Promise<{ ok: true; url: string; expiresIn: number } | { ok: false; reason: string }> {
+  const deps = depsArg ?? (await defaultAdminSecurityDeps());
+  return runAuditedAdminAction(
+    {
+      actorUserId: input.actorUserId,
+      authSessionId: input.authSessionId,
+      stepUpToken: input.stepUpToken,
+      action: "trade.evidence.view",
+      resourceType: "trades",
+      resourceId: input.tradeId,
+      metadata: {},
+    },
+    deps,
+    async () => {
+      if (!deps.getTradeEvidenceUrl) {
+        return { ok: false as const, reason: "Trade evidence inspection is unavailable." };
+      }
+      return deps.getTradeEvidenceUrl(input.tradeId);
+    },
+    (res) => ({ hasUrl: res.ok }),
   );
 }
 

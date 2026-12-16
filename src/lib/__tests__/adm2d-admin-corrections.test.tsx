@@ -321,7 +321,7 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
     vi.clearAllMocks();
     resetAllHarness();
     hookState.queryResults.set(JSON.stringify(["admin", "trades", "All", null]), sampleTrades);
-    hookState.queryResults.set(JSON.stringify(["admin", "metrics"]), {
+    hookState.queryResults.set(JSON.stringify(["admin", "metrics", null]), {
       users: 42,
       trades: 120,
       shared: 80,
@@ -453,8 +453,8 @@ describe("ADM-2D/E — Final Admin Corrections", () => {
     const overviewHtml = renderToStaticMarkup(
       React.createElement(AdminSectionContent, { section: "overview" }),
     );
-    expect(overviewHtml).toContain("Legacy top-up credits (CR)");
-    expect(overviewHtml).toContain("Incomplete legacy metric (excludes subscriptions until Phase 9C)");
+    expect(overviewHtml).toContain("Scan executions");
+    expect(overviewHtml).toContain("legacy CR top-ups");
     expect(overviewHtml).toContain("Anomalous historical ROI values require investigation");
     expect(overviewHtml).toContain("Anomalous ROI · review");
     expect(overviewHtml).toContain("3840.0%");

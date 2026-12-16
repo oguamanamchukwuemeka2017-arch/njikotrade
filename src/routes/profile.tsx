@@ -9,7 +9,9 @@ import { CommunitySection } from "@/components/CommunityLinks";
 import { supabase } from "@/integrations/supabase/client";
 import { useSession, useMyProfile } from "@/lib/session";
 import { avatarFor } from "@/lib/mock";
-import { FEED_TRADE_COLUMNS, type FeedTrade } from "@/lib/feed";
+import { FEED_TRADE_COLUMNS, useTraderAccountabilityBatch, type FeedTrade } from "@/lib/feed";
+import { AccountabilityBadgePill } from "@/components/AccountabilityBadgePill";
+import { AccountabilityStatsCard } from "@/components/AccountabilityStatsCard";
 import { ManualSignalSheet } from "@/components/ManualSignalSheet";
 import { UnreportedSetupsSection } from "@/components/UnreportedSetupsSection";
 import { manualSignalEligibility, manualSignalTier } from "@/lib/creator-tier";
@@ -33,6 +35,8 @@ function Profile() {
   const session = useSession();
   const navigate = useNavigate();
   const { data: profile, isLoading } = useMyProfile();
+  const accountabilityQ = useTraderAccountabilityBatch(profile?.id ? [profile.id] : []);
+  const accountability = profile?.id ? accountabilityQ.data?.get(profile.id) : undefined;
   const [signalOpen, setSignalOpen] = useState(false);
   // Shared and private trades are fetched separately: a single limited query over
   // all trades let a busy scanner's private scans push shared posts past the cutoff.
@@ -93,9 +97,13 @@ function Profile() {
       <div className="mt-1 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4">
         <img src={avatar} alt="" className="h-16 w-16 shrink-0 rounded-2xl border border-border/60" />
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <h1 className="truncate text-xl font-black">{handle}</h1>
             <ShieldCheck className="h-4 w-4 shrink-0 text-primary" />
+            <AccountabilityBadgePill
+              badge={accountability?.badge}
+              reportingPct={accountability?.reportingPct}
+            />
           </div>
           <div className="truncate text-[11px] text-muted-foreground">
             {profile.display_name || "Trader"} · {new Date(profile.created_at).toLocaleDateString(undefined, { month: "short", year: "numeric" })}
@@ -149,6 +157,8 @@ function Profile() {
           </div>
         ))}
       </div>
+
+      <AccountabilityStatsCard summary={accountability} isOwnProfile />
 
       <Button variant="neon" className="mt-4 w-full rounded-full">Edit profile</Button>
       {eligibility.eligible ? (
@@ -214,6 +224,7 @@ function Profile() {
                 win_rate: Number(profile.win_rate),
               }}
               isUnlocked
+              accountability={accountability}
               showDownload
               isShared
             />

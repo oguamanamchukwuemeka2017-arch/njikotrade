@@ -19,9 +19,10 @@ import { ReferralAffiliateSection } from "@/components/admin/ReferralAffiliateSe
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import {
-  Search, Check, X, RotateCw, ShieldOff, Lock, Plus, Pencil, Loader2,
+  Search, Check, X, RotateCw, ShieldOff, Lock, Plus, Pencil, Loader2, Camera,
 } from "lucide-react";
 import { AdminActionConfirmDialog } from "@/components/admin/AdminConfirmDialog";
+import { TradeEvidenceViewer } from "@/components/TradeEvidenceViewer";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -31,7 +32,11 @@ import { useSession } from "@/lib/session";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { expiresAt } from "@/lib/expiry";
-import { resolveTradeOutcomeDisplay } from "@/lib/trade-outcomes";
+import {
+  OUTCOME_PLATFORM_LABELS,
+  normalizeOutcomePlatform,
+  resolveTradeOutcomeDisplay,
+} from "@/lib/trade-outcomes";
 import { FieldMapCard } from "@/components/admin/FieldMapCard";
 import { VideoLibraryCard } from "@/components/admin/VideoLibraryCard";
 import { MonetizationCard } from "@/components/admin/MonetizationCard";
@@ -1039,9 +1044,12 @@ export type AdminModerationTradeRow = {
   execution_state?: string | null;
   user_outcome?: string | null;
   outcome_target?: string | null;
+  outcome_platform?: string | null;
   outcome_provenance?: string | null;
   settlement_verified?: boolean | null;
   verification_method?: string | null;
+  settlement_note?: string | null;
+  has_proof?: boolean | null;
 };
 
 export function filterAdminTrades<T extends AdminModerationTradeRow>(
@@ -1072,14 +1080,26 @@ type PendingTradeOverride = {
   pair: string;
   timeframe: string;
   currentStatus: string;
-  nextStatus: "WIN" | "LOSS" | "VOID" | "PENDING";
+  nextStatus: "WIN" | "LOSS" | "BE" | "VOID" | "PENDING";
 };
+
+const ADMIN_TRADES_PAGE_SIZE = 50;
 
 export function TradesTab() {
   const qc = useQueryClient();
   const { token, handleStepUpError } = useAdminStepUp();
   const [filter, setFilter] = useState<AdminTradeFilter>("All");
+  const [page, setPage] = useState(0);
   const [pendingOverride, setPendingOverride] = useState<PendingTradeOverride | null>(null);
+  const [inspectingProof, setInspectingProof] = useState<{
+    tradeId: string;
+    pair: string;
+    timeframe: string;
+    badgeLabel: string;
+    platform: ReturnType<typeof normalizeOutcomePlatform>;
+    isVerified: boolean;
+    didNotTake: boolean;
+  } | null>(null);
   const inFlightRef = useRef(false);
   const filters: { label: string; k: AdminTradeFilter }[] = [
     { label: "All", k: "All" },
@@ -1091,13 +1111,15 @@ export function TradesTab() {
     { label: "VOID", k: "VOID" },
   ];
   const tradesQ = useQuery({
-    queryKey: ["admin", "trades", filter, token],
+    queryKey: page === 0 ? ["admin", "trades", filter, token] : ["admin", "trades", filter, page, token],
     queryFn: async () => {
       try {
         const data = await adminListTrades({
           data: {
             stepUpToken: token ?? undefined,
             filter,
+            limit: ADMIN_TRADES_PAGE_SIZE,
+            offset: page * ADMIN_TRADES_PAGE_SIZE,
           },
         });
         return filterAdminTrades((data ?? []) as AdminModerationTradeRow[], filter);
@@ -1108,7 +1130,7 @@ export function TradesTab() {
     },
   });
   const setStatus = useMutation({
-    mutationFn: async (vars: { id: string; status: "WIN" | "LOSS" | "VOID" | "PENDING" }) => {
+    mutationFn: async (vars: { id: string; status: "WIN" | "LOSS" | "BE" | "VOID" | "PENDING" }) => {
       await setTradeStatusAdmin({
         data: {
           stepUpToken: token ?? undefined,
@@ -1132,30 +1154,65 @@ export function TradesTab() {
     inFlightRef.current = true;
     setStatus.mutate({ id: pendingOverride.id, status: pendingOverride.nextStatus });
   };
+  const rows = tradesQ.data ?? [];
   return (
     <div>
-      <div className="flex flex-wrap items-center gap-2">
-        {filters.map((f) => (
-          <button
-            key={f.k}
-            onClick={() => setFilter(f.k)}
-            className={cn(
-              "rounded-full border px-3 py-1 text-[11px] font-semibold",
-              filter === f.k ? "border-primary bg-primary text-primary-foreground" : "border-border/60 bg-card text-muted-foreground",
-            )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {filters.map((f) => (
+            <button
+              key={f.k}
+              onClick={() => {
+                setFilter(f.k);
+                setPage(0);
+              }}
+              className={cn(
+                "rounded-full border px-3 py-1 text-[11px] font-semibold",
+                filter === f.k ? "border-primary bg-primary text-primary-foreground" : "border-border/60 bg-card text-muted-foreground",
+              )}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={page === 0 || tradesQ.isFetching}
+            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            className="h-7 px-2 text-[11px]"
           >
-            {f.label}
-          </button>
-        ))}
+            Prev
+          </Button>
+          <span className="tabular-nums">Page {page + 1}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={rows.length < ADMIN_TRADES_PAGE_SIZE || tradesQ.isFetching}
+            onClick={() => setPage((p) => p + 1)}
+            className="h-7 px-2 text-[11px]"
+          >
+            Next
+          </Button>
+        </div>
       </div>
       <div className="mt-3 space-y-2">
         {tradesQ.isLoading && <div className="text-xs text-muted-foreground">Loading trades…</div>}
         {tradesQ.data && tradesQ.data.length === 0 && <div className="text-xs text-muted-foreground">No trades in this filter.</div>}
-        {(tradesQ.data ?? []).map((t) => {
+        {rows.map((t) => {
           const needsSettling =
             !t.settled_at && Date.now() >= expiresAt(t.created_at, t.trade_type, t.timeframe);
           const display = resolveTradeOutcomeDisplay(t);
           const executionLabel = t.execution_state ?? display.executionState;
+          const platform = normalizeOutcomePlatform(t.outcome_platform);
+          const badgeDisplay = display.didNotTake
+            ? "Didn't take trade (Void)"
+            : display.badgeKey === "VOID"
+              ? "VOID (Cancelled/Closed)"
+              : display.badgeLabel;
           return (
           <div key={t.id} className={cn(
             "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-2xl border bg-card p-3",
@@ -1165,7 +1222,7 @@ export function TradesTab() {
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="truncate text-sm font-bold">{t.pair} · {t.timeframe}</span>
                 <span className="rounded-full border border-border/60 bg-secondary px-1.5 py-0.5 text-[9px] font-bold uppercase text-foreground">
-                  {display.badgeLabel}
+                  {badgeDisplay}
                 </span>
                 <span className="text-[10px] text-muted-foreground">({t.status})</span>
                 {needsSettling && (
@@ -1189,7 +1246,7 @@ export function TradesTab() {
                   {display.isVerified
                     ? "Verified"
                     : display.isUserReported
-                      ? "Creator-reported"
+                      ? "Creator-reported (Unverified)"
                       : "Unsettled"}
                 </span>
                 <span className="rounded-full border border-border/60 bg-background/60 px-1.5 py-0.5 text-muted-foreground">
@@ -1197,7 +1254,7 @@ export function TradesTab() {
                 </span>
                 {t.user_outcome && (
                   <span className="rounded-full border border-border/60 bg-background/60 px-1.5 py-0.5 text-muted-foreground">
-                    Reported: {t.user_outcome}
+                    Reported: {display.didNotTake ? "Didn't take (VOID)" : t.user_outcome}
                   </span>
                 )}
                 {display.outcomeTarget && (
@@ -1205,18 +1262,47 @@ export function TradesTab() {
                     Target: {display.outcomeTarget}
                   </span>
                 )}
+                {platform && (
+                  <span className="rounded-full border border-border/60 bg-background/60 px-1.5 py-0.5 text-muted-foreground">
+                    {OUTCOME_PLATFORM_LABELS[platform]}
+                  </span>
+                )}
                 {t.outcome_provenance && (
                   <span className="rounded-full border border-border/60 bg-background/60 px-1.5 py-0.5 text-muted-foreground">
                     Provenance: {t.outcome_provenance}
                   </span>
                 )}
+                {t.has_proof && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      setInspectingProof({
+                        tradeId: t.id,
+                        pair: t.pair,
+                        timeframe: t.timeframe,
+                        badgeLabel: badgeDisplay,
+                        platform,
+                        isVerified: display.isVerified,
+                        didNotTake: display.didNotTake,
+                      })
+                    }
+                    className="h-6 gap-1 rounded-full border-primary/40 bg-primary/10 px-2 text-[10px] font-bold text-primary hover:bg-primary/20"
+                  >
+                    <Camera className="h-3 w-3" />
+                    View proof
+                  </Button>
+                )}
               </div>
             </div>
-            <div className="flex gap-1">
+            <div className="flex flex-wrap justify-end gap-1">
               <button title="Win" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "WIN" })}
                 className="grid h-8 w-8 place-items-center rounded-full bg-success/15 text-success"><Check className="h-4 w-4" /></button>
               <button title="Loss" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "LOSS" })}
                 className="grid h-8 w-8 place-items-center rounded-full bg-destructive/15 text-destructive"><X className="h-4 w-4" /></button>
+              <button title="Break-even" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "BE" })}
+                className="grid h-8 w-8 place-items-center rounded-full bg-warning/15 text-warning text-[10px] font-black">BE</button>
               <button title="Void" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "VOID" })}
                 className="grid h-8 w-8 place-items-center rounded-full bg-muted text-muted-foreground"><RotateCw className="h-4 w-4" /></button>
               <button title="Pending" disabled={setStatus.isPending} onClick={() => !setStatus.isPending && setPendingOverride({ id: t.id, pair: t.pair, timeframe: t.timeframe, currentStatus: t.status, nextStatus: "PENDING" })}
@@ -1226,6 +1312,27 @@ export function TradesTab() {
           );
         })}
       </div>
+      {inspectingProof && (
+        <TradeEvidenceViewer
+          tradeId={inspectingProof.tradeId}
+          pair={inspectingProof.pair}
+          timeframe={inspectingProof.timeframe}
+          badgeLabel={inspectingProof.badgeLabel}
+          platform={inspectingProof.platform}
+          isVerified={inspectingProof.isVerified}
+          didNotTake={inspectingProof.didNotTake}
+          fetchEvidenceUrl={async (tradeId) => {
+            const { adminGetTradeEvidenceUrl } = await import("@/lib/admin-security.functions");
+            return adminGetTradeEvidenceUrl({
+              data: { stepUpToken: token ?? undefined, tradeId },
+            });
+          }}
+          open={true}
+          onOpenChange={(open) => {
+            if (!open) setInspectingProof(null);
+          }}
+        />
+      )}
       <AdminActionConfirmDialog
         open={pendingOverride !== null}
         onOpenChange={(open) => {
