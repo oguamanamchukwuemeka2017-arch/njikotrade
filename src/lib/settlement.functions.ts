@@ -7,6 +7,7 @@ import {
   OUTCOME_TARGETS,
   buildTradeProofObjectPath,
   getAvailableTradeTargets,
+  isDidNotTakeOutcome,
   isFinalUserOutcome,
   isValidLegacyUploadObjectPath,
   isValidTradeProofObjectPath,
@@ -64,6 +65,7 @@ export type ReportOutcomeDeps = {
     id: string;
     user_id: string;
     status: string;
+    execution_state?: string | null;
     settled_at: string | null;
     user_outcome?: string | null;
     tp1?: number | null;
@@ -99,6 +101,8 @@ const OUTCOME_ERROR_MESSAGES: Record<string, string> = {
   forbidden: "Only the trade creator can report its outcome.",
   already_settled: "An outcome has already been recorded for this trade.",
   invalid_state_transition: "This trade is already marked as in trade.",
+  did_not_take_blocked_in_trade:
+    "This setup is already marked Still Running (in trade); report WIN, LOSS, BREAK-EVEN, or VOID / Cancelled instead.",
   proof_not_allowed_for_execution_state:
     "Proof screenshots can only be attached when reporting a final outcome.",
   invalid_proof_path: "Proof screenshot must belong to your account and this exact trade.",
@@ -133,6 +137,19 @@ export async function reportTradeOutcomeWithDeps(
     ["WIN", "LOSS", "BE", "VOID"].includes(trade.status)
   ) {
     return { ok: false, reason: OUTCOME_ERROR_MESSAGES.already_settled };
+  }
+
+  if (
+    data.action === "VOID" &&
+    trade.execution_state === "IN_TRADE" &&
+    isDidNotTakeOutcome({
+      status: "VOID",
+      user_outcome: "VOID",
+      execution_state: "OPEN",
+      settlement_note: data.note,
+    })
+  ) {
+    return { ok: false, reason: OUTCOME_ERROR_MESSAGES.did_not_take_blocked_in_trade };
   }
 
   const trimmedProof = data.proof_path?.trim() || null;
@@ -234,11 +251,11 @@ export const reportTradeOutcome = createServerFn({ method: "POST" })
   .inputValidator((input: unknown) => ReportTradeOutcomeInput.parse(input))
   .handler(async ({ data, context }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    return reportTradeOutcomeWithDeps(context.userId, data, {
+    const outcome = await reportTradeOutcomeWithDeps(context.userId, data, {
       async loadTradeOwnerAndState(tradeId) {
         const { data: row, error } = await supabaseAdmin
           .from("trades")
-          .select("id,user_id,status,settled_at,user_outcome,tp1,tp2,tp3,tp,pending_tp,scan_audit")
+          .select("id,user_id,status,execution_state,settled_at,user_outcome,tp1,tp2,tp3,tp,pending_tp,scan_audit")
           .eq("id", tradeId)
           .maybeSingle();
         if (error) throw error;
@@ -256,6 +273,43 @@ export const reportTradeOutcome = createServerFn({ method: "POST" })
         } as never);
       },
     });
+
+    if (outcome.ok && outcome.user_outcome) {
+      // Cancel obsolete dynamic reminders tied only to this closed trade while leaving
+      // unrelated reminders and active Still Running trades untouched.
+      try {
+        const { cancelAutomaticRemindersForTrade } = await import("@/lib/scan-reminders.server");
+        await cancelAutomaticRemindersForTrade({
+          tradeId: data.tradeId,
+          userId: context.userId,
+          types: ["check_back", "setup_expiry"],
+          cancelledReason: "trade_outcome_reported",
+        });
+      } catch {
+        // Never fail a committed outcome on reminder cleanup errors.
+      }
+
+      // Inform eligible setup holders/likers once with exact-post links & self-reported label.
+      void (async () => {
+        const { notifyCommunityOutcomeHolders } = await import(
+          "@/lib/community-outcome-notifications.server"
+        );
+        await notifyCommunityOutcomeHolders({
+          tradeId: data.tradeId,
+          ownerId: context.userId,
+          result: outcome.user_outcome!,
+          provenance: "user_reported",
+          didNotTake: isDidNotTakeOutcome({
+            status: outcome.status,
+            user_outcome: outcome.user_outcome,
+            execution_state: outcome.execution_state,
+            settlement_note: data.note,
+          }),
+        });
+      })().catch(() => undefined);
+    }
+
+    return outcome;
   });
 
 export const UploadTradeOutcomeEvidenceInput = z.object({
@@ -833,48 +887,25 @@ export const settleTrade = createServerFn({ method: "POST" })
       // Reminder cleanup must not fail settlement.
     }
 
-    // Tell everyone holding this setup how it closed.
-    void notifyHolders(data.tradeId, trade.pair, data.result, context.userId).catch(() => undefined);
+    // Tell everyone holding this setup how it closed using shared dedup + exact-post pipeline.
+    void notifyHolders(data.tradeId, data.result, context.userId, verified).catch(() => undefined);
 
     return { ok: true as const, result: data.result, verified };
   });
 
-const LABEL: Record<string, string> = { WIN: "Win", LOSS: "Loss", BE: "Breakeven", VOID: "Void" };
-
-async function notifyHolders(tradeId: string, pair: string, result: string, ownerId: string) {
-  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  const { sendPushToUser } = await import("./push.server");
-
-  const [{ data: unlocks }, { data: likes }, { data: owner }] = await Promise.all([
-    supabaseAdmin.from("trade_unlocks").select("user_id").eq("trade_id", tradeId),
-    supabaseAdmin.from("trade_likes").select("user_id").eq("trade_id", tradeId),
-    supabaseAdmin.from("profiles").select("handle").eq("id", ownerId).maybeSingle(),
-  ]);
-
-  const ids = Array.from(
-    new Set([...(unlocks ?? []), ...(likes ?? [])].map((r) => r.user_id as string)),
-  ).filter((id) => id !== ownerId);
-  if (!ids.length) return;
-
-  const who = owner?.handle ? `@${owner.handle}` : "A trader";
-  const title = `${pair} settled · ${LABEL[result] ?? result}`;
-  const body = `${who} closed the ${pair} setup as ${LABEL[result] ?? result}. Review your own position.`;
-
-  await supabaseAdmin.from("notifications").insert(
-    ids.map((id) => ({
-      user_id: id,
-      actor_id: ownerId,
-      type: "settlement",
-      trade_id: tradeId,
-      title,
-      body,
-      url: "/",
-    })),
+async function notifyHolders(
+  tradeId: string,
+  result: "WIN" | "LOSS" | "BE" | "VOID",
+  ownerId: string,
+  verified: boolean,
+) {
+  const { notifyCommunityOutcomeHolders } = await import(
+    "@/lib/community-outcome-notifications.server"
   );
-
-  await Promise.all(
-    ids.map((id) =>
-      sendPushToUser(id, { title, body, url: "/", tag: `settle-${tradeId}` }).catch(() => undefined),
-    ),
-  );
+  await notifyCommunityOutcomeHolders({
+    tradeId,
+    ownerId,
+    result,
+    provenance: verified ? "screenshot_verified" : "user_reported",
+  });
 }

@@ -979,8 +979,9 @@ function TradingProfileSection() {
           <div className="min-w-0">
             <div className="text-sm font-semibold">Auto-post strong setups</div>
             <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              Live calls that pass 3 or more gates are published to your profile and the community
-              feed automatically. Turn this off to keep every scan private.
+              Live calls that pass 3 or more gates are shared to your profile and Feed as AI-generated
+              setups (separate from user-reported trades and verified outcomes). Unreported setups
+              never count as losses; turn this off to keep scans private.
             </div>
           </div>
           <button

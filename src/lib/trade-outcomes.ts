@@ -20,6 +20,20 @@ export type OutcomeTarget = (typeof OUTCOME_TARGETS)[number];
 export const OUTCOME_PLATFORMS = ["MT5", "MT4", "TRADINGVIEW", "OTHER"] as const;
 export type OutcomePlatform = (typeof OUTCOME_PLATFORMS)[number];
 
+export const DID_NOT_TAKE_NOTE = "Didn't take the trade";
+
+export function isDidNotTakeOutcome(trade: {
+  status?: string | null;
+  user_outcome?: string | null;
+  execution_state?: string | null;
+  settlement_note?: string | null;
+}): boolean {
+  const statusUpper = String(trade.user_outcome ?? trade.status ?? "").trim().toUpperCase();
+  if (statusUpper !== "VOID") return false;
+  if (trade.execution_state === "IN_TRADE") return false;
+  return /didn'?t take|did not take|not taken/i.test(String(trade.settlement_note ?? ""));
+}
+
 export const OUTCOME_PLATFORM_LABELS: Record<OutcomePlatform, string> = {
   MT5: "MetaTrader 5",
   MT4: "MetaTrader 4",
@@ -251,6 +265,8 @@ export type TradeOutcomeDisplay = {
   executionState: ExecutionState;
   isUserReported: boolean;
   isVerified: boolean;
+  didNotTake: boolean;
+  isExecutedTrade: boolean;
   outcomeTarget: OutcomeTarget | null;
   outcomePlatform: OutcomePlatform | null;
 };
@@ -279,6 +295,7 @@ export function resolveTradeOutcomeDisplay(trade: {
   verification_method?: string | null;
   settled_at?: string | null;
   settlement_verified?: boolean | null;
+  settlement_note?: string | null;
 }): TradeOutcomeDisplay {
   const statusUpper = String(trade.status ?? "").toUpperCase();
   const userOutcomeUpper = String(trade.user_outcome ?? "").toUpperCase();
@@ -313,6 +330,10 @@ export function resolveTradeOutcomeDisplay(trade: {
       resolvedFinal === "WIN" && outcomeTarget
         ? OUTCOME_TARGET_BADGE_LABELS[outcomeTarget]
         : OUTCOME_BADGE_LABELS[resolvedFinal];
+    const didNotTake =
+      resolvedFinal === "VOID" &&
+      trade.execution_state !== "IN_TRADE" &&
+      /didn'?t take|did not take|not taken/i.test(String(trade.settlement_note ?? ""));
 
     return {
       badgeKey: resolvedFinal,
@@ -321,6 +342,8 @@ export function resolveTradeOutcomeDisplay(trade: {
       executionState: resolvedFinal === "VOID" && trade.execution_state !== "IN_TRADE" ? "OPEN" : "IN_TRADE",
       isUserReported,
       isVerified,
+      didNotTake,
+      isExecutedTrade: resolvedFinal !== "VOID" || trade.execution_state === "IN_TRADE",
       outcomeTarget,
       outcomePlatform,
     };
@@ -338,6 +361,8 @@ export function resolveTradeOutcomeDisplay(trade: {
     executionState,
     isUserReported: false,
     isVerified: false,
+    didNotTake: false,
+    isExecutedTrade: executionState === "IN_TRADE",
     outcomeTarget: null,
     outcomePlatform: null,
   };

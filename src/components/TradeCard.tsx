@@ -327,20 +327,46 @@ export function TradeCard({
           </div>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-1.5">
-          {isManual && (
+          {isManual ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-[9px] font-black uppercase tracking-wider text-accent-foreground">
               <PenLine className="h-3 w-3" />
               Creator call
             </span>
+          ) : (
+            <span
+              title="Automatically generated setup — does not confirm the creator took this trade"
+              className="rounded-full border border-border/60 bg-background/70 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-muted-foreground"
+            >
+              Auto AI setup
+            </span>
+          )}
+          {!outcomeDisplay.isFinal && outcomeDisplay.badgeKey === "IN_TRADE" && (
+            <span
+              title="User-reported execution — not independently verified"
+              className="rounded-full border border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-primary"
+            >
+              User-reported in trade
+            </span>
           )}
           {outcomeDisplay.isVerified && outcomeDisplay.badgeKey === "WIN" && (
-            <span className="rounded-full border border-success/40 bg-success/10 px-1.5 py-0.5 text-[9px] font-bold uppercase text-success">
+            <span
+              title="Independently verified outcome"
+              className="rounded-full border border-success/40 bg-success/10 px-1.5 py-0.5 text-[9px] font-bold uppercase text-success"
+            >
               Verified
             </span>
           )}
           {outcomeDisplay.isUserReported && (
-            <span className="rounded-full border border-border/70 bg-muted/70 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-muted-foreground">
+            <span
+              title="User-reported outcome — does not modify verified leaderboard stats"
+              className="rounded-full border border-border/70 bg-muted/70 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-muted-foreground"
+            >
               User-reported
+            </span>
+          )}
+          {outcomeDisplay.didNotTake && (
+            <span className="rounded-full border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-muted-foreground">
+              Didn&apos;t take trade
             </span>
           )}
           {trade.unresolved && !outcomeDisplay.isFinal && (

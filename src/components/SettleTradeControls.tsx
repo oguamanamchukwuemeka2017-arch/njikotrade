@@ -38,6 +38,7 @@ import {
   type PreparedClientEvidence,
 } from "@/lib/outcome-evidence";
 import {
+  DID_NOT_TAKE_NOTE,
   OUTCOME_PLATFORMS,
   OUTCOME_PLATFORM_LABELS,
   OUTCOME_TARGET_BADGE_LABELS,
@@ -71,6 +72,7 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
   const inFlightRef = useRef(false);
   const uploadedProofRef = useRef<CachedUploadedProof | null>(null);
   const [confirm, setConfirm] = useState<FinalUserOutcome | null>(null);
+  const [confirmPreset, setConfirmPreset] = useState<"did_not_take" | null>(null);
   const [outcomeTarget, setOutcomeTarget] = useState<OutcomeTarget | null>(null);
   const [outcomePlatform, setOutcomePlatform] = useState<OutcomePlatform | null>(null);
   const [evidence, setEvidence] = useState<PreparedClientEvidence | null>(null);
@@ -107,10 +109,17 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
 
   const resetDialogState = (cleanServerUpload = true) => {
     setConfirm(null);
+    setConfirmPreset(null);
     setOutcomeTarget(null);
     setOutcomePlatform(null);
     setNote("");
     clearEvidence(cleanServerUpload);
+  };
+
+  const openOutcomeDialog = (outcome: FinalUserOutcome, preset: "did_not_take" | null = null) => {
+    setConfirm(outcome);
+    setConfirmPreset(preset);
+    setNote(preset === "did_not_take" ? DID_NOT_TAKE_NOTE : "");
   };
 
   useEffect(() => {
@@ -272,42 +281,51 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
         >
           <Play className="h-3.5 w-3.5 shrink-0" />
           <span>I&apos;M ALREADY ON THE TRADE</span>
+          <span className="text-[9px] font-medium opacity-80">· Still Running</span>
         </button>
       </div>
 
       {/* Final user-reported outcome choices */}
-      <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+      <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-5">
         <OutcomeButton
           label="WIN"
           icon={<CheckCircle2 className="h-3.5 w-3.5" />}
           tone="border-success/50 bg-success/10 text-success"
           disabled={busy}
-          onClick={() => setConfirm("WIN")}
+          onClick={() => openOutcomeDialog("WIN")}
         />
         <OutcomeButton
           label="LOSS"
           icon={<TrendingDown className="h-3.5 w-3.5" />}
           tone="border-destructive/50 bg-destructive/10 text-destructive"
           disabled={busy}
-          onClick={() => setConfirm("LOSS")}
+          onClick={() => openOutcomeDialog("LOSS")}
         />
         <OutcomeButton
           label="BREAK-EVEN"
           icon={<Minus className="h-3.5 w-3.5" />}
           tone="border-border bg-secondary text-secondary-foreground"
           disabled={busy}
-          onClick={() => setConfirm("BE")}
+          onClick={() => openOutcomeDialog("BE")}
+        />
+        <OutcomeButton
+          label="Didn't take trade"
+          icon={<XCircle className="h-3.5 w-3.5" />}
+          tone="border-border/80 bg-muted/60 text-foreground"
+          disabled={busy || isInTrade}
+          onClick={() => openOutcomeDialog("VOID", "did_not_take")}
         />
         <OutcomeButton
           label="VOID / CANCELLED"
           icon={<XCircle className="h-3.5 w-3.5" />}
           tone="border-warning/50 bg-warning/10 text-warning"
           disabled={busy}
-          onClick={() => setConfirm("VOID")}
+          onClick={() => openOutcomeDialog("VOID")}
         />
       </div>
       <p className="mt-2 text-[10px] text-muted-foreground">
-        Shown on your post and history as User-reported without altering verified leaderboard metrics.
+        Optional — shown as User-reported without altering verified stats. Unfilled or skipped setups
+        are never classified as losses.
       </p>
 
       <Dialog
@@ -320,10 +338,15 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
       >
         <DialogContent className="max-h-[90dvh] max-w-md overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Report as {confirm ? ACTION_LABEL[confirm] : ""}?</DialogTitle>
+            <DialogTitle>
+              {confirmPreset === "did_not_take"
+                ? "Mark as Didn't take the trade?"
+                : `Report as ${confirm ? ACTION_LABEL[confirm] : ""}?`}
+            </DialogTitle>
             <DialogDescription>
-              {trade.pair} {trade.timeframe} · shown on this post as User-reported. Final outcomes
-              cannot be overwritten afterward.
+              {confirmPreset === "did_not_take"
+                ? `${trade.pair} ${trade.timeframe} · records VOID (unexecuted, not a loss) as User-reported.`
+                : `${trade.pair} ${trade.timeframe} · shown on this post as User-reported. Final outcomes cannot be overwritten afterward.`}
             </DialogDescription>
           </DialogHeader>
 
@@ -487,7 +510,8 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
               confirm &&
               submitOutcome({
                 action: confirm,
-                outcomeNote: note,
+                outcomeNote:
+                  note.trim() || (confirmPreset === "did_not_take" ? DID_NOT_TAKE_NOTE : undefined),
                 selectedTarget: outcomeTarget,
                 selectedPlatform: outcomePlatform,
                 attachedEvidence: evidence,
@@ -495,7 +519,9 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
             }
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-            Confirm {confirm ? ACTION_LABEL[confirm] : ""}
+            {confirmPreset === "did_not_take"
+              ? "Confirm Didn't take trade"
+              : `Confirm ${confirm ? ACTION_LABEL[confirm] : ""}`}
           </Button>
         </DialogContent>
       </Dialog>
