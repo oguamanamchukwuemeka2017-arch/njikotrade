@@ -103,6 +103,7 @@ export function useFeed() {
           .from("trades")
           .select(FEED_TRADE_COLUMNS)
           .eq("shared", true)
+          .is("unpublished_at", null)
           .order("created_at", { ascending: false })
           .limit(50)
           .abortSignal(t.signal);
@@ -246,6 +247,26 @@ export function useCreatorSearch(term: string) {
   });
 }
 
+/**
+ * Merges an independently loaded focused trade into the feed list and pins
+ * `targetTradeId` first so deep-linked posts outside the top 50 stay immediately visible.
+ */
+export function orderFeedWithFocusedTrade(
+  trades: readonly FeedTrade[],
+  focusedTrade: FeedTrade | null | undefined,
+  targetTradeId: string | undefined,
+): FeedTrade[] {
+  const merged =
+    focusedTrade && !trades.some((t) => t.id === focusedTrade.id)
+      ? [focusedTrade, ...trades]
+      : [...trades];
+  if (!targetTradeId) return merged;
+  const idx = merged.findIndex((t) => t.id === targetTradeId);
+  if (idx <= 0) return merged;
+  const target = merged[idx];
+  return [target, ...merged.slice(0, idx), ...merged.slice(idx + 1)];
+}
+
 /** Fetches a single shared trade post (and its creator) for exact-post deep links. */
 export function useFeedTradeById(tradeId: string | undefined, enabled = true) {
   return useQuery({
@@ -258,6 +279,7 @@ export function useFeedTradeById(tradeId: string | undefined, enabled = true) {
         .select(FEED_TRADE_COLUMNS)
         .eq("id", tradeId!)
         .eq("shared", true)
+        .is("unpublished_at", null)
         .maybeSingle();
       if (error) throw error;
       if (!data) return { trade: null, creator: null };

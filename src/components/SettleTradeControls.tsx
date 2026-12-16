@@ -204,6 +204,7 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
         [
           ["feed"],
           ["profile", "myTrades"],
+          ["profile", "unreportedSetups"],
           ["publicProfile", "trades"],
           ["profile", "me"],
         ].map((key) => qc.invalidateQueries({ queryKey: key, refetchType: "all" })),

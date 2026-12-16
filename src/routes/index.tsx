@@ -1,13 +1,23 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Search, Sparkles, TrendingUp, Loader2 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { FocusedTradeStatusBanner } from "@/components/FocusedTradeStatusBanner";
 import { TradeCard } from "@/components/TradeCard";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { AI_NAME, avatarFor } from "@/lib/mock";
-import { useFeed, useFeedTradeById, useTopTraders, useFollowing, useCreatorSearch } from "@/lib/feed";
+import {
+  orderFeedWithFocusedTrade,
+  useFeed,
+  useFeedTradeById,
+  useTopTraders,
+  useFollowing,
+  useCreatorSearch,
+} from "@/lib/feed";
 import { useFollowMutation } from "@/lib/follow";
+import { useMarkTradeNotificationsRead } from "@/lib/notifications";
+import { useSession } from "@/lib/session";
 import { CreatorLink } from "@/components/CreatorLink";
 import { cn } from "@/lib/utils";
 
@@ -50,6 +60,10 @@ function marketMatches(tradeMarket: string, chip: string) {
 
 function Feed() {
   const { trade: targetTradeId } = Route.useSearch();
+  const navigate = useNavigate();
+  const session = useSession();
+  const markTradeRead = useMarkTradeNotificationsRead();
+  const markedReadKeysRef = useRef<Set<string>>(new Set());
   const [sort, setSort] = useState("Latest");
   const [scope, setScope] = useState("All");
   const [market, setMarket] = useState("All");
@@ -57,6 +71,16 @@ function Feed() {
   const { trades, creators, unlockedIds, isLoading, isError, refetch } = useFeed();
   const hasTargetInFeed = Boolean(targetTradeId && trades.some((t) => t.id === targetTradeId));
   const focusedQ = useFeedTradeById(targetTradeId, Boolean(targetTradeId && !hasTargetInFeed));
+  const focusedResolvedTrade = hasTargetInFeed
+    ? trades.find((t) => t.id === targetTradeId) ?? null
+    : focusedQ.data?.trade ?? null;
+  const focusedUnavailable =
+    Boolean(targetTradeId) &&
+    !hasTargetInFeed &&
+    !isLoading &&
+    !focusedQ.isLoading &&
+    !focusedQ.isError &&
+    !focusedQ.data?.trade;
   const topTraders = useTopTraders(6);
   const followingQ = useFollowing();
   const following = followingQ.data ?? new Set<string>();
@@ -116,16 +140,30 @@ function Feed() {
           (mergedCreators.get(a.user_id)?.win_rate ?? 0),
       );
     }
-    return sorted;
+    return orderFeedWithFocusedTrade(sorted, focusedQ.data?.trade, targetTradeId);
   }, [trades, focusedQ.data?.trade, mergedCreators, search, market, scope, sort, following, unlockedIds, targetTradeId]);
 
   useEffect(() => {
     if (!targetTradeId || typeof document === "undefined") return;
-    const el = document.getElementById(`trade-${targetTradeId}`);
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [targetTradeId, visible.length]);
+    if (!focusedResolvedTrade) return;
+    const raf = requestAnimationFrame(() => {
+      const el = document.getElementById(`trade-${targetTradeId}`);
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [targetTradeId, focusedResolvedTrade, visible.length]);
+
+  useEffect(() => {
+    const uid = session?.user?.id;
+    if (!uid || !targetTradeId) return;
+    if (!focusedResolvedTrade && !focusedUnavailable) return;
+    const visitKey = `${uid}:${targetTradeId}`;
+    if (markedReadKeysRef.current.has(visitKey)) return;
+    markedReadKeysRef.current.add(visitKey);
+    markTradeRead.mutate(targetTradeId);
+  }, [session?.user?.id, targetTradeId, focusedResolvedTrade, focusedUnavailable, markTradeRead]);
 
   return (
     <AppShell>
@@ -296,6 +334,17 @@ function Feed() {
       </div>
 
       <div className="mt-4 space-y-3">
+        <FocusedTradeStatusBanner
+          targetTradeId={targetTradeId}
+          hasTargetInFeed={hasTargetInFeed}
+          focusedLoading={focusedQ.isLoading}
+          focusedError={focusedQ.isError}
+          focusedResolvedTrade={focusedResolvedTrade}
+          focusedUnavailable={focusedUnavailable}
+          hasSession={Boolean(session)}
+          onRetry={() => void focusedQ.refetch()}
+          onClear={() => void navigate({ to: "/" })}
+        />
         {isError ? (
           <div className="rounded-2xl border border-dashed border-border/60 bg-card/50 p-6 text-center">
             <div className="text-sm font-semibold">Couldn't load the feed</div>

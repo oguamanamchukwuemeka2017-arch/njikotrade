@@ -29,6 +29,10 @@ import {
   deactivateCurrentNativePushDevice,
   initializeNativePushListeners,
 } from "@/lib/native-push";
+import {
+  parseNotificationDestination,
+  type ParsedNotificationDestination,
+} from "@/lib/notification-links";
 import { Toaster } from "@/components/ui/sonner";
 import { AppDownloadBanner } from "@/components/AppDownloadBanner";
 import { RewardedAdModal } from "@/components/RewardedAdModal";
@@ -170,20 +174,27 @@ function NativePushLifecycleManager() {
     let cleanupFn = () => {};
     let cancelled = false;
 
+    const navigateToDestination = (dest: ParsedNotificationDestination) => {
+      void routerRef.current.navigate({
+        to: dest.to as never,
+        ...(dest.search ? { search: dest.search as never } : {}),
+        ...(dest.hash ? { hash: dest.hash } : {}),
+      });
+    };
+
     void initializeNativePushListeners({
       userId: uid,
       requestIfPrompt: true,
-      onNavigate: (to) => {
-        void routerRef.current.navigate({ to: to as never });
-      },
+      onNavigate: navigateToDestination,
       onForegroundMessage: (msg) => {
+        const dest = msg.url ? parseNotificationDestination(msg.url) : null;
         toast(msg.title, {
           description: msg.body,
-          action: msg.url
+          action: dest
             ? {
                 label: "Open",
                 onClick: () => {
-                  void routerRef.current.navigate({ to: msg.url as never });
+                  navigateToDestination(dest);
                 },
               }
             : undefined,

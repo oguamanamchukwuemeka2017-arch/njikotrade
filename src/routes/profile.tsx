@@ -11,6 +11,7 @@ import { useSession, useMyProfile } from "@/lib/session";
 import { avatarFor } from "@/lib/mock";
 import { FEED_TRADE_COLUMNS, type FeedTrade } from "@/lib/feed";
 import { ManualSignalSheet } from "@/components/ManualSignalSheet";
+import { UnreportedSetupsSection } from "@/components/UnreportedSetupsSection";
 import { manualSignalEligibility, manualSignalTier } from "@/lib/creator-tier";
 import { revokeAdminStepUp } from "@/lib/admin-security.functions";
 
@@ -177,6 +178,17 @@ function Profile() {
       </Button>
 
       <CommunitySection />
+
+      <UnreportedSetupsSection
+        creator={{
+          id: profile.id,
+          handle: profile.handle,
+          display_name: profile.display_name,
+          avatar_url: profile.avatar_url,
+          followers_count: profile.followers_count,
+          win_rate: Number(profile.win_rate),
+        }}
+      />
 
       <h2 className="mt-6 text-sm font-bold">Shared trades</h2>
       <div className="mt-2 space-y-3">

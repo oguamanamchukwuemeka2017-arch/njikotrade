@@ -14,7 +14,51 @@ import {
   registerNativePushDevice,
   updateNativePushPreferences,
 } from "@/lib/native-push.functions";
-import { parseNotificationDestination } from "@/lib/notification-links";
+import {
+  parseNotificationDestination,
+  type ParsedNotificationDestination,
+} from "@/lib/notification-links";
+
+export type NativePushDestination = ParsedNotificationDestination;
+
+const SAFE_TRADE_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Extracts and validates the destination from a Capacitor notification tap event,
+ * preserving pathname, query parameters, and hash while falling back to `/` for
+ * unsafe or missing destinations.
+ */
+export function extractNativeNotificationDestination(
+  ev: unknown,
+): ParsedNotificationDestination | null {
+  const payload = ev as
+    | {
+        notification?: { data?: Record<string, unknown> };
+        data?: Record<string, unknown>;
+      }
+    | null
+    | undefined;
+  const data = payload?.notification?.data ?? payload?.data;
+  if (!data || typeof data !== "object") return null;
+
+  const rawUrl = typeof data.url === "string" ? data.url.trim() : "";
+  if (rawUrl) {
+    return parseNotificationDestination(rawUrl);
+  }
+
+  const rawTradeId =
+    typeof data.tradeId === "string"
+      ? data.tradeId.trim()
+      : typeof data.trade_id === "string"
+        ? data.trade_id.trim()
+        : "";
+  if (rawTradeId && SAFE_TRADE_ID_RE.test(rawTradeId)) {
+    return parseNotificationDestination(`/?trade=${rawTradeId}#trade-${rawTradeId}`);
+  }
+
+  return null;
+}
 
 const DEVICE_ID_STORAGE_KEY = "njiko:native_device_id";
 const LAST_REGISTERED_UID_KEY = "njiko:native_push_uid";
@@ -119,10 +163,14 @@ let lastAttemptSeq = 0;
 const activeAbortControllers = new Set<AbortController>();
 const pendingAttemptCancels = new Set<() => void>();
 let activeCallbacks: {
-  onNavigate?: (to: string) => void;
+  onNavigate?: (dest: ParsedNotificationDestination) => void;
   onForegroundMessage?: (msg: { title: string; body: string; url?: string }) => void;
   onError?: (reason: string) => void;
 } = {};
+let pendingNavigationDest: {
+  userId: string;
+  dest: ParsedNotificationDestination;
+} | null = null;
 let inFlightActivation: {
   userId: string;
   requestIfPrompt: boolean;
@@ -374,18 +422,32 @@ export async function initializeNativePushListeners(
   input: {
     userId: string;
     requestIfPrompt?: boolean;
-    onNavigate?: (to: string) => void;
+    onNavigate?: (dest: ParsedNotificationDestination) => void;
     onForegroundMessage?: (msg: { title: string; body: string; url?: string }) => void;
     onError?: (reason: string) => void;
   },
   deps: NativePushActivationDeps = {},
 ): Promise<NativePushInitResult> {
   const shouldPrompt = input.requestIfPrompt !== false;
+  const switchingAccount = activeUserId !== null && activeUserId !== input.userId;
+  if (switchingAccount) {
+    activeCallbacks = {};
+    pendingNavigationDest = null;
+  }
   activeCallbacks = {
     onNavigate: input.onNavigate ?? activeCallbacks.onNavigate,
     onForegroundMessage: input.onForegroundMessage ?? activeCallbacks.onForegroundMessage,
     onError: input.onError ?? activeCallbacks.onError,
   };
+  if (
+    pendingNavigationDest &&
+    pendingNavigationDest.userId === input.userId &&
+    activeCallbacks.onNavigate
+  ) {
+    const queued = pendingNavigationDest.dest;
+    pendingNavigationDest = null;
+    activeCallbacks.onNavigate(queued);
+  }
 
   if (
     inFlightActivation &&
@@ -396,7 +458,6 @@ export async function initializeNativePushListeners(
     return inFlightActivation.promise;
   }
 
-  const switchingAccount = activeUserId !== null && activeUserId !== input.userId;
   if (switchingAccount || inFlightActivation) {
     activeEpoch += 1;
     lastPersistedToken = null;
@@ -841,11 +902,12 @@ export async function initializeNativePushListeners(
       handles.push(
         await plugin.addListener("pushNotificationActionPerformed", (ev) => {
           if (!isEpochCurrent()) return;
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const rawUrl = (ev as any)?.notification?.data?.url as string | undefined;
-          if (rawUrl && activeCallbacks.onNavigate) {
-            const dest = parseNotificationDestination(rawUrl);
-            activeCallbacks.onNavigate(dest.to);
+          const dest = extractNativeNotificationDestination(ev);
+          if (!dest) return;
+          if (activeCallbacks.onNavigate) {
+            activeCallbacks.onNavigate(dest);
+          } else if (activeUserId) {
+            pendingNavigationDest = { userId: activeUserId, dest };
           }
         }),
       );
@@ -910,6 +972,8 @@ export async function deactivateCurrentNativePushDevice(
   activeUserId = null;
   lastPersistedToken = null;
   inFlightActivation = null;
+  activeCallbacks = {};
+  pendingNavigationDest = null;
   cancelOutstandingClientRegistrations();
   await clearActiveListeners();
 
