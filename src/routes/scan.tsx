@@ -146,6 +146,7 @@ type PosForm = {
   dir: "Buy" | "Sell";
   entry: string;
   sl: string;
+  originalSl: string;
   tp: string;
   lot: string;
 };
@@ -155,6 +156,7 @@ const emptyPos = (): PosForm => ({
   dir: "Buy",
   entry: "",
   sl: "",
+  originalSl: "",
   tp: "",
   lot: "",
 });
@@ -373,6 +375,7 @@ function Scan() {
               direction: p.dir,
               entry: entryNum,
               sl: p.sl ? Number(p.sl) : null,
+              original_sl: p.originalSl ? Number(p.originalSl) : null,
               tp: p.tp ? Number(p.tp) : null,
               lot_size: p.lot ? Number(p.lot) : null,
             }))
@@ -1032,6 +1035,7 @@ function Scan() {
                     {([
                       { label: "Entry price", k: "entry" as const, ph: "1.0850" },
                       { label: "Current SL", k: "sl" as const, ph: "1.0820" },
+                      { label: "Original SL (if moved)", k: "originalSl" as const, ph: "1.0800 (optional)" },
                       { label: "Current TP", k: "tp" as const, ph: "1.0920" },
                       { label: "Lot size", k: "lot" as const, ph: "0.10" },
                     ]).map((f) => (
@@ -2684,7 +2688,7 @@ function PositionResultCard({
 
       <div className={cn("mt-3 rounded-xl border p-4 text-center", style)}>
         <div className="text-[10px] font-bold uppercase tracking-widest opacity-80">
-          Recommended action
+          Recommended action (advisory)
         </div>
         <div className="mt-1 text-xl font-black leading-tight">{action}</div>
         {typeof p?.confidence_pct === "number" && (
@@ -2697,6 +2701,9 @@ function PositionResultCard({
             Hold strength · {p.hold_strength}
           </div>
         )}
+        <div className="mt-1.5 text-[11px] opacity-80">
+          You stay in complete control — hold, close, move to breakeven, or trail only if you agree.
+        </div>
       </div>
 
       {p?.guardrail_note && (
@@ -2705,6 +2712,12 @@ function PositionResultCard({
             <AlertTriangle className="h-3.5 w-3.5" /> Safety override
           </div>
           <p className="mt-1 text-sm leading-relaxed">{p.guardrail_note}</p>
+        </div>
+      )}
+
+      {p?.part10_note && (
+        <div className="mt-3 rounded-xl border border-primary/40 bg-primary/5 p-3 text-xs leading-relaxed text-muted-foreground">
+          {p.part10_note}
         </div>
       )}
 
@@ -2735,9 +2748,43 @@ function PositionResultCard({
                 : "Unknown"
             }
           />
-          <StatCard label="Current SL" value={p.sl != null ? String(p.sl) : "—"} />
+          <StatCard
+            label="TP progress"
+            value={typeof p?.progress_to_tp_pct === "number" ? `${p.progress_to_tp_pct}%` : "—"}
+          />
+          <StatCard
+            label="Unrealized R"
+            value={
+              typeof p?.unrealized_r === "number"
+                ? `${p.unrealized_r >= 0 ? "+" : "−"}${Math.abs(p.unrealized_r).toFixed(2)}R`
+                : "Unverified"
+            }
+          />
+          <StatCard label="Current SL" value={p.sl != null ? String(p.sl) : "No stop"} />
+          <StatCard
+            label="Original SL"
+            value={
+              p?.original_sl != null
+                ? String(p.original_sl)
+                : p?.protection_status === "protected_breakeven" || p?.protection_status === "protected_trailing"
+                  ? "Unverified (moved)"
+                  : "—"
+            }
+          />
           <StatCard label="Current TP" value={p.tp != null ? String(p.tp) : "—"} />
           <StatCard label="Lot size" value={p.lot_size != null ? String(p.lot_size) : "—"} />
+          <StatCard
+            label="Protection"
+            value={
+              p?.protection_status === "protected_trailing"
+                ? "Trailing SL"
+                : p?.protection_status === "protected_breakeven"
+                  ? "At breakeven"
+                  : p?.protection_status === "no_stop"
+                    ? "No stop set"
+                    : "Initial stop"
+            }
+          />
         </div>
       )}
 
@@ -2785,7 +2832,7 @@ function PositionResultCard({
       {p?.invalidation_level && (
         <div className="mt-3 rounded-xl border border-destructive/40 bg-destructive/10 p-3">
           <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-destructive">
-            <AlertTriangle className="h-3.5 w-3.5" /> Invalidation level
+            <AlertTriangle className="h-3.5 w-3.5" /> What changes this recommendation
           </div>
           <p className="mt-1 text-sm leading-relaxed">{p.invalidation_level}</p>
         </div>
@@ -2803,7 +2850,7 @@ function PositionResultCard({
   );
 }
 
-function ManagementResultView({
+export function ManagementResultView({
   data,
   pair,
   timeframe,
@@ -2898,6 +2945,19 @@ function ManagementResultView({
             <AlertTriangle className="h-3.5 w-3.5" /> Combined exposure warning
           </div>
           <p className="mt-2 text-sm leading-relaxed">{exposure}</p>
+        </div>
+      )}
+
+      {Array.isArray(data?.coach_notes) && data.coach_notes.length > 0 && (
+        <div className="rounded-2xl border border-warning/40 bg-warning/10 p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-warning">
+            Management & risk notes
+          </div>
+          <ul className="mt-2 space-y-1 text-xs leading-relaxed text-muted-foreground">
+            {data.coach_notes.map((note: string, i: number) => (
+              <li key={i}>{note}</li>
+            ))}
+          </ul>
         </div>
       )}
 

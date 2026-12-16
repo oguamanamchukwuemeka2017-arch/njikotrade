@@ -9,7 +9,6 @@ import {
   buildPositionKey,
   isActionableBias,
   evaluateFloating,
-  PROFIT_ONLY_ACTIONS,
 } from "@/lib/scan-shared";
 import {
   binaryExpiryLabel,
@@ -20,7 +19,7 @@ import {
   parseBinaryTimerMinutes,
   timeframeForBinaryTimer,
 } from "@/lib/scan-shared";
-import { estimateFloatingCash, defaultSpreadPips, normalizePair, pairCurrencies } from "@/lib/scan-shared";
+import { estimateFloatingCash, normalizePair, pairCurrencies } from "@/lib/scan-shared";
 import {
   AGGRESSIVE_CAP_FLAG,
   RISK_PROFILE_MULTIPLIER,
@@ -45,6 +44,12 @@ import {
   reconcilePostNormalizationScanResult,
   resolveLotSizingForScan,
 } from "@/lib/scan-profile-context";
+import {
+  buildManagementCoachAndExposureSummary,
+  buildManagementInstruction,
+  computePositionManagementMetrics,
+  reconcilePositionManagementEntry,
+} from "@/lib/trade-management";
 import { repairScanSafety, safetyKeepsFullCharge } from "@/lib/scan-safety";
 import { buildReminderSourceSnapshot } from "@/lib/scan-reminders.server";
 
@@ -165,8 +170,23 @@ export type AnalyzeResult = {
     cost_note?: string | null;
     hold_strength?: string | null;
     guardrail_note?: string | null;
+    original_sl?: number | null;
+    consistency_note?: string | null;
+    progress_to_tp_pct?: number | null;
+    unrealized_r?: number | null;
+    net_unrealized_r?: number | null;
+    realized_r?: number | null;
+    initial_risk_points?: number | null;
+    initial_risk_source?: string;
+    protection_status?: string;
+    cost_adjusted_be_sl?: number | null;
+    eligibility?: Record<string, boolean>;
+    missing_verifications?: string[];
+    part10_note?: string | null;
+    advisory_only?: boolean;
   }[];
   exposure_warning?: string | null;
+  coach_notes?: string[];
   position_key?: string | null;
   recommended_action?: string | null;
   new_sl?: number | null;
@@ -174,6 +194,11 @@ export type AnalyzeResult = {
   invalidation_level?: string | null;
   next_check_trigger?: string | null;
   position_pnl_note?: string | null;
+  progress_to_tp_pct?: number | null;
+  unrealized_r?: number | null;
+  protection_status?: string;
+  original_sl?: number | null;
+  part10_note?: string | null;
   previous_actions?: { action: string; at: string }[];
 };
 
@@ -757,15 +782,42 @@ export async function runAnalysis(
       open_position: primaryInput,
       current_price: suppliedCurrentPrice,
       floating_check: isManagement
-        ? inputPositions.map((p, i) => ({
-            direction: p?.direction ?? null,
-            entry: p?.entry ?? null,
-            current_price: suppliedCurrentPrice,
-            verified_status: inputFloating[i]?.status ?? "unknown",
-            verified_pips: inputFloating[i]?.pips ?? null,
-            cost_band_pips: defaultSpreadPips(data.pair),
-            within_cost_band: inputFloating[i]?.withinCostBand ?? false,
-          }))
+        ? inputPositions.map((p, i) => {
+            const metrics = computePositionManagementMetrics({
+              pair: data.pair,
+              direction: p?.direction ?? null,
+              entry: p?.entry ?? null,
+              currentSl: p?.sl ?? null,
+              originalSl: p?.original_sl ?? null,
+              tp: p?.tp ?? null,
+              lotSize: p?.lot_size ?? null,
+              currentPrice: suppliedCurrentPrice,
+              realizedR: p?.realized_r ?? null,
+              floating: inputFloating[i],
+            });
+            return {
+              direction: p?.direction ?? null,
+              entry: p?.entry ?? null,
+              original_sl: metrics.original_sl,
+              current_sl: metrics.current_sl,
+              tp: metrics.tp,
+              current_price: suppliedCurrentPrice,
+              verified_status: inputFloating[i]?.status ?? "unknown",
+              verified_pips: inputFloating[i]?.pips ?? null,
+              cost_band_pips: metrics.spread_pips,
+              within_cost_band: inputFloating[i]?.withinCostBand ?? false,
+              initial_risk_points: metrics.initial_risk_points,
+              initial_risk_source: metrics.initial_risk_source,
+              progress_to_tp_pct: metrics.progress_to_tp_pct,
+              unrealized_r: metrics.unrealized_r,
+              net_unrealized_r: metrics.net_unrealized_r,
+              realized_r: metrics.realized_r,
+              protection_status: metrics.protection_status,
+              cost_adjusted_be_sl: metrics.cost_adjusted_be_sl,
+              part10_eligibility: metrics.eligibility,
+              missing_verifications: metrics.missing_verifications,
+            };
+          })
         : undefined,
     };
 
@@ -805,10 +857,7 @@ export async function runAnalysis(
       });
     }
 
-    const managementInstruction =
-      'TRADE MANAGEMENT MODE. The user is ALREADY IN one or more trades — do NOT grade them as new entries and do NOT run the 5-gate entry engine. The user may hold MULTIPLE SIMULTANEOUS OPEN POSITIONS: they are listed in open_positions in the context below. If open_positions is empty or a position is incomplete, read the positions off the chart image itself (MT4/MT5 position lines, multiple order labels, SL/TP markers) — a single screenshot can show SEVERAL open positions, so detect and report EVERY distinct position marker you can see, not just one. Respond with STRICT JSON only, no markdown fences, using exactly these keys: {"mode":"trade_management","exposure_warning":string|null,"positions":[{"label":string,"direction":"Buy"|"Sell"|null,"entry":number|null,"sl":number|null,"tp":number|null,"lot_size":number|null,"source":"user_input"|"chart_detected"|"none","recommended_action":"HOLD"|"MOVE SL TO BREAKEVEN"|"TRAIL SL"|"CLOSE NOW"|"PARTIAL CLOSE","new_sl":number|null,"management_reasoning":string,"invalidation_level":string,"next_check_trigger":string,"position_pnl_note":string,"confidence_pct":number,"current_price":number|null,"floating_status":"profit"|"loss"|"flat"|"unknown","hold_strength":"Strong"|"Moderate"|"Weak"|null}],"risk_assessment":string,"key_levels_watch":[string],"alert_text":string}. Return ONE object in positions[] per open position, in the same order as open_positions when provided. exposure_warning: set a short warning string when the stacked positions create risky combined exposure (same-direction stacking on one pair, correlated pairs, total lots far above the user risk_per_trade_pct, or prop-firm daily/overall drawdown risk given prop_firm_rules) — otherwise null. CONSISTENCY RULE: previous verdicts on these positions are listed below — do not flip-flop; only change a recommended action when price structure has genuinely changed, and say why in that position\'s management_reasoning. If no position can be established from either the form or the chart, return a single positions[] entry with recommended_action "HOLD", source "none" and explain in management_reasoning that no open position was found. HARD GUARDRAIL (v17, non-negotiable): before recommending MOVE SL TO BREAKEVEN or TRAIL SL you MUST independently verify direction vs price. Read the live/current price off the chart (last candle close or the price scale marker) and report it as current_price for every position. A Sell is in PROFIT only when current_price is BELOW entry; a Buy is in PROFIT only when current_price is ABOVE entry. Set floating_status from that math alone and NEVER trust any supplied or remembered floating P&L that conflicts with it — if they conflict, the direct math wins and you must say so in management_reasoning. If floating_status is "loss" or "flat" you are FORBIDDEN from recommending MOVE SL TO BREAKEVEN or TRAIL SL; choose HOLD, PARTIAL CLOSE or CLOSE NOW instead. The context may include floating_check with a verified_status computed by the app — treat it as authoritative when present. hold_strength: when recommended_action is HOLD, rate remaining conviction in the original thesis as "Strong", "Moderate" or "Weak"; otherwise null. position_pnl_note must state the direction of the move in words (e.g. "price is 9 pips above a Sell entry — currently in loss") and must never claim profit on a losing position.\n\nPrevious verdicts on this position (most recent first): ' +
-      JSON.stringify(priorScans) +
-      "\n\nContext:\n";
+    const managementInstruction = buildManagementInstruction(priorScans);
 
     let tradePersisted = false;
     const refund = async (reason: string, errorCode?: string | null) => {
@@ -1129,21 +1178,26 @@ export async function runAnalysis(
     if (isManagement) {
       parsed.mode = "trade_management";
       const dir = (v: any) =>
-        typeof v === "string" ? (v.trim().toLowerCase().startsWith("s") ? "Sell" : "Buy") : null;
-      // The model returns positions[]; fall back to the older single-position
-      // shape so an older/looser response still renders.
+        typeof v === "string" && v.trim()
+          ? v.trim().toLowerCase().startsWith("s")
+            ? "Sell"
+            : "Buy"
+          : null;
+      // Support both Part 10 JOB B (`positions[]` with `detected_position`) and legacy flat single-position responses.
       const rawPositions: any[] = Array.isArray((parsed as any).positions)
         ? (parsed as any).positions
         : [
             {
               ...((parsed.detected_position ?? {}) as any),
-              recommended_action: parsed.recommended_action,
-              new_sl: parsed.new_sl,
-              management_reasoning: parsed.management_reasoning,
+              recommended_action: parsed.recommended_action ?? (parsed as any).action,
+              new_sl: parsed.new_sl ?? (parsed as any).suggested_new_sl,
+              management_reasoning: parsed.management_reasoning ?? (parsed as any).reasoning,
               invalidation_level: parsed.invalidation_level,
-              next_check_trigger: parsed.next_check_trigger,
+              next_check_trigger: parsed.next_check_trigger ?? (parsed as any).next_check,
+              consistency_note: (parsed as any).consistency_note,
               position_pnl_note: parsed.position_pnl_note,
               confidence_pct: parsed.confidence_pct,
+              hold_strength: (parsed as any).hold_strength,
             },
           ];
       const count = Math.max(rawPositions.length, inputPositions.length, 1);
@@ -1156,19 +1210,29 @@ export async function runAnalysis(
           : null;
       const positions = Array.from({ length: count }, (_, i) => {
         const det = (rawPositions[i] ?? {}) as any;
+        const nestedDet =
+          det.detected_position && typeof det.detected_position === "object"
+            ? (det.detected_position as Record<string, any>)
+            : {};
         const user = (inputPositions[i] ?? null) as any;
-        const direction = user?.direction ?? dir(det.direction);
-        const entry = user?.entry ?? numOrUndef(det.entry) ?? null;
+        const direction = user?.direction ?? dir(det.direction ?? nestedDet.direction);
+        const entry =
+          user?.entry ?? numOrUndef(det.entry) ?? numOrUndef(nestedDet.entry) ?? null;
         // Trust the user's typed price first, then the price the model read
         // off the chart. Never a remembered/stale value.
-        const currentPrice = suppliedCurrentPrice ?? numOrUndef(det.current_price) ?? null;
+        const currentPrice =
+          suppliedCurrentPrice ??
+          numOrUndef(det.current_price) ??
+          numOrUndef(nestedDet.current_price) ??
+          null;
         const floating = evaluateFloating({
           pair: data.pair,
           direction,
           entry,
           currentPrice,
         });
-        const lotSize = user?.lot_size ?? numOrUndef(det.lot_size) ?? null;
+        const lotSize =
+          user?.lot_size ?? numOrUndef(det.lot_size) ?? numOrUndef(nestedDet.lot_size) ?? null;
         const cash = estimateFloatingCash({
           pair: data.pair,
           market: data.market,
@@ -1178,101 +1242,30 @@ export async function runAnalysis(
           currentPrice,
           quoteToAccountRate,
         });
-        let action =
-          typeof det.recommended_action === "string" && det.recommended_action.trim()
-            ? det.recommended_action.trim().toUpperCase()
-            : "HOLD";
-        let newSl = numOrUndef(det.new_sl) ?? null;
-        let guardrailNote: string | null = null;
-        let pnlNote: string | null = det.position_pnl_note ?? null;
-        let confidence = numOrUndef(det.confidence_pct) ?? null;
-        // Direction-aware safety net: a position that is under water can never
-        // be moved to breakeven or trailed — that locks in or worsens a loss.
-        if (floating.status === "loss" || floating.status === "flat") {
-          if (PROFIT_ONLY_ACTIONS.includes(action)) {
-            guardrailNote =
-              `Safety override: the AI suggested "${action}", but at ${currentPrice} this ` +
-              `${direction ?? "position"} entered at ${entry} is ` +
-              `${floating.status === "loss" ? "in floating loss" : "flat"}, so a breakeven/trail move is not valid. ` +
-              `Downgraded to HOLD — re-check once the trade is genuinely in profit.`;
-            action = "HOLD";
-            newSl = null;
-            confidence = null;
-          }
-          // Discard any model P&L text that claims profit while the math says otherwise.
-          if (pnlNote && /profit|winning|in the green/i.test(pnlNote)) pnlNote = null;
-        }
-        if (!pnlNote && floating.status !== "unknown" && typeof floating.pips === "number") {
-          const abs = Math.abs(floating.pips);
-          pnlNote =
-            floating.status === "flat"
-              ? `Around breakeven — price ${currentPrice} is essentially at the ${entry} entry.`
-              : `Price ${currentPrice} is ${abs} pips ${floating.status === "profit" ? "in favour of" : "against"} this ${direction ?? ""} entry at ${entry} — currently in floating ${floating.status}.`;
-        }
-        const costNote =
-          floating.status === "unknown"
-            ? null
-            : floating.withinCostBand
-              ? `Raw price move is inside the typical ${defaultSpreadPips(data.pair)}-pip spread/commission band, so your broker P&L is likely still negative even if the pip figure reads positive. Treat as breakeven.`
-              : cash?.inAccountCurrency
-                ? cash.converted
-                  ? `Pips are mid-price math. The cash figure is ≈ converted from ${quoteCcy ?? "the quote currency"} to your account currency (${cash.currency}) at the live rate — spread/commission/swap not included, so your broker's P&L will differ slightly.`
-                  : `Pips are mid-price math; the cash figure is a gross estimate in your account currency (${cash.currency}) and excludes spread, commission and swap, so your broker's P&L will differ slightly.`
-                : `Pips are mid-price math; the cash figure is a gross estimate in ${cash?.currency ?? "the quote currency"} (no live ${account_currency} rate is derivable from this chart) and excludes spread, commission and swap.`;
-        const strengthRaw =
-          typeof det.hold_strength === "string" ? det.hold_strength.trim().toLowerCase() : "";
-        const holdStrength =
-          action === "HOLD"
-            ? strengthRaw.startsWith("str")
-              ? "Strong"
-              : strengthRaw.startsWith("weak")
-                ? "Weak"
-                : strengthRaw.startsWith("mod")
-                  ? "Moderate"
-                  : guardrailNote
-                    ? "Weak"
-                    : typeof confidence === "number"
-                      ? confidence >= 75
-                        ? "Strong"
-                        : confidence >= 55
-                          ? "Moderate"
-                          : "Weak"
-                      : "Moderate"
-            : null;
-        return {
-          label: typeof det.label === "string" && det.label.trim() ? det.label.trim() : `Position ${i + 1}`,
-          direction,
-          entry,
-          sl: user?.sl ?? numOrUndef(det.sl) ?? null,
-          tp: user?.tp ?? numOrUndef(det.tp) ?? null,
-          lot_size: lotSize,
-          source: user ? "user_input" : (det.source ?? "chart_detected"),
-          recommended_action: action,
-          new_sl: newSl,
-          management_reasoning: det.management_reasoning ?? null,
-          invalidation_level: det.invalidation_level ?? null,
-          next_check_trigger: det.next_check_trigger ?? null,
-          position_pnl_note: pnlNote,
-          confidence_pct: confidence,
-          current_price: currentPrice,
-          floating_status: floating.status,
-          floating_pips: floating.pips,
-          floating_cash_est: cash?.amount ?? null,
-          floating_cash_currency: cash?.currency ?? null,
-          floating_cash_in_account_ccy: cash?.inAccountCurrency ?? false,
-          floating_cash_converted: cash?.converted ?? false,
-          within_cost_band: floating.withinCostBand,
-          cost_note: costNote,
-          hold_strength: holdStrength,
-          guardrail_note: guardrailNote,
-        };
+        return reconcilePositionManagementEntry({
+          rawDet: det,
+          userInput: user,
+          index: i,
+          pair: data.pair,
+          market: data.market,
+          accountCurrency: account_currency,
+          suppliedCurrentPrice,
+          quoteToAccountRate,
+          cashEstimate: cash,
+          floating,
+          quoteCcy: quoteCcy ?? null,
+        });
       });
       const position = positions[0];
+      const summary = buildManagementCoachAndExposureSummary({
+        pair: data.pair,
+        positions,
+        aiExposureWarning: (parsed as any).exposure_warning,
+        aiCoachNotes: (parsed as any).coach_notes,
+      });
       parsed.positions = positions;
-      parsed.exposure_warning =
-        typeof (parsed as any).exposure_warning === "string" && (parsed as any).exposure_warning.trim()
-          ? (parsed as any).exposure_warning.trim()
-          : null;
+      parsed.exposure_warning = summary.exposure_warning;
+      (parsed as any).coach_notes = summary.coach_notes;
       // Keep the legacy single-position fields populated from the primary position.
       parsed.open_position = { ...position, positions } as any;
       parsed.detected_position = position as any;
@@ -1282,6 +1275,11 @@ export async function runAnalysis(
       parsed.invalidation_level = position.invalidation_level ?? parsed.invalidation_level ?? null;
       parsed.next_check_trigger = position.next_check_trigger ?? parsed.next_check_trigger ?? null;
       parsed.position_pnl_note = position.position_pnl_note ?? parsed.position_pnl_note ?? null;
+      (parsed as any).progress_to_tp_pct = position.progress_to_tp_pct;
+      (parsed as any).unrealized_r = position.unrealized_r;
+      (parsed as any).protection_status = position.protection_status;
+      (parsed as any).original_sl = position.original_sl;
+      (parsed as any).part10_note = position.part10_note;
       if (typeof parsed.confidence_pct !== "number" && typeof position.confidence_pct === "number") {
         parsed.confidence_pct = position.confidence_pct;
       }

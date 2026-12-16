@@ -4,10 +4,13 @@ export const OpenPositionInput = z.object({
   direction: z.enum(["Buy", "Sell"]),
   entry: z.number().finite().positive(),
   sl: z.number().finite().positive().nullable().optional(),
+  original_sl: z.number().finite().positive().nullable().optional(),
   tp: z.number().finite().positive().nullable().optional(),
   lot_size: z.number().finite().nonnegative().max(1000).nullable().optional(),
+  realized_r: z.number().finite().nullable().optional(),
   ticket: z.string().max(40).nullable().optional(),
   trade_id: z.string().max(64).nullable().optional(),
+  label: z.string().max(80).nullable().optional(),
 });
 
 export const AnalyzeInput = z.object({
