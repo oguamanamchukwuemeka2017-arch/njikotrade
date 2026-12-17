@@ -22,6 +22,105 @@ export type DmReportCategory = (typeof DM_REPORT_CATEGORIES)[number];
 export const DM_SECURITY_DISCLOSURE =
   "Direct messages are protected in transit (TLS) and restricted to conversation participants via database row-level security and server-side access checks. Messages are not end-to-end encrypted; abuse reports can be reviewed by authorized administrators with audit logging.";
 
+export const DM_SCAM_WARNING =
+  "Safety notice: Never send funds, crypto, wallet keys, or off-platform payments to traders you meet here. NjikoTrade will never DM you asking for money or login credentials.";
+
+export const DM_PRIVACY_MODE_OPTIONS: ReadonlyArray<{
+  value: DmPrivacyMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "everyone",
+    label: "Everyone",
+    description: "Any non-blocked trader can send you a message request.",
+  },
+  {
+    value: "followers",
+    label: "My followers",
+    description: "Only traders who follow your account can initiate contact.",
+  },
+  {
+    value: "following",
+    label: "People I follow",
+    description: "Only accounts you follow can message you.",
+  },
+  {
+    value: "nobody",
+    label: "Nobody",
+    description: "Pause all new incoming message requests.",
+  },
+];
+
+export type DmParticipantProfile = {
+  id: string;
+  handle: string;
+  display_name: string | null;
+  avatar_url: string | null;
+};
+
+export function extractDmPreviewSnippet(body: string | null | undefined, maxLen = 96): string {
+  const cleaned = String(body ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+export function isDmThreadUnread(
+  thread: {
+    status: DmThreadStatus;
+    last_message_at: string | null;
+    last_message_sender_id: string | null;
+    self_last_read_at: string | null;
+  },
+  actorUserId: string | null | undefined,
+): boolean {
+  if (!actorUserId) return false;
+  if (thread.status !== "accepted" && thread.status !== "pending") return false;
+  if (!thread.last_message_at) return false;
+  if (thread.last_message_sender_id === actorUserId) return false;
+  if (!thread.self_last_read_at) return true;
+  return new Date(thread.last_message_at).getTime() > new Date(thread.self_last_read_at).getTime();
+}
+
+export function computeDmUnreadCounts(
+  threads: ReadonlyArray<{
+    status: DmThreadStatus;
+    recipient_id: string;
+    last_message_at: string | null;
+    last_message_sender_id: string | null;
+    self_last_read_at: string | null;
+  }>,
+  actorUserId: string | null | undefined,
+): {
+  totalUnread: number;
+  inboxUnread: number;
+  requestsUnread: number;
+  pendingRequestsTotal: number;
+} {
+  if (!actorUserId) {
+    return { totalUnread: 0, inboxUnread: 0, requestsUnread: 0, pendingRequestsTotal: 0 };
+  }
+  let inboxUnread = 0;
+  let requestsUnread = 0;
+  let pendingRequestsTotal = 0;
+  for (const t of threads) {
+    const isIncomingRequest = t.status === "pending" && t.recipient_id === actorUserId;
+    if (isIncomingRequest) pendingRequestsTotal += 1;
+    if (!isDmThreadUnread(t, actorUserId)) continue;
+    if (isIncomingRequest) requestsUnread += 1;
+    else inboxUnread += 1;
+  }
+  return {
+    totalUnread: inboxUnread + requestsUnread,
+    inboxUnread,
+    requestsUnread,
+    pendingRequestsTotal,
+  };
+}
+
 /**
  * Computes canonical participant ordering matching Postgres `LEAST(a, b)` / `GREATEST(a, b)`.
  */
@@ -125,6 +224,7 @@ export const DmListMessagesInput = z.object({
 
 export const DmListThreadsInput = z.object({
   status: z.enum(["accepted", "pending"]).optional(),
+  scope: z.enum(["inbox", "requests"]).optional(),
   limit: z.number().int().min(1).max(DM_PAGE_SIZE_MAX).optional(),
   cursor: z
     .object({
@@ -132,6 +232,15 @@ export const DmListThreadsInput = z.object({
       id: z.string().uuid(),
     })
     .optional(),
+});
+
+export const DmThreadContextInput = z.object({
+  threadId: z.string().uuid(),
+});
+
+export const DmResolveRecipientInput = z.object({
+  recipientId: z.string().uuid(),
+  tradeId: z.string().uuid().optional(),
 });
 
 export const DmRespondRequestInput = z.object({

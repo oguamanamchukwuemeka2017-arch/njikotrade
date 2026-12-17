@@ -6,10 +6,12 @@ import {
   DmListMessagesInput,
   DmListThreadsInput,
   DmMarkReadInput,
+  DmResolveRecipientInput,
   DmRespondRequestInput,
   DmSendMessageInput,
   DmStartThreadInput,
   DmSubmitReportInput,
+  DmThreadContextInput,
   DmUpdatePrivacyInput,
 } from "@/lib/dm";
 
@@ -33,6 +35,49 @@ const AdminDmReportResolveInput = z.object({
 function getAuthSessionId(claims: unknown): string | null {
   return ((claims as any)?.session_id as string | undefined) ?? null;
 }
+
+export const dmGetFeatureStatus = createServerFn({ method: "GET" }).handler(async () => {
+  const { isDmFeatureEnabledServer } = await import("@/lib/dm.server");
+  return isDmFeatureEnabledServer();
+});
+
+export const dmGetUnreadSummary = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => z.object({}).parse(raw ?? {}))
+  .handler(async ({ context }) => {
+    const { createSupabaseDmDeps, dmGetUnreadSummaryWithDeps } = await import("@/lib/dm.server");
+    return dmGetUnreadSummaryWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmGetThreadContext = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmThreadContextInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmGetThreadContextWithDeps } = await import("@/lib/dm.server");
+    return dmGetThreadContextWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmResolveRecipientThread = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmResolveRecipientInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmResolveRecipientThreadWithDeps } = await import("@/lib/dm.server");
+    return dmResolveRecipientThreadWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
 
 export const dmStartOrRequestThread = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])

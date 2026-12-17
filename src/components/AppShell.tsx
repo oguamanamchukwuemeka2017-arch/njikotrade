@@ -1,11 +1,12 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Bell, Home, LineChart, Trophy, Wallet, PlayCircle, User, Zap, Settings } from "lucide-react";
+import { Bell, Home, LineChart, Trophy, Wallet, PlayCircle, User, Zap, Settings, MessageSquare } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { ActiveWatches, useActiveWatches, useWatchDueChime } from "@/components/ActiveWatches";
 import { cn } from "@/lib/utils";
 import { claimChimeKey, playWatchChime, primeAlertSound, vibrateAlert } from "@/lib/alert-sound";
-import { useMyProfile } from "@/lib/session";
+import { useMyProfile, useSession } from "@/lib/session";
+import { useDmFeatureEnabled, useDmUnreadSummary } from "@/lib/dm-client";
 import { PushPrompt } from "@/components/PushPrompt";
 import { OnboardingTour } from "@/components/OnboardingTour";
 import {
@@ -62,7 +63,11 @@ export function AppShell({
   unreadVideosOverride?: number;
 }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const session = useSession();
   const { data: profile } = useMyProfile();
+  const { enabled: dmFeatureEnabled } = useDmFeatureEnabled();
+  const dmUnreadQ = useDmUnreadSummary(dmFeatureEnabled);
+  const dmUnreadCount = dmFeatureEnabled && dmUnreadQ.data?.ok ? dmUnreadQ.data.totalUnread : 0;
   const { data: watches = [] } = useActiveWatches();
   const { data: notifications = [], isLoading: notificationsLoading } = useNotifications();
   const markRead = useMarkNotificationsRead();
@@ -172,6 +177,27 @@ export function AppShell({
                   className="rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-xs font-semibold text-primary"
                 >
                   Sign in
+                </Link>
+              )}
+              {dmFeatureEnabled && !!session && (
+                <Link
+                  to="/messages"
+                  aria-label={
+                    dmUnreadCount > 0
+                      ? `Messages (${dmUnreadCount} unread)`
+                      : "Messages"
+                  }
+                  className={cn(
+                    "relative grid h-9 w-9 place-items-center rounded-full border border-border/60 bg-card text-muted-foreground hover:text-foreground",
+                    pathname.startsWith("/messages") && "border-primary/50 text-primary",
+                  )}
+                >
+                  <MessageSquare className="h-4 w-4" />
+                  {dmUnreadCount > 0 && (
+                    <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-primary px-1 text-[9px] font-black text-primary-foreground">
+                      {dmUnreadCount > 9 ? "9+" : dmUnreadCount}
+                    </span>
+                  )}
                 </Link>
               )}
               <div className="relative" ref={notifRef}>

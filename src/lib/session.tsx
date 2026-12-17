@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
@@ -17,14 +17,32 @@ type AuthState = {
 
 const AuthContext = createContext<AuthState>({ session: null, loading: true });
 
+export function shouldClearDmCacheOnSessionChange(
+  prevUserId: string | null | undefined,
+  nextUserId: string | null | undefined,
+): boolean {
+  if (!nextUserId && Boolean(prevUserId)) return true;
+  if (prevUserId && nextUserId && prevUserId !== nextUserId) return true;
+  return false;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AuthState>({ session: null, loading: true });
   const qc = useQueryClient();
+  const prevUserIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
     let unsubscribe = () => {};
     let stopKeepAlive = () => {};
+
+    const syncDmCacheForSession = (nextSession: Session | null) => {
+      const nextUid = nextSession?.user?.id ?? null;
+      if (shouldClearDmCacheOnSessionChange(prevUserIdRef.current, nextUid)) {
+        qc.removeQueries({ queryKey: ["dm"] });
+      }
+      prevUserIdRef.current = nextUid;
+    };
 
     const start = async () => {
       // Native: pull the session back out of Capacitor Preferences before the
@@ -40,9 +58,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // fired synchronously by supabase-js after subscribe.
       const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
         if (!mounted) return;
+        syncDmCacheForSession(session);
         setState({ session, loading: false });
         if (event === "SIGNED_OUT") {
           qc.removeQueries({ queryKey: ["profile", "me"] });
+          qc.removeQueries({ queryKey: ["dm"] });
           void clearNativeSession();
         } else if (event === "SIGNED_IN" || event === "USER_UPDATED" || event === "TOKEN_REFRESHED") {
           qc.invalidateQueries({ queryKey: ["profile", "me"] });
@@ -57,6 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // is late (some browsers throttle iframe events).
       const { data } = await supabase.auth.getSession();
       if (!mounted) return;
+      syncDmCacheForSession(data.session);
       setState((prev) => (prev.session ? prev : { session: data.session, loading: false }));
 
       stopKeepAlive = installNativeSessionKeepAlive();

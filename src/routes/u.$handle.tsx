@@ -1,12 +1,13 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Loader2, ShieldCheck } from "lucide-react";
+import { Loader2, MessageSquare, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { AccountabilityBadgePill } from "@/components/AccountabilityBadgePill";
 import { AccountabilityStatsCard } from "@/components/AccountabilityStatsCard";
 import { TradeCard } from "@/components/TradeCard";
 import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
+import { useDmFeatureEnabled } from "@/lib/dm-client";
 import { useSession } from "@/lib/session";
 import { FEED_TRADE_COLUMNS, useFollowing, useTraderAccountabilityBatch } from "@/lib/feed";
 import { useFollowMutation } from "@/lib/follow";
@@ -42,6 +43,7 @@ function PublicProfile() {
   const { handle } = Route.useParams();
   const session = useSession();
   const navigate = useNavigate();
+  const { enabled: dmFeatureEnabled } = useDmFeatureEnabled();
   const followMut = useFollowMutation();
   const followingQ = useFollowing();
 
@@ -140,17 +142,40 @@ function PublicProfile() {
       </div>
 
       {!isMe && (
-        <Button
-          variant={isFollowing ? "secondary" : "hero"}
-          className="mt-4 w-full"
-          disabled={followMut.isPending}
-          onClick={() => {
-            if (!session) { navigate({ to: "/auth" }); return; }
-            followMut.mutate({ targetId: profile.id, follow: !isFollowing });
-          }}
-        >
-          {isFollowing ? "Following" : "Follow"}
-        </Button>
+        <div className="mt-4 flex gap-2">
+          <Button
+            variant={isFollowing ? "secondary" : "hero"}
+            className="flex-1"
+            disabled={followMut.isPending}
+            onClick={() => {
+              if (!session) { navigate({ to: "/auth" }); return; }
+              followMut.mutate({ targetId: profile.id, follow: !isFollowing });
+            }}
+          >
+            {isFollowing ? "Following" : "Follow"}
+          </Button>
+          {dmFeatureEnabled && (
+            <Button
+              type="button"
+              variant="outline"
+              className="gap-1.5"
+              onClick={() => {
+                if (!session) {
+                  navigate({ to: "/auth" });
+                  return;
+                }
+                navigate({
+                  to: "/messages/$threadId",
+                  params: { threadId: "new" },
+                  search: { to: profile.id },
+                });
+              }}
+            >
+              <MessageSquare className="h-4 w-4" />
+              Message
+            </Button>
+          )}
+        </div>
       )}
 
       <div className="mt-3 grid grid-cols-4 gap-2">

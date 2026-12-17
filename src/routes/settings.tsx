@@ -40,6 +40,8 @@ import {
   syncNativePushPreferences,
 } from "@/lib/native-push";
 import { purgeOfflineUserCaches } from "@/lib/offline-shell";
+import { DmPrivacySettingsCard } from "@/components/DmPrivacySettingsCard";
+import { useDmFeatureEnabled, useDmMutations, useDmPrivacySettings } from "@/lib/dm-client";
 
 export const Route = createFileRoute("/settings")({
   head: () => ({
@@ -419,8 +421,48 @@ function PushRow() {
   );
 }
 
+function MessagingPrivacySection() {
+  const session = useSession();
+  const { enabled: dmEnabled } = useDmFeatureEnabled();
+  const privacyQ = useDmPrivacySettings(dmEnabled);
+  const { updatePrivacy } = useDmMutations();
+
+  if (!dmEnabled || !session) return null;
+  const settings = privacyQ.data?.ok ? privacyQ.data.settings : null;
+  const errorReason =
+    (privacyQ.error instanceof Error ? privacyQ.error.message : null) ||
+    (privacyQ.data && !privacyQ.data.ok ? privacyQ.data.reason : null);
+
+  return (
+    <Section title="Messaging & Safety">
+      <div className="p-3">
+        <DmPrivacySettingsCard
+          allowMessagesFrom={settings?.allow_messages_from ?? "followers"}
+          readReceiptsEnabled={settings?.read_receipts_enabled ?? true}
+          isLoading={privacyQ.isLoading}
+          isSaving={updatePrivacy.isPending}
+          errorReason={errorReason}
+          onChangeMode={(mode) => {
+            void updatePrivacy.mutateAsync({ allow_messages_from: mode }).then((res) => {
+              if (!res.ok) toast.error(res.reason || "Could not update privacy setting");
+              else toast.success("Messaging privacy updated");
+            });
+          }}
+          onToggleReadReceipts={(next) => {
+            void updatePrivacy.mutateAsync({ read_receipts_enabled: next }).then((res) => {
+              if (!res.ok) toast.error(res.reason || "Could not update read receipts");
+              else toast.success(next ? "Read receipts enabled" : "Read receipts disabled");
+            });
+          }}
+        />
+      </div>
+    </Section>
+  );
+}
+
 function SettingsPage() {
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     if (typeof window === "undefined") return "dark";
     return (localStorage.getItem("njiko:theme") as "dark" | "light") || "dark";
@@ -436,6 +478,7 @@ function SettingsPage() {
     await revokeAdminStepUp({ data: {} }).catch(() => {});
     await deactivateCurrentNativePushDevice().catch(() => {});
     await purgeOfflineUserCaches().catch(() => {});
+    qc.removeQueries({ queryKey: ["dm"] });
     await supabase.auth.signOut();
     setSigningOut(false);
     navigate({ to: "/auth" });
@@ -474,6 +517,8 @@ function SettingsPage() {
       </Section>
 
       <CommunitySection />
+
+      <MessagingPrivacySection />
 
       <Section title="Legal & compliance">
         <Link to="/terms">

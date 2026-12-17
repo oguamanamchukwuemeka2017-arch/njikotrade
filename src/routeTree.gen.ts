@@ -14,6 +14,7 @@ import { Route as AdminRouteImport } from './routes/admin'
 import { Route as AuthRouteImport } from './routes/auth'
 import { Route as LeaderboardRouteImport } from './routes/leaderboard'
 import { Route as LearnRouteImport } from './routes/learn'
+import { Route as MessagesRouteImport } from './routes/messages'
 import { Route as PrivacyRouteImport } from './routes/privacy'
 import { Route as ProfileRouteImport } from './routes/profile'
 import { Route as ScanRouteImport } from './routes/scan'
@@ -25,6 +26,7 @@ import { Route as DotwellKnownBlockbeeVerificationDottxtRouteImport } from './ro
 import { Route as AuthCallbackRouteImport } from './routes/auth_.callback'
 import { Route as AuthNativeCallbackRouteImport } from './routes/auth_.native-callback'
 import { Route as AuthNativeCompleteRouteImport } from './routes/auth_.native-complete'
+import { Route as MessagesThreadIdRouteImport } from './routes/messages_.$threadId'
 import { Route as RefHandleRouteImport } from './routes/ref.$handle'
 import { Route as UHandleRouteImport } from './routes/u.$handle'
 import { Route as ApiPublicKorapayWebhookRouteImport } from './routes/api/public/korapay-webhook'
@@ -60,6 +62,11 @@ const LeaderboardRoute = LeaderboardRouteImport.update({
 const LearnRoute = LearnRouteImport.update({
   id: '/learn',
   path: '/learn',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MessagesRoute = MessagesRouteImport.update({
+  id: '/messages',
+  path: '/messages',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PrivacyRoute = PrivacyRouteImport.update({
@@ -116,6 +123,11 @@ const AuthNativeCallbackRoute = AuthNativeCallbackRouteImport.update({
 const AuthNativeCompleteRoute = AuthNativeCompleteRouteImport.update({
   id: '/auth_/native-complete',
   path: '/auth/native-complete',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MessagesThreadIdRoute = MessagesThreadIdRouteImport.update({
+  id: '/messages_/$threadId',
+  path: '/messages/$threadId',
   getParentRoute: () => rootRouteImport,
 } as any)
 const RefHandleRoute = RefHandleRouteImport.update({
@@ -185,6 +197,7 @@ export interface FileRoutesByFullPath {
   '/auth': typeof AuthRoute
   '/leaderboard': typeof LeaderboardRoute
   '/learn': typeof LearnRoute
+  '/messages': typeof MessagesRoute
   '/privacy': typeof PrivacyRoute
   '/profile': typeof ProfileRoute
   '/scan': typeof ScanRoute
@@ -196,6 +209,7 @@ export interface FileRoutesByFullPath {
   '/auth/callback': typeof AuthCallbackRoute
   '/auth/native-callback': typeof AuthNativeCallbackRoute
   '/auth/native-complete': typeof AuthNativeCompleteRoute
+  '/messages/$threadId': typeof MessagesThreadIdRoute
   '/ref/$handle': typeof RefHandleRoute
   '/u/$handle': typeof UHandleRoute
   '/api/public/korapay-webhook': typeof ApiPublicKorapayWebhookRoute
@@ -214,6 +228,7 @@ export interface FileRoutesByTo {
   '/auth': typeof AuthRoute
   '/leaderboard': typeof LeaderboardRoute
   '/learn': typeof LearnRoute
+  '/messages': typeof MessagesRoute
   '/privacy': typeof PrivacyRoute
   '/profile': typeof ProfileRoute
   '/scan': typeof ScanRoute
@@ -225,6 +240,7 @@ export interface FileRoutesByTo {
   '/auth/callback': typeof AuthCallbackRoute
   '/auth/native-callback': typeof AuthNativeCallbackRoute
   '/auth/native-complete': typeof AuthNativeCompleteRoute
+  '/messages/$threadId': typeof MessagesThreadIdRoute
   '/ref/$handle': typeof RefHandleRoute
   '/u/$handle': typeof UHandleRoute
   '/api/public/korapay-webhook': typeof ApiPublicKorapayWebhookRoute
@@ -244,6 +260,7 @@ export interface FileRoutesById {
   '/auth': typeof AuthRoute
   '/leaderboard': typeof LeaderboardRoute
   '/learn': typeof LearnRoute
+  '/messages': typeof MessagesRoute
   '/privacy': typeof PrivacyRoute
   '/profile': typeof ProfileRoute
   '/scan': typeof ScanRoute
@@ -255,6 +272,7 @@ export interface FileRoutesById {
   '/auth_/callback': typeof AuthCallbackRoute
   '/auth_/native-callback': typeof AuthNativeCallbackRoute
   '/auth_/native-complete': typeof AuthNativeCompleteRoute
+  '/messages_/$threadId': typeof MessagesThreadIdRoute
   '/ref/$handle': typeof RefHandleRoute
   '/u/$handle': typeof UHandleRoute
   '/api/public/korapay-webhook': typeof ApiPublicKorapayWebhookRoute
@@ -275,6 +293,7 @@ export interface FileRouteTypes {
     | '/auth'
     | '/leaderboard'
     | '/learn'
+    | '/messages'
     | '/privacy'
     | '/profile'
     | '/scan'
@@ -286,6 +305,7 @@ export interface FileRouteTypes {
     | '/auth/callback'
     | '/auth/native-callback'
     | '/auth/native-complete'
+    | '/messages/$threadId'
     | '/ref/$handle'
     | '/u/$handle'
     | '/api/public/korapay-webhook'
@@ -304,6 +324,7 @@ export interface FileRouteTypes {
     | '/auth'
     | '/leaderboard'
     | '/learn'
+    | '/messages'
     | '/privacy'
     | '/profile'
     | '/scan'
@@ -315,6 +336,7 @@ export interface FileRouteTypes {
     | '/auth/callback'
     | '/auth/native-callback'
     | '/auth/native-complete'
+    | '/messages/$threadId'
     | '/ref/$handle'
     | '/u/$handle'
     | '/api/public/korapay-webhook'
@@ -333,6 +355,7 @@ export interface FileRouteTypes {
     | '/auth'
     | '/leaderboard'
     | '/learn'
+    | '/messages'
     | '/privacy'
     | '/profile'
     | '/scan'
@@ -344,6 +367,7 @@ export interface FileRouteTypes {
     | '/auth_/callback'
     | '/auth_/native-callback'
     | '/auth_/native-complete'
+    | '/messages_/$threadId'
     | '/ref/$handle'
     | '/u/$handle'
     | '/api/public/korapay-webhook'
@@ -363,6 +387,7 @@ export interface RootRouteChildren {
   AuthRoute: typeof AuthRoute
   LeaderboardRoute: typeof LeaderboardRoute
   LearnRoute: typeof LearnRoute
+  MessagesRoute: typeof MessagesRoute
   PrivacyRoute: typeof PrivacyRoute
   ProfileRoute: typeof ProfileRoute
   ScanRoute: typeof ScanRoute
@@ -374,6 +399,7 @@ export interface RootRouteChildren {
   AuthCallbackRoute: typeof AuthCallbackRoute
   AuthNativeCallbackRoute: typeof AuthNativeCallbackRoute
   AuthNativeCompleteRoute: typeof AuthNativeCompleteRoute
+  MessagesThreadIdRoute: typeof MessagesThreadIdRoute
   RefHandleRoute: typeof RefHandleRoute
   UHandleRoute: typeof UHandleRoute
   ApiPublicKorapayWebhookRoute: typeof ApiPublicKorapayWebhookRoute
@@ -422,6 +448,13 @@ declare module '@tanstack/react-router' {
       path: '/learn'
       fullPath: '/learn'
       preLoaderRoute: typeof LearnRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/messages': {
+      id: '/messages'
+      path: '/messages'
+      fullPath: '/messages'
+      preLoaderRoute: typeof MessagesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/privacy': {
@@ -499,6 +532,13 @@ declare module '@tanstack/react-router' {
       path: '/auth/native-complete'
       fullPath: '/auth/native-complete'
       preLoaderRoute: typeof AuthNativeCompleteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/messages_/$threadId': {
+      id: '/messages_/$threadId'
+      path: '/messages/$threadId'
+      fullPath: '/messages/$threadId'
+      preLoaderRoute: typeof MessagesThreadIdRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/ref/$handle': {
@@ -587,6 +627,7 @@ const rootRouteChildren: RootRouteChildren = {
   AuthRoute: AuthRoute,
   LeaderboardRoute: LeaderboardRoute,
   LearnRoute: LearnRoute,
+  MessagesRoute: MessagesRoute,
   PrivacyRoute: PrivacyRoute,
   ProfileRoute: ProfileRoute,
   ScanRoute: ScanRoute,
@@ -599,6 +640,7 @@ const rootRouteChildren: RootRouteChildren = {
   AuthCallbackRoute: AuthCallbackRoute,
   AuthNativeCallbackRoute: AuthNativeCallbackRoute,
   AuthNativeCompleteRoute: AuthNativeCompleteRoute,
+  MessagesThreadIdRoute: MessagesThreadIdRoute,
   RefHandleRoute: RefHandleRoute,
   UHandleRoute: UHandleRoute,
   ApiPublicKorapayWebhookRoute: ApiPublicKorapayWebhookRoute,

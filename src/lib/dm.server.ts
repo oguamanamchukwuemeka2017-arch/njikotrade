@@ -5,13 +5,20 @@ import {
   DmListMessagesInput,
   DmListThreadsInput,
   DmMarkReadInput,
+  DmResolveRecipientInput,
   DmRespondRequestInput,
   DmSendMessageInput,
   DmStartThreadInput,
   DmSubmitReportInput,
+  DmThreadContextInput,
   DmUpdatePrivacyInput,
+  canonicalDmPair,
+  computeDmUnreadCounts,
+  extractDmPreviewSnippet,
   friendlyDmError,
+  isDmThreadUnread,
   toSafeDmTradeRef,
+  type DmParticipantProfile,
   type DmPrivacyMode,
   type DmSafeTradeRef,
   type DmThreadStatus,
@@ -55,6 +62,9 @@ export type DmThreadPublicView = {
   last_message_sender_id: string | null;
   self_last_read_at: string | null;
   other_participant_last_read_at: string | null;
+  is_unread: boolean;
+  other_participant: DmParticipantProfile | null;
+  latest_message_preview: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -143,9 +153,11 @@ export type DmServerDeps = {
     _details: string | null;
   }) => Promise<{ data: DmJsonValue; error: { message: string } | null }>;
   loadThreadForParticipant: (threadId: string) => Promise<DmThreadRecord | null>;
+  loadThreadByPair?: (lowId: string, highId: string) => Promise<DmThreadRecord | null>;
   listThreadsForUser: (args: {
     userId: string;
     status?: "accepted" | "pending";
+    scope?: "inbox" | "requests";
     limit: number;
     cursor?: { activityAt: string; id: string };
   }) => Promise<DmThreadRecord[]>;
@@ -159,6 +171,13 @@ export type DmServerDeps = {
    * Loads read_receipts_enabled ONLY for participants of caller's already-authorized threads (never arbitrary users).
    */
   loadReadReceiptSettingsForUsers: (userIds: string[]) => Promise<Map<string, boolean>>;
+  loadParticipantProfiles?: (userIds: string[]) => Promise<Map<string, DmParticipantProfile>>;
+  loadMessagePreviews?: (messageIds: string[]) => Promise<Map<string, string>>;
+  hasActorBlockedTarget?: (actorId: string, targetId: string) => Promise<boolean>;
+  checkCanInitiateContact?: (
+    actorId: string,
+    recipientId: string,
+  ) => Promise<{ canStart: boolean; unavailableCode: string | null }>;
   getOrCreatePrivacySettings: (userId: string) => Promise<DmPrivacySettingsRecord>;
   upsertPrivacySettings: (
     userId: string,
@@ -350,6 +369,7 @@ export async function dmListThreadsCursorWithDeps(
   const rows = await deps.listThreadsForUser({
     userId: actorUserId,
     status: input.status,
+    scope: input.scope,
     limit: limit + 1,
     cursor: input.cursor,
   });
@@ -367,10 +387,28 @@ export async function dmListThreadsCursorWithDeps(
   const participantIds = Array.from(
     new Set(items.flatMap((t) => [t.participant_low_id, t.participant_high_id])),
   );
-  const readReceiptPrefs =
+  const otherUserIds = Array.from(
+    new Set(
+      items.map((t) =>
+        t.participant_low_id === actorUserId ? t.participant_high_id : t.participant_low_id,
+      ),
+    ),
+  );
+  const lastMessageIds = Array.from(
+    new Set(items.map((t) => t.last_message_id).filter((id): id is string => Boolean(id))),
+  );
+
+  const [readReceiptPrefs, profilesMap, previewsMap] = await Promise.all([
     participantIds.length > 0
-      ? await deps.loadReadReceiptSettingsForUsers(participantIds)
-      : new Map<string, boolean>();
+      ? deps.loadReadReceiptSettingsForUsers(participantIds)
+      : Promise.resolve(new Map<string, boolean>()),
+    otherUserIds.length > 0 && deps.loadParticipantProfiles
+      ? deps.loadParticipantProfiles(otherUserIds)
+      : Promise.resolve(new Map<string, DmParticipantProfile>()),
+    lastMessageIds.length > 0 && deps.loadMessagePreviews
+      ? deps.loadMessagePreviews(lastMessageIds)
+      : Promise.resolve(new Map<string, string>()),
+  ]);
   const actorAllowsReceipts = readReceiptPrefs.get(actorUserId) ?? true;
 
   const threads: DmThreadPublicView[] = items.map((t) => {
@@ -403,6 +441,19 @@ export async function dmListThreadsCursorWithDeps(
       self_last_read_at: selfLastRead,
       other_participant_last_read_at:
         actorAllowsReceipts && otherAllowsReceipts ? otherRawLastRead : null,
+      is_unread: isDmThreadUnread(
+        {
+          status: t.status,
+          last_message_at: t.last_message_at,
+          last_message_sender_id: t.last_message_sender_id,
+          self_last_read_at: selfLastRead,
+        },
+        actorUserId,
+      ),
+      other_participant: profilesMap.get(otherId) ?? null,
+      latest_message_preview: t.last_message_id
+        ? (previewsMap.get(t.last_message_id) ?? null)
+        : null,
       created_at: t.created_at,
       updated_at: t.updated_at,
     };
@@ -491,6 +542,220 @@ export async function dmUpdatePrivacySettingsWithDeps(
   const patch = DmUpdatePrivacyInput.parse(rawInput);
   const settings = await deps.upsertPrivacySettings(actorUserId, patch);
   return { ok: true as const, settings };
+}
+
+export async function dmGetUnreadSummaryWithDeps(
+  actorUserId: string,
+  authSessionId: string | null,
+  deps: DmServerDeps,
+) {
+  const gate = await ensureDmAccess(actorUserId, authSessionId, deps);
+  if (!gate.ok) {
+    return {
+      ok: false as const,
+      reason: gate.reason,
+      totalUnread: 0,
+      inboxUnread: 0,
+      requestsUnread: 0,
+      pendingRequestsTotal: 0,
+    };
+  }
+  const rows = await deps.listThreadsForUser({
+    userId: actorUserId,
+    limit: 100,
+  });
+  const counts = computeDmUnreadCounts(
+    rows.map((t) => {
+      const actorIsLow = t.participant_low_id === actorUserId;
+      return {
+        status: t.status,
+        recipient_id: t.recipient_id,
+        last_message_at: t.last_message_at,
+        last_message_sender_id: t.last_message_sender_id,
+        self_last_read_at: actorIsLow ? (t.low_last_read_at ?? null) : (t.high_last_read_at ?? null),
+      };
+    }),
+    actorUserId,
+  );
+  return { ok: true as const, ...counts };
+}
+
+export async function dmGetThreadContextWithDeps(
+  actorUserId: string,
+  authSessionId: string | null,
+  rawInput: unknown,
+  deps: DmServerDeps,
+) {
+  const gate = await ensureDmAccess(actorUserId, authSessionId, deps);
+  if (!gate.ok) return gate;
+
+  const input = DmThreadContextInput.parse(rawInput);
+  const thread = await deps.loadThreadForParticipant(input.threadId);
+  if (
+    !thread ||
+    (thread.participant_low_id !== actorUserId && thread.participant_high_id !== actorUserId)
+  ) {
+    return { ok: false as const, reason: friendlyDmError("forbidden") };
+  }
+
+  const actorIsLow = thread.participant_low_id === actorUserId;
+  const otherId = actorIsLow ? thread.participant_high_id : thread.participant_low_id;
+  const selfLastRead = actorIsLow
+    ? (thread.low_last_read_at ?? null)
+    : (thread.high_last_read_at ?? null);
+  const otherRawLastRead = actorIsLow
+    ? (thread.high_last_read_at ?? null)
+    : (thread.low_last_read_at ?? null);
+
+  const [profiles, prefs, safeRefs, blockedByActor] = await Promise.all([
+    deps.loadParticipantProfiles
+      ? deps.loadParticipantProfiles([otherId])
+      : Promise.resolve(new Map<string, DmParticipantProfile>()),
+    deps.loadReadReceiptSettingsForUsers([actorUserId, otherId]),
+    thread.initial_trade_id
+      ? deps.loadSafeTradeRefs([thread.initial_trade_id])
+      : Promise.resolve(new Map<string, DmSafeTradeRef>()),
+    deps.hasActorBlockedTarget
+      ? deps.hasActorBlockedTarget(actorUserId, otherId)
+      : Promise.resolve(false),
+  ]);
+
+  const actorAllowsReceipts = prefs.get(actorUserId) ?? true;
+  const otherAllowsReceipts = prefs.get(otherId) ?? true;
+  const safeInitialTrade = thread.initial_trade_id
+    ? (safeRefs.get(thread.initial_trade_id) ?? null)
+    : null;
+  const otherParticipant = profiles.get(otherId) ?? null;
+
+  return {
+    ok: true as const,
+    actorBlockedPeer: blockedByActor,
+    actorAllowsReadReceipts: actorAllowsReceipts,
+    peerAllowsReadReceipts: otherAllowsReceipts,
+    thread: {
+      id: thread.id,
+      participant_low_id: thread.participant_low_id,
+      participant_high_id: thread.participant_high_id,
+      initiator_id: thread.initiator_id,
+      recipient_id: thread.recipient_id,
+      status: thread.status,
+      accepted_at: thread.accepted_at,
+      rejected_at: thread.rejected_at,
+      rejection_cooldown_until: thread.rejection_cooldown_until,
+      initial_trade_id: safeInitialTrade ? thread.initial_trade_id : null,
+      initial_trade: safeInitialTrade,
+      last_message_id: thread.last_message_id,
+      last_message_at: thread.last_message_at,
+      last_message_sender_id: thread.last_message_sender_id,
+      self_last_read_at: selfLastRead,
+      other_participant_last_read_at:
+        actorAllowsReceipts && otherAllowsReceipts ? otherRawLastRead : null,
+      is_unread: isDmThreadUnread(
+        {
+          status: thread.status,
+          last_message_at: thread.last_message_at,
+          last_message_sender_id: thread.last_message_sender_id,
+          self_last_read_at: selfLastRead,
+        },
+        actorUserId,
+      ),
+      other_participant: otherParticipant,
+      latest_message_preview: null,
+      created_at: thread.created_at,
+      updated_at: thread.updated_at,
+    } satisfies DmThreadPublicView,
+  };
+}
+
+export async function dmResolveRecipientThreadWithDeps(
+  actorUserId: string,
+  authSessionId: string | null,
+  rawInput: unknown,
+  deps: DmServerDeps,
+) {
+  const gate = await ensureDmAccess(actorUserId, authSessionId, deps);
+  if (!gate.ok) return gate;
+
+  const input = DmResolveRecipientInput.parse(rawInput);
+  if (input.recipientId === actorUserId) {
+    return { ok: false as const, reason: friendlyDmError("invalid_recipient") };
+  }
+
+  const pair = canonicalDmPair(actorUserId, input.recipientId);
+  const [existing, profiles, safeRefs] = await Promise.all([
+    deps.loadThreadByPair
+      ? deps.loadThreadByPair(pair.lowId, pair.highId)
+      : Promise.resolve(null),
+    deps.loadParticipantProfiles
+      ? deps.loadParticipantProfiles([input.recipientId])
+      : Promise.resolve(new Map<string, DmParticipantProfile>()),
+    input.tradeId
+      ? deps.loadSafeTradeRefs([input.tradeId])
+      : Promise.resolve(new Map<string, DmSafeTradeRef>()),
+  ]);
+
+  const recipient = profiles.get(input.recipientId) ?? null;
+  const attachedTrade = input.tradeId ? (safeRefs.get(input.tradeId) ?? null) : null;
+
+  if (existing) {
+    return {
+      ok: true as const,
+      existingThreadId: existing.id,
+      canStart: existing.status === "accepted" || (existing.status === "rejected" && existing.recipient_id === actorUserId),
+      unavailableReason: null as string | null,
+      recipient,
+      attachedTrade,
+    };
+  }
+
+  if (!recipient) {
+    return {
+      ok: true as const,
+      existingThreadId: null,
+      canStart: false,
+      unavailableReason: "This trader account is unavailable or deleted.",
+      recipient: null,
+      attachedTrade,
+    };
+  }
+
+  if (deps.checkCanInitiateContact) {
+    const check = await deps.checkCanInitiateContact(actorUserId, input.recipientId);
+    if (!check.canStart) {
+      return {
+        ok: true as const,
+        existingThreadId: null,
+        canStart: false,
+        unavailableReason: friendlyDmError(check.unavailableCode ?? "messaging_unavailable"),
+        recipient,
+        attachedTrade,
+      };
+    }
+  }
+
+  return {
+    ok: true as const,
+    existingThreadId: null,
+    canStart: true,
+    unavailableReason: null as string | null,
+    recipient,
+    attachedTrade,
+  };
+}
+
+export async function isDmFeatureEnabledServer(): Promise<{ enabled: boolean }> {
+  const envEnabled =
+    (typeof process !== "undefined" ? process.env?.DM_ENABLED : undefined) === "true";
+  if (!envEnabled) return { enabled: false };
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const admin = supabaseAdmin as any;
+  const { data } = await admin
+    .from("dm_rate_limit_config")
+    .select("messaging_enabled")
+    .eq("id", true)
+    .maybeSingle();
+  return { enabled: Boolean((data as { messaging_enabled?: boolean } | null)?.messaging_enabled) };
 }
 
 export type AdminDmReportReviewDeps = {
@@ -583,7 +848,19 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
       if (error) throw new Error(error.message);
       return (data as DmThreadRecord | null) ?? null;
     },
-    async listThreadsForUser({ userId, status, limit, cursor }) {
+    async loadThreadByPair(lowId, highId) {
+      const { data, error } = await admin
+        .from("dm_threads")
+        .select(
+          "id,participant_low_id,participant_high_id,initiator_id,recipient_id,status,accepted_at,rejected_at,rejection_cooldown_until,initial_trade_id,last_message_id,last_message_at,last_message_sender_id,low_last_read_at,high_last_read_at,created_at,updated_at",
+        )
+        .eq("participant_low_id", lowId)
+        .eq("participant_high_id", highId)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      return (data as DmThreadRecord | null) ?? null;
+    },
+    async listThreadsForUser({ userId, status, scope, limit, cursor }) {
       let q = admin
         .from("dm_threads")
         .select(
@@ -593,7 +870,13 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
         .order("updated_at", { ascending: false })
         .order("id", { ascending: false })
         .limit(limit);
-      if (status) q = q.eq("status", status);
+      if (scope === "requests") {
+        q = q.eq("status", "pending").eq("recipient_id", userId);
+      } else if (scope === "inbox") {
+        q = q.or(`status.neq.pending,recipient_id.neq.${userId}`);
+      } else if (status) {
+        q = q.eq("status", status);
+      }
       if (cursor) {
         q = q.or(
           `updated_at.lt.${cursor.activityAt},and(updated_at.eq.${cursor.activityAt},id.lt.${cursor.id})`,
@@ -650,6 +933,96 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
         if (!map.has(id)) map.set(id, true);
       }
       return map;
+    },
+    async loadParticipantProfiles(userIds) {
+      const map = new Map<string, DmParticipantProfile>();
+      if (userIds.length === 0) return map;
+      const { data, error } = await admin
+        .from("profiles_public")
+        .select("id,handle,display_name,avatar_url")
+        .in("id", userIds);
+      if (error) throw new Error(error.message);
+      for (const row of (data ?? []) as DmParticipantProfile[]) {
+        if (row.id) map.set(row.id, row);
+      }
+      return map;
+    },
+    async loadMessagePreviews(messageIds) {
+      const map = new Map<string, string>();
+      if (messageIds.length === 0) return map;
+      const { data, error } = await admin
+        .from("dm_messages")
+        .select("id,body")
+        .in("id", messageIds);
+      if (error) throw new Error(error.message);
+      for (const row of (data ?? []) as Array<{ id: string; body: string }>) {
+        map.set(row.id, extractDmPreviewSnippet(row.body));
+      }
+      return map;
+    },
+    async hasActorBlockedTarget(actorId, targetId) {
+      const { data, error } = await admin
+        .from("dm_blocks")
+        .select("blocker_id")
+        .eq("blocker_id", actorId)
+        .eq("blocked_id", targetId)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      return Boolean(data);
+    },
+    async checkCanInitiateContact(actorId, recipientId) {
+      const [blocksRes, privacyRes, followRes] = await Promise.all([
+        admin
+          .from("dm_blocks")
+          .select("blocker_id")
+          .or(
+            `and(blocker_id.eq.${actorId},blocked_id.eq.${recipientId}),and(blocker_id.eq.${recipientId},blocked_id.eq.${actorId})`,
+          )
+          .limit(1),
+        admin
+          .from("dm_privacy_settings")
+          .select("allow_messages_from")
+          .eq("user_id", recipientId)
+          .maybeSingle(),
+        admin
+          .from("follows")
+          .select("follower_id,following_id")
+          .or(
+            `and(follower_id.eq.${actorId},following_id.eq.${recipientId}),and(follower_id.eq.${recipientId},following_id.eq.${actorId})`,
+          ),
+      ]);
+      if (blocksRes.error) throw new Error(blocksRes.error.message);
+      if (privacyRes.error) throw new Error(privacyRes.error.message);
+      if (followRes.error) throw new Error(followRes.error.message);
+
+      if ((blocksRes.data ?? []).length > 0) {
+        return { canStart: false, unavailableCode: "messaging_unavailable" };
+      }
+
+      const mode =
+        ((privacyRes.data as { allow_messages_from?: DmPrivacyMode } | null)
+          ?.allow_messages_from ?? "followers");
+      const follows = (followRes.data ?? []) as Array<{
+        follower_id: string;
+        following_id: string;
+      }>;
+      const actorFollowsRecipient = follows.some(
+        (f) => f.follower_id === actorId && f.following_id === recipientId,
+      );
+      const recipientFollowsActor = follows.some(
+        (f) => f.follower_id === recipientId && f.following_id === actorId,
+      );
+
+      if (mode === "nobody") {
+        return { canStart: false, unavailableCode: "recipient_privacy_restricted" };
+      }
+      if (mode === "following" && !recipientFollowsActor) {
+        return { canStart: false, unavailableCode: "recipient_privacy_restricted" };
+      }
+      if (mode === "followers" && !actorFollowsRecipient) {
+        return { canStart: false, unavailableCode: "recipient_privacy_restricted" };
+      }
+      return { canStart: true, unavailableCode: null };
     },
     async getOrCreatePrivacySettings(userId) {
       const { data: existing, error } = await admin

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Heart, MessageCircle, Lock, PlayCircle, Download, Loader2, Share2, Timer, TimerOff, ArrowUpRight, ArrowDownRight, Hourglass, ShieldCheck, ShieldAlert, PenLine, Camera, ExternalLink } from "lucide-react";
+import { Heart, MessageCircle, MessageSquare, Lock, PlayCircle, Download, Loader2, Share2, Timer, TimerOff, ArrowUpRight, ArrowDownRight, Hourglass, ShieldCheck, ShieldAlert, PenLine, Camera, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -32,6 +32,7 @@ import { OUTCOME_PLATFORM_LABELS, resolveTradeOutcomeDisplay } from "@/lib/trade
 import type { TraderAccountabilitySummary } from "@/lib/trader-accountability";
 import { AccountabilityBadgePill } from "@/components/AccountabilityBadgePill";
 import { useAdNetworks, usePostAdUnlockStatus, useClaimPostAdUnlock, playRewardedAd } from "@/lib/ads";
+import { useDmFeatureEnabled } from "@/lib/dm-client";
 
 async function downloadTrade(trade: FeedTrade, handle?: string, lot?: number | null) {
   try {
@@ -100,6 +101,7 @@ export function TradeCard({
   const session = useSession();
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const { enabled: dmFeatureEnabled } = useDmFeatureEnabled();
   const isMine = !!session?.user.id && !!trade.user_id && session.user.id === trade.user_id;
   const unlockedBase = isUnlocked || isMine;
   const confidence = resolveDisplayScore(trade);
@@ -625,6 +627,31 @@ export function TradeCard({
         >
           <Share2 className="h-4 w-4" />
         </button>
+        {dmFeatureEnabled && !isMine && !!trade.user_id && (
+          <button
+            type="button"
+            aria-label="Message trader"
+            onClick={() => {
+              if (!session) {
+                toast.error("Sign in to message traders.");
+                navigate({ to: "/auth" });
+                return;
+              }
+              navigate({
+                to: "/messages/$threadId",
+                params: { threadId: "new" },
+                search: {
+                  to: trade.user_id,
+                  ...(isShared ? { trade: trade.id } : {}),
+                },
+              });
+            }}
+            className="flex min-h-11 touch-manipulation items-center gap-1 rounded-lg px-2 hover:text-foreground"
+          >
+            <MessageSquare className="h-4 w-4" />
+            <span className="hidden sm:inline">Message</span>
+          </button>
+        )}
         <span className="ml-auto rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-bold uppercase text-secondary-foreground">
           {trade.trade_type}
         </span>
