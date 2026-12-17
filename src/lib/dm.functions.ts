@@ -1,0 +1,243 @@
+import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import {
+  DmBlockInput,
+  DmListMessagesInput,
+  DmListThreadsInput,
+  DmMarkReadInput,
+  DmRespondRequestInput,
+  DmSendMessageInput,
+  DmStartThreadInput,
+  DmSubmitReportInput,
+  DmUpdatePrivacyInput,
+} from "@/lib/dm";
+
+const UnblockInput = z.object({
+  targetUserId: z.string().uuid(),
+});
+
+const AdminDmReportViewInput = z.object({
+  stepUpToken: z.string().max(256).optional(),
+  reportId: z.string().uuid(),
+});
+
+const AdminDmReportResolveInput = z.object({
+  stepUpToken: z.string().max(256).optional(),
+  reportId: z.string().uuid(),
+  status: z.enum(["reviewing", "resolved_action", "dismissed"]),
+  resolutionNote: z.string().max(500).nullable().optional(),
+});
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function getAuthSessionId(claims: unknown): string | null {
+  return ((claims as any)?.session_id as string | undefined) ?? null;
+}
+
+export const dmStartOrRequestThread = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmStartThreadInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmStartOrRequestThreadWithDeps } = await import("@/lib/dm.server");
+    return dmStartOrRequestThreadWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmSendMessage = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmSendMessageInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmSendMessageWithDeps } = await import("@/lib/dm.server");
+    return dmSendMessageWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmListThreads = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmListThreadsInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmListThreadsCursorWithDeps } = await import("@/lib/dm.server");
+    return dmListThreadsCursorWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmListMessages = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmListMessagesInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmListMessagesCursorWithDeps } = await import("@/lib/dm.server");
+    return dmListMessagesCursorWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmRespondToRequest = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmRespondRequestInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmRespondToRequestWithDeps } = await import("@/lib/dm.server");
+    return dmRespondToRequestWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmMarkThreadRead = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmMarkReadInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmMarkThreadReadWithDeps } = await import("@/lib/dm.server");
+    return dmMarkThreadReadWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmBlockUser = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmBlockInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmBlockUserWithDeps } = await import("@/lib/dm.server");
+    return dmBlockUserWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmUnblockUser = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => UnblockInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmUnblockUserWithDeps } = await import("@/lib/dm.server");
+    return dmUnblockUserWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data.targetUserId,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmSubmitReport = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmSubmitReportInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmSubmitReportWithDeps } = await import("@/lib/dm.server");
+    return dmSubmitReportWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmGetPrivacySettings = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => z.object({}).parse(raw ?? {}))
+  .handler(async ({ context }) => {
+    const { createSupabaseDmDeps, dmGetPrivacySettingsWithDeps } = await import("@/lib/dm.server");
+    return dmGetPrivacySettingsWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const dmUpdatePrivacySettings = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmUpdatePrivacyInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { createSupabaseDmDeps, dmUpdatePrivacySettingsWithDeps } = await import("@/lib/dm.server");
+    return dmUpdatePrivacySettingsWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      data,
+      await createSupabaseDmDeps(),
+    );
+  });
+
+export const adminGetDmReportEvidence = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => AdminDmReportViewInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { adminGetDmReportEvidenceServer } = await import("@/lib/dm.server");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const admin = supabaseAdmin as any;
+    return adminGetDmReportEvidenceServer(
+      {
+        actorUserId: context.userId,
+        authSessionId: getAuthSessionId(context.claims),
+        stepUpToken: data.stepUpToken,
+        reportId: data.reportId,
+      },
+      {
+        async fetchReportEvidence(actorId, reportId) {
+          const { data: res, error } = await admin.rpc("admin_get_dm_report_evidence", {
+            _actor_user_id: actorId,
+            _report_id: reportId,
+          });
+          if (error) throw new Error(error.message);
+          return res;
+        },
+        async resolveReport() {
+          return null;
+        },
+      },
+    );
+  });
+
+export const adminResolveDmReport = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => AdminDmReportResolveInput.parse(raw))
+  .handler(async ({ data, context }) => {
+    const { adminResolveDmReportServer } = await import("@/lib/dm.server");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const admin = supabaseAdmin as any;
+    return adminResolveDmReportServer(
+      {
+        actorUserId: context.userId,
+        authSessionId: getAuthSessionId(context.claims),
+        stepUpToken: data.stepUpToken,
+        reportId: data.reportId,
+        status: data.status,
+        resolutionNote: data.resolutionNote,
+      },
+      {
+        async fetchReportEvidence() {
+          return null;
+        },
+        async resolveReport(actorId, reportId, status, note) {
+          const { data: res, error } = await admin.rpc("admin_resolve_dm_report", {
+            _actor_user_id: actorId,
+            _report_id: reportId,
+            _status: status,
+            _resolution_note: note ?? null,
+          });
+          if (error) throw new Error(error.message);
+          return res;
+        },
+      },
+    );
+  });
