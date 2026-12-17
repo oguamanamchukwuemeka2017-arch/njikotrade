@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import {
   Outlet,
   Link,
@@ -163,6 +163,7 @@ function AcquisitionAttributionTracker() {
 function NativePushLifecycleManager() {
   const session = useSession();
   const router = useRouter();
+  const qc = useQueryClient();
   const routerRef = useRef(router);
   routerRef.current = router;
   const uid = session?.user?.id ?? null;
@@ -188,6 +189,14 @@ function NativePushLifecycleManager() {
       onNavigate: navigateToDestination,
       onForegroundMessage: (msg) => {
         const dest = msg.url ? parseNotificationDestination(msg.url) : null;
+        const currentPath = routerRef.current.state?.location?.pathname ?? "";
+        if (dest?.to.startsWith("/messages")) {
+          void qc.invalidateQueries({ queryKey: ["dm", uid] });
+        }
+        // Avoid toast interruption when the user is already viewing the exact DM conversation.
+        if (dest && dest.to.startsWith("/messages/") && currentPath === dest.to) {
+          return;
+        }
         toast(msg.title, {
           description: msg.body,
           action: dest
@@ -215,7 +224,7 @@ function NativePushLifecycleManager() {
       cancelled = true;
       cleanupFn();
     };
-  }, [uid]);
+  }, [uid, qc]);
 
   // Ensure token cleanup runs if a signed-in user logs out and session clears.
   useEffect(() => {

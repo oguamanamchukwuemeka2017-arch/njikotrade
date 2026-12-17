@@ -1,18 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { DmThreadView } from "@/components/DmThreadView";
 import {
+  dmKeys,
   enqueueOptimisticMessage,
   markOptimisticMessageFailed,
   markOptimisticMessageRetrying,
+  mergeRealtimeMessageIntoPages,
   resolveOptimisticMessageSent,
   useDmFeatureEnabled,
   useDmMessagesInfinite,
   useDmMutations,
   useDmResolveRecipient,
   useDmThreadContext,
+  useDmThreadRealtime,
+  type DmMessagesInfiniteCache,
   type DmOptimisticMessage,
+  type DmParsedRealtimeMessage,
 } from "@/lib/dm-client";
 import type { DmReportCategory } from "@/lib/dm";
 import type { DmMessageRecord } from "@/lib/dm.server";
@@ -96,7 +102,9 @@ function MessageThreadPage() {
   }, [isNewCompose, navigate, resolveQ.data, tradeIdParam]);
 
   // Mark incoming unread conversation as read when opened.
+  const qc = useQueryClient();
   const threadView = contextQ.data?.ok ? contextQ.data.thread : null;
+  const actorBlockedPeer = contextQ.data?.ok ? contextQ.data.actorBlockedPeer : false;
   useEffect(() => {
     if (!featureEnabled || !userId || isNewCompose || !threadView?.is_unread) return;
     const key = `${userId}:${threadView.id}:${threadView.last_message_id ?? ""}`;
@@ -112,6 +120,71 @@ function MessageThreadPage() {
     threadView?.last_message_id,
     userId,
   ]);
+
+  const canReceiveRealtime = Boolean(
+    featureEnabled &&
+      userId &&
+      !isNewCompose &&
+      isValidThreadId &&
+      threadView &&
+      threadView.status !== "blocked" &&
+      threadView.status !== "rejected" &&
+      !actorBlockedPeer,
+  );
+
+  const handleRealtimeIncoming = useCallback(
+    (incoming: DmParsedRealtimeMessage) => {
+      const originKey = `${userId ?? ""}:${threadId}`;
+      if (activeContextKeyRef.current !== originKey || !userId) return;
+
+      qc.setQueryData<DmMessagesInfiniteCache>(
+        dmKeys.messages(userId, threadId),
+        (prev) => mergeRealtimeMessageIntoPages(prev, incoming),
+      );
+
+      if (incoming.sender_id === userId && incoming.client_msg_id) {
+        setOutbox((q) =>
+          resolveOptimisticMessageSent(
+            q,
+            incoming.client_msg_id!,
+            incoming.id,
+            incoming.created_at,
+          ),
+        );
+      } else if (incoming.sender_id !== userId) {
+        lastMarkedReadThreadRef.current = `${userId}:${threadId}:${incoming.id}`;
+        void markRead.mutateAsync(threadId).catch(() => {});
+      }
+
+      if (incoming.referenced_trade_id) {
+        void messagesQ.refetch();
+      }
+      void qc.invalidateQueries({ queryKey: dmKeys.unread(userId) });
+      void qc.invalidateQueries({ queryKey: dmKeys.threadContext(userId, threadId) });
+      void qc.invalidateQueries({ queryKey: dmKeys.threads(userId, "inbox") });
+      void qc.invalidateQueries({ queryKey: dmKeys.threads(userId, "requests") });
+    },
+    [markRead, messagesQ, qc, threadId, userId],
+  );
+
+  const handleRealtimeReconnectSync = useCallback(() => {
+    const originKey = `${userId ?? ""}:${threadId}`;
+    if (activeContextKeyRef.current !== originKey || !userId) return;
+    void contextQ.refetch();
+    void messagesQ.refetch();
+    void qc.invalidateQueries({ queryKey: dmKeys.unread(userId) });
+    void qc.invalidateQueries({ queryKey: dmKeys.threads(userId, "inbox") });
+    void qc.invalidateQueries({ queryKey: dmKeys.threads(userId, "requests") });
+  }, [contextQ, messagesQ, qc, threadId, userId]);
+
+  useDmThreadRealtime({
+    threadId: isValidThreadId ? threadId : "",
+    userId,
+    enabled: featureEnabled,
+    canReceiveRealtime,
+    onIncomingMessage: handleRealtimeIncoming,
+    onReconnectSync: handleRealtimeReconnectSync,
+  });
 
   const rawPages = (messagesQ.data?.pages ?? []) as Array<{
     ok: boolean;

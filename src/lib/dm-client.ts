@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import * as ReactQuery from "@tanstack/react-query";
 import {
   DM_PAGE_SIZE_DEFAULT,
+  dmThreadRealtimeChannelName,
   friendlyDmError,
   type DmMessageCursor,
   type DmPrivacyMode,
@@ -163,6 +164,301 @@ export function buildOrderedConversationTimeline(
   return [...orderedServer, ...remainingLocal];
 }
 
+export type DmParsedRealtimeMessage = DmMessageRecord & {
+  client_msg_id?: string | null;
+};
+
+const REALTIME_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Validates and normalizes a `dm_messages` Postgres Changes `INSERT` payload for a single open thread.
+ */
+export function parseRealtimeDmMessage(
+  rawRow: unknown,
+  expectedThreadId: string,
+): DmParsedRealtimeMessage | null {
+  if (!rawRow || typeof rawRow !== "object") return null;
+  const r = rawRow as Record<string, unknown>;
+  const id = typeof r.id === "string" ? r.id.trim() : "";
+  const threadId = typeof r.thread_id === "string" ? r.thread_id.trim() : "";
+  const senderId = typeof r.sender_id === "string" ? r.sender_id.trim() : "";
+  const body = typeof r.body === "string" ? r.body : "";
+  const createdAt = typeof r.created_at === "string" ? r.created_at.trim() : "";
+  if (
+    !REALTIME_UUID_RE.test(id) ||
+    !REALTIME_UUID_RE.test(threadId) ||
+    threadId !== expectedThreadId ||
+    !REALTIME_UUID_RE.test(senderId) ||
+    !body.trim() ||
+    !createdAt
+  ) {
+    return null;
+  }
+
+  const refTradeId =
+    typeof r.referenced_trade_id === "string" && REALTIME_UUID_RE.test(r.referenced_trade_id.trim())
+      ? r.referenced_trade_id.trim()
+      : null;
+  const clientMsgId =
+    typeof r.client_msg_id === "string" && REALTIME_UUID_RE.test(r.client_msg_id.trim())
+      ? r.client_msg_id.trim()
+      : null;
+
+  return {
+    id,
+    thread_id: threadId,
+    sender_id: senderId,
+    body,
+    referenced_trade_id: refTradeId,
+    referenced_trade: null,
+    created_at: createdAt,
+    client_msg_id: clientMsgId,
+  };
+}
+
+export type DmMessagesInfinitePage = {
+  ok: boolean;
+  messages?: DmMessageRecord[];
+  nextCursor?: DmMessageCursor | null;
+  reason?: string;
+};
+
+export type DmMessagesInfiniteCache = {
+  pages: DmMessagesInfinitePage[];
+  pageParams: Array<DmMessageCursor | undefined>;
+};
+
+/**
+ * Inserts a newly arrived Realtime message into the React Query infinite cache (newest-first on page 0)
+ * while preserving pagination cursors and preventing duplicate rows across pages or retries.
+ */
+export function mergeRealtimeMessageIntoPages(
+  existing: DmMessagesInfiniteCache | undefined,
+  incoming: DmMessageRecord,
+): DmMessagesInfiniteCache {
+  if (!existing || !Array.isArray(existing.pages) || existing.pages.length === 0) {
+    return {
+      pages: [{ ok: true, messages: [incoming], nextCursor: null }],
+      pageParams: [undefined],
+    };
+  }
+
+  for (const page of existing.pages) {
+    if (page.ok && page.messages?.some((m) => m.id === incoming.id)) {
+      return existing;
+    }
+  }
+
+  const firstPage = existing.pages[0];
+  if (!firstPage || !firstPage.ok) {
+    return existing;
+  }
+
+  const nextMessages = [incoming, ...(firstPage.messages ?? [])].sort((a, b) => {
+    const tDiff = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+    if (tDiff !== 0) return tDiff;
+    return b.id.localeCompare(a.id);
+  });
+
+  const nextPages = [...existing.pages];
+  nextPages[0] = {
+    ...firstPage,
+    messages: nextMessages,
+  };
+
+  return {
+    ...existing,
+    pages: nextPages,
+  };
+}
+
+export type DmRealtimeChannelLike = {
+  on: (
+    type: "postgres_changes",
+    filter: { event: "INSERT"; schema: string; table: string; filter: string },
+    callback: (payload: { new?: unknown }) => void,
+  ) => DmRealtimeChannelLike;
+  subscribe: (callback?: (status: string, err?: unknown) => void) => DmRealtimeChannelLike;
+};
+
+export type DmRealtimeClientLike = {
+  channel: (name: string) => DmRealtimeChannelLike;
+  removeChannel: (channel: DmRealtimeChannelLike) => unknown;
+};
+
+export type DmRealtimeConnectionState =
+  | "idle"
+  | "subscribing"
+  | "subscribed"
+  | "reconnecting";
+
+/**
+ * Attaches an authorized, thread-scoped `dm_messages` Postgres Changes listener for one open
+ * conversation and returns a synchronous teardown function that guarantees channel removal.
+ */
+export function attachDmThreadRealtimeSubscription(opts: {
+  threadId: string;
+  userId: string | undefined;
+  enabled: boolean;
+  canReceiveRealtime: boolean;
+  onIncomingMessage: (msg: DmParsedRealtimeMessage) => void;
+  onReconnectSync: () => void;
+  onStateChange?: (state: DmRealtimeConnectionState) => void;
+  clientOverride?: DmRealtimeClientLike | null;
+}): () => void {
+  const {
+    threadId,
+    userId,
+    enabled,
+    canReceiveRealtime,
+    onIncomingMessage,
+    onReconnectSync,
+    onStateChange,
+    clientOverride,
+  } = opts;
+
+  if (
+    !enabled ||
+    !userId ||
+    !canReceiveRealtime ||
+    !threadId ||
+    threadId === "new" ||
+    !REALTIME_UUID_RE.test(threadId)
+  ) {
+    onStateChange?.("idle");
+    return () => {};
+  }
+
+  let disposed = false;
+  let needsCatchupOnSubscribe = false;
+  let activeChannel: DmRealtimeChannelLike | null = null;
+  let activeClient: DmRealtimeClientLike | null = null;
+  onStateChange?.("subscribing");
+
+  const attach = (client: DmRealtimeClientLike) => {
+    if (disposed) return;
+    activeClient = client;
+    const channelName = dmThreadRealtimeChannelName(threadId);
+    const ch = client
+      .channel(channelName)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "dm_messages",
+          filter: `thread_id=eq.${threadId}`,
+        },
+        (payload) => {
+          if (disposed) return;
+          const parsed = parseRealtimeDmMessage(payload?.new, threadId);
+          if (!parsed) return;
+          onIncomingMessage(parsed);
+        },
+      )
+      .subscribe((status) => {
+        if (disposed) return;
+        if (status === "SUBSCRIBED") {
+          onStateChange?.("subscribed");
+          if (needsCatchupOnSubscribe) {
+            needsCatchupOnSubscribe = false;
+            onReconnectSync();
+          }
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          needsCatchupOnSubscribe = true;
+          onStateChange?.("reconnecting");
+        }
+      });
+    activeChannel = ch;
+  };
+
+  if (clientOverride) {
+    attach(clientOverride);
+  } else {
+    void import("@/integrations/supabase/client").then(({ supabase }) => {
+      attach(supabase as unknown as DmRealtimeClientLike);
+    });
+  }
+
+  const handleResumeSync = () => {
+    if (disposed) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    onReconnectSync();
+  };
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", handleResumeSync);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleResumeSync);
+    }
+  }
+
+  return () => {
+    disposed = true;
+    onStateChange?.("idle");
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", handleResumeSync);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleResumeSync);
+      }
+    }
+    if (activeChannel && activeClient) {
+      try {
+        void activeClient.removeChannel(activeChannel);
+      } catch {
+        // Best-effort channel cleanup on unmount/account switch
+      }
+    }
+  };
+}
+
+/**
+ * Thread-scoped Supabase Realtime subscription hook active ONLY while an eligible conversation
+ * (`/messages/$threadId`) is open. Handles deduplication, reconnect catch-up, and strict teardown on
+ * navigation, blocking, feature-gate disable, sign-out, or account switching.
+ */
+export function useDmThreadRealtime(opts: {
+  threadId: string;
+  userId: string | undefined;
+  enabled: boolean;
+  canReceiveRealtime: boolean;
+  onIncomingMessage: (msg: DmParsedRealtimeMessage) => void;
+  onReconnectSync: () => void;
+  clientOverride?: DmRealtimeClientLike | null;
+}) {
+  const {
+    threadId,
+    userId,
+    enabled,
+    canReceiveRealtime,
+    onIncomingMessage,
+    onReconnectSync,
+    clientOverride,
+  } = opts;
+  const onIncomingRef = useRef(onIncomingMessage);
+  onIncomingRef.current = onIncomingMessage;
+  const onReconnectRef = useRef(onReconnectSync);
+  onReconnectRef.current = onReconnectSync;
+  const [connectionState, setConnectionState] =
+    useState<DmRealtimeConnectionState>("idle");
+
+  useEffect(() => {
+    return attachDmThreadRealtimeSubscription({
+      threadId,
+      userId,
+      enabled,
+      canReceiveRealtime,
+      onIncomingMessage: (m) => onIncomingRef.current(m),
+      onReconnectSync: () => onReconnectRef.current(),
+      onStateChange: setConnectionState,
+      clientOverride,
+    });
+  }, [enabled, userId, threadId, canReceiveRealtime, clientOverride]);
+
+  return { connectionState };
+}
+
 export function filterThreadsBySearch(
   threads: readonly DmThreadPublicView[],
   query: string,
@@ -294,7 +590,23 @@ export function useDmFeatureEnabled() {
 export function useDmUnreadSummary(featureEnabled: boolean) {
   const session = useSession();
   const userId = session?.user.id;
+  const qc = useQueryClient();
   const queryFnHook = typeof ReactQuery.useQuery === "function" ? ReactQuery.useQuery : null;
+
+  useEffect(() => {
+    if (!featureEnabled || !userId || typeof window === "undefined") return;
+    const onResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void qc.invalidateQueries({ queryKey: dmKeys.unread(userId) });
+    };
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [featureEnabled, userId, qc]);
+
   return queryFnHook
     ? queryFnHook({
         queryKey: dmKeys.unread(userId),
@@ -496,6 +808,7 @@ export function useDmMutations() {
     mutationFn: async (patch: {
       allow_messages_from?: DmPrivacyMode;
       read_receipts_enabled?: boolean;
+      message_notifications_enabled?: boolean;
     }) => {
       const res = await dmUpdatePrivacySettings({ data: patch });
       syncDisabledIfReasonMatches(res);

@@ -107,6 +107,20 @@ function MessagesPage() {
     }
   };
 
+  const handleToggleMessageNotifications = async (next: boolean) => {
+    try {
+      const res = await updatePrivacy.mutateAsync({ message_notifications_enabled: next });
+      if (!res.ok) toast.error(res.reason || "Could not update message notifications");
+      else {
+        toast.success(
+          next ? "Private message alerts enabled" : "Private message alerts paused",
+        );
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not update message notifications");
+    }
+  };
+
   return (
     <AppShell wide title="Messages" subtitle="Free text-only conversations and requests">
       <DmInboxView
@@ -135,6 +149,7 @@ function MessagesPage() {
         onRespondRequest={(id, decision) => void handleRespondRequest(id, decision)}
         onChangePrivacyMode={(m) => void handleChangePrivacy(m)}
         onToggleReadReceipts={(v) => void handleToggleReceipts(v)}
+        onToggleMessageNotifications={(v) => void handleToggleMessageNotifications(v)}
       />
     </AppShell>
   );

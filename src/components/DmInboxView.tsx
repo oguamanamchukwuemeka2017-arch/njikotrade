@@ -53,6 +53,7 @@ export function DmInboxView({
   onRespondRequest,
   onChangePrivacyMode,
   onToggleReadReceipts,
+  onToggleMessageNotifications,
 }: {
   featureEnabled: boolean;
   isFeatureLoading?: boolean;
@@ -79,6 +80,7 @@ export function DmInboxView({
   onRespondRequest: (threadId: string, decision: "accept" | "reject") => void;
   onChangePrivacyMode: (mode: DmPrivacyMode) => void;
   onToggleReadReceipts: (next: boolean) => void;
+  onToggleMessageNotifications?: (next: boolean) => void;
 }) {
   const [search, setSearch] = useState("");
   const [privacyOpen, setPrivacyOpen] = useState(false);
@@ -409,11 +411,13 @@ export function DmInboxView({
           <DmPrivacySettingsCard
             allowMessagesFrom={privacySettings?.allow_messages_from ?? "followers"}
             readReceiptsEnabled={privacySettings?.read_receipts_enabled ?? true}
+            messageNotificationsEnabled={privacySettings?.message_notifications_enabled ?? true}
             isLoading={isPrivacyLoading}
             isSaving={isPrivacySaving}
             errorReason={privacyError}
             onChangeMode={onChangePrivacyMode}
             onToggleReadReceipts={onToggleReadReceipts}
+            onToggleMessageNotifications={onToggleMessageNotifications}
           />
         </DialogContent>
       </Dialog>

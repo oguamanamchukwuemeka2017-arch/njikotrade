@@ -267,6 +267,7 @@ export const DmSubmitReportInput = z.object({
 export const DmUpdatePrivacyInput = z.object({
   allow_messages_from: z.enum(DM_PRIVACY_MODES).optional(),
   read_receipts_enabled: z.boolean().optional(),
+  message_notifications_enabled: z.boolean().optional(),
 });
 
 const DM_ERROR_MAP: Record<string, string> = {

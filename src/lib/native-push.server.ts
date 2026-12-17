@@ -76,6 +76,7 @@ export function redactPrivatePushPayload(payload: FcmSendPayload): {
   const isPrivate =
     payload.isPrivateMessage === true ||
     tagLower.startsWith("dm-") ||
+    tagLower.startsWith("dm:") ||
     tagLower.startsWith("private-") ||
     tagLower.startsWith("chat-") ||
     urlLower.startsWith("/messages") ||
@@ -93,7 +94,7 @@ export function redactPrivatePushPayload(payload: FcmSendPayload): {
   return {
     title: "NjikoTrade",
     body: "You have a new private message. Open NjikoTrade to view.",
-    url: payload.url || "/notifications",
+    url: payload.url || "/messages",
     tag: payload.tag,
   };
 }
@@ -296,6 +297,14 @@ export function resolveAndroidNotificationChannel(payload: FcmSendPayload): Andr
   }
   if (tag.startsWith("marketing") || tag.startsWith("campaign")) {
     return "njikotrade_marketing_v2";
+  }
+  if (
+    payload.isPrivateMessage === true ||
+    tag.startsWith("dm-") ||
+    tag.startsWith("dm:") ||
+    url.startsWith("/messages")
+  ) {
+    return "njikotrade_alerts_v2";
   }
   return "njikotrade_alerts_v2";
 }

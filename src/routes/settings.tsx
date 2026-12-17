@@ -439,6 +439,7 @@ function MessagingPrivacySection() {
         <DmPrivacySettingsCard
           allowMessagesFrom={settings?.allow_messages_from ?? "followers"}
           readReceiptsEnabled={settings?.read_receipts_enabled ?? true}
+          messageNotificationsEnabled={settings?.message_notifications_enabled ?? true}
           isLoading={privacyQ.isLoading}
           isSaving={updatePrivacy.isPending}
           errorReason={errorReason}
@@ -452,6 +453,16 @@ function MessagingPrivacySection() {
             void updatePrivacy.mutateAsync({ read_receipts_enabled: next }).then((res) => {
               if (!res.ok) toast.error(res.reason || "Could not update read receipts");
               else toast.success(next ? "Read receipts enabled" : "Read receipts disabled");
+            });
+          }}
+          onToggleMessageNotifications={(next) => {
+            void updatePrivacy.mutateAsync({ message_notifications_enabled: next }).then((res) => {
+              if (!res.ok) toast.error(res.reason || "Could not update message notifications");
+              else {
+                toast.success(
+                  next ? "Private message alerts enabled" : "Private message alerts paused",
+                );
+              }
             });
           }}
         />

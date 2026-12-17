@@ -5,10 +5,13 @@ export type ParsedNotificationDestination = {
   href: string;
 };
 
+const SAFE_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 /**
  * Validates and splits a stored notification URL into safe internal router
  * props (`to`, `search`, `hash`). External or protocol-relative URLs fall back
- * to `/`.
+ * to `/`; malformed `/messages/...` deep links fall back safely to `/messages`.
  */
 export function parseNotificationDestination(
   rawUrl: string | null | undefined,
@@ -23,7 +26,16 @@ export function parseNotificationDestination(
     if (parsed.origin !== "https://njikotrade.local") {
       return { to: "/", href: "/" };
     }
-    const to = parsed.pathname || "/";
+    let to = parsed.pathname || "/";
+    if (to.startsWith("/messages")) {
+      if (to !== "/messages") {
+        const match = /^\/messages\/([^/]+)\/?$/.exec(to);
+        if (!match || !SAFE_UUID_RE.test(match[1])) {
+          return { to: "/messages", href: "/messages" };
+        }
+        to = `/messages/${match[1]}`;
+      }
+    }
     const search: Record<string, string> = {};
     parsed.searchParams.forEach((value, key) => {
       search[key] = value;

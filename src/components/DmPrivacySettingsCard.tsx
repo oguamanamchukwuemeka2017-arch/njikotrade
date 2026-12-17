@@ -11,19 +11,23 @@ import { cn } from "@/lib/utils";
 export function DmPrivacySettingsCard({
   allowMessagesFrom,
   readReceiptsEnabled,
+  messageNotificationsEnabled = true,
   isLoading,
   isSaving,
   errorReason,
   onChangeMode,
   onToggleReadReceipts,
+  onToggleMessageNotifications,
 }: {
   allowMessagesFrom: DmPrivacyMode;
   readReceiptsEnabled: boolean;
+  messageNotificationsEnabled?: boolean;
   isLoading?: boolean;
   isSaving?: boolean;
   errorReason?: string | null;
   onChangeMode: (mode: DmPrivacyMode) => void;
   onToggleReadReceipts: (next: boolean) => void;
+  onToggleMessageNotifications?: (next: boolean) => void;
 }) {
   return (
     <div className="space-y-4">
@@ -102,6 +106,25 @@ export function DmPrivacySettingsCard({
           onCheckedChange={onToggleReadReceipts}
         />
       </div>
+
+      {onToggleMessageNotifications && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-border/60 bg-card p-3">
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-foreground">
+              Private message push alerts
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Receive grouped push notifications when new messages arrive. Alerts never show message text or private trade details on your lock screen.
+            </p>
+          </div>
+          <Switch
+            aria-label="Toggle private message push notifications"
+            checked={messageNotificationsEnabled}
+            disabled={isLoading || isSaving}
+            onCheckedChange={onToggleMessageNotifications}
+          />
+        </div>
+      )}
 
       <div className="rounded-xl border border-border/60 bg-muted/30 p-3 text-[11px] leading-relaxed text-muted-foreground">
         <div className="mb-1 flex items-center gap-1.5 font-semibold text-foreground">

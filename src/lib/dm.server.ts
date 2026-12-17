@@ -83,6 +83,7 @@ export type DmPrivacySettingsRecord = {
   user_id: string;
   allow_messages_from: DmPrivacyMode;
   read_receipts_enabled: boolean;
+  message_notifications_enabled?: boolean;
   updated_at: string;
 };
 
@@ -181,8 +182,18 @@ export type DmServerDeps = {
   getOrCreatePrivacySettings: (userId: string) => Promise<DmPrivacySettingsRecord>;
   upsertPrivacySettings: (
     userId: string,
-    patch: { allow_messages_from?: DmPrivacyMode; read_receipts_enabled?: boolean },
+    patch: {
+      allow_messages_from?: DmPrivacyMode;
+      read_receipts_enabled?: boolean;
+      message_notifications_enabled?: boolean;
+    },
   ) => Promise<DmPrivacySettingsRecord>;
+  notifyNewMessage?: (input: {
+    threadId: string;
+    messageId: string;
+    senderId: string;
+    deduplicated?: boolean;
+  }) => Promise<unknown>;
 };
 
 async function ensureDmAccess(
@@ -204,6 +215,28 @@ async function ensureDmAccess(
     return { ok: false, reason: friendlyDmError(error.message) };
   }
   return { ok: true };
+}
+
+async function maybeNotifyDmRecipient(
+  deps: DmServerDeps,
+  senderId: string,
+  rpcResult: unknown,
+): Promise<void> {
+  if (!deps.notifyNewMessage || !rpcResult || typeof rpcResult !== "object") return;
+  const r = rpcResult as {
+    thread_id?: string;
+    message_id?: string;
+    deduplicated?: boolean;
+  };
+  if (!r.thread_id || !r.message_id || r.deduplicated) return;
+  await deps
+    .notifyNewMessage({
+      threadId: r.thread_id,
+      messageId: r.message_id,
+      senderId,
+      deduplicated: Boolean(r.deduplicated),
+    })
+    .catch(() => {});
 }
 
 export async function dmStartOrRequestThreadWithDeps(
@@ -228,6 +261,7 @@ export async function dmStartOrRequestThreadWithDeps(
     _client_msg_id: input.clientMsgId ?? null,
   });
   if (error) return { ok: false as const, reason: friendlyDmError(error.message) };
+  await maybeNotifyDmRecipient(deps, actorUserId, data);
   return { ok: true as const, data };
 }
 
@@ -250,6 +284,7 @@ export async function dmSendMessageWithDeps(
     _client_msg_id: input.clientMsgId ?? null,
   });
   if (error) return { ok: false as const, reason: friendlyDmError(error.message) };
+  await maybeNotifyDmRecipient(deps, actorUserId, data);
   return { ok: true as const, data };
 }
 
@@ -1027,15 +1062,22 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
     async getOrCreatePrivacySettings(userId) {
       const { data: existing, error } = await admin
         .from("dm_privacy_settings")
-        .select("user_id,allow_messages_from,read_receipts_enabled,updated_at")
+        .select("user_id,allow_messages_from,read_receipts_enabled,message_notifications_enabled,updated_at")
         .eq("user_id", userId)
         .maybeSingle();
       if (error) throw new Error(error.message);
-      if (existing) return existing as DmPrivacySettingsRecord;
+      if (existing) {
+        return {
+          ...(existing as DmPrivacySettingsRecord),
+          message_notifications_enabled:
+            (existing as DmPrivacySettingsRecord).message_notifications_enabled ?? true,
+        };
+      }
       return {
         user_id: userId,
         allow_messages_from: "followers",
         read_receipts_enabled: true,
+        message_notifications_enabled: true,
         updated_at: new Date().toISOString(),
       };
     },
@@ -1051,14 +1093,26 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
             ...(patch.read_receipts_enabled !== undefined
               ? { read_receipts_enabled: patch.read_receipts_enabled }
               : {}),
+            ...(patch.message_notifications_enabled !== undefined
+              ? { message_notifications_enabled: patch.message_notifications_enabled }
+              : {}),
             updated_at: new Date().toISOString(),
           },
           { onConflict: "user_id" },
         )
-        .select("user_id,allow_messages_from,read_receipts_enabled,updated_at")
+        .select("user_id,allow_messages_from,read_receipts_enabled,message_notifications_enabled,updated_at")
         .single();
       if (error) throw new Error(error.message);
-      return data as DmPrivacySettingsRecord;
+      return {
+        ...(data as DmPrivacySettingsRecord),
+        message_notifications_enabled:
+          (data as DmPrivacySettingsRecord).message_notifications_enabled ?? true,
+      };
+    },
+    async notifyNewMessage(input) {
+      const { createSupabaseDmPushDispatcher } = await import("@/lib/dm-push.server");
+      const notifyFn = await createSupabaseDmPushDispatcher();
+      return notifyFn(input);
     },
   };
 }
