@@ -2,7 +2,17 @@
    Handles push delivery + notification clicks only — it is NOT an app-shell
    cache and never intercepts fetches. */
 
-self.addEventListener("install", () => self.skipWaiting());
+const PUSH_ASSET_CACHE = "njikotrade-push-assets-v1";
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(PUSH_ASSET_CACHE)
+      .then((cache) => cache.add("/notification-icon.png").catch(() => undefined))
+      .then(() => self.skipWaiting()),
+  );
+});
+
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener("push", (event) => {
@@ -13,20 +23,36 @@ self.addEventListener("push", (event) => {
     payload = { title: "NjikoTrade", body: event.data ? event.data.text() : "" };
   }
 
-  const title = payload.title || "NjikoTrade";
+  const title =
+    typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : "NjikoTrade";
+  const body =
+    typeof payload.body === "string" && payload.body.trim()
+      ? payload.body.trim()
+      : "Open NjikoTrade to view.";
+  const rawUrl = (payload.data && payload.data.url) || payload.url || "/scan";
+  const safeUrl =
+    typeof rawUrl === "string" && rawUrl.startsWith("/") && !rawUrl.startsWith("//")
+      ? rawUrl
+      : "/scan";
+  const data = { ...(payload.data || {}), url: safeUrl };
+
   const options = {
-    body: payload.body || "",
+    body,
     icon: payload.icon || "/notification-icon.png",
     badge: payload.badge || "/notification-icon.png",
-    tag: payload.tag || undefined,
-    renotify: Boolean(payload.tag),
-    data: { url: payload.url || "/scan", ...(payload.data || {}) },
-    vibrate: [120, 60, 120, 60, 200],
-    requireInteraction: Boolean(payload.requireInteraction),
-    timestamp: Date.now(),
+    tag: typeof payload.tag === "string" && payload.tag.trim() ? payload.tag.trim() : undefined,
+    data,
+    ...(payload.requireInteraction ? { requireInteraction: true } : {}),
   };
 
-  event.waitUntil(self.registration.showNotification(title, options));
+  event.waitUntil(
+    self.registration.showNotification(title, options).catch(() =>
+      self.registration.showNotification(title, {
+        body,
+        data,
+      }),
+    ),
+  );
 });
 
 self.addEventListener("notificationclick", (event) => {
@@ -44,8 +70,18 @@ self.addEventListener("notificationclick", (event) => {
         if ("focus" in client) {
           try {
             await client.focus();
-            if ("navigate" in client) await client.navigate(target);
-            return;
+            if ("navigate" in client) {
+              try {
+                await client.navigate(target);
+                return;
+              } catch {
+                // Fallback for iOS Home Screen PWAs where client.navigate may reject on frozen tabs
+              }
+            }
+            if ("postMessage" in client) {
+              client.postMessage({ type: "NJIKO_NAVIGATE", url: safePath });
+              return;
+            }
           } catch {
             /* fall through to openWindow */
           }

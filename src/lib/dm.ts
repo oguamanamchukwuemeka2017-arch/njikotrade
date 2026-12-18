@@ -9,6 +9,7 @@ export type DmPrivacyMode = (typeof DM_PRIVACY_MODES)[number];
 
 export const DM_THREAD_STATUSES = ["pending", "accepted", "rejected", "blocked"] as const;
 export type DmThreadStatus = (typeof DM_THREAD_STATUSES)[number];
+export type DmThreadPublicStatus = DmThreadStatus | "unavailable";
 
 export const DM_REPORT_CATEGORIES = [
   "spam",
@@ -70,7 +71,7 @@ export function extractDmPreviewSnippet(body: string | null | undefined, maxLen 
 
 export function isDmThreadUnread(
   thread: {
-    status: DmThreadStatus;
+    status: DmThreadPublicStatus;
     last_message_at: string | null;
     last_message_sender_id: string | null;
     self_last_read_at: string | null;
@@ -87,8 +88,8 @@ export function isDmThreadUnread(
 
 export function computeDmUnreadCounts(
   threads: ReadonlyArray<{
-    status: DmThreadStatus;
-    recipient_id: string;
+    status: DmThreadPublicStatus;
+    recipient_id: string | null;
     last_message_at: string | null;
     last_message_sender_id: string | null;
     self_last_read_at: string | null;

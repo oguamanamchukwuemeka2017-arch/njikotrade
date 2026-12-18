@@ -130,7 +130,7 @@ export function DmThreadView({
       unavailableBanner = composeUnavailableReason || "Messaging is unavailable with this trader.";
     }
   } else if (thread) {
-    if (thread.status === "blocked") {
+    if (thread.status === "blocked" || thread.status === "unavailable") {
       unavailableBanner = actorBlockedPeer
         ? "You blocked this trader. Unblock them to resume messaging."
         : "Messaging is unavailable with this trader.";
@@ -152,6 +152,7 @@ export function DmThreadView({
     !isSending &&
     (isNewCompose ? Boolean(composeCanStart && peer) : Boolean(thread && peer)) &&
     thread?.status !== "blocked" &&
+    thread?.status !== "unavailable" &&
     !(thread?.status === "rejected" && thread?.initiator_id === userId) &&
     !pendingLimitReached;
 

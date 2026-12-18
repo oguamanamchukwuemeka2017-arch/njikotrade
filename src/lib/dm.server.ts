@@ -38,7 +38,8 @@ export type DmThreadRecord = {
   participant_high_id: string;
   initiator_id: string;
   recipient_id: string;
-  status: DmThreadStatus;
+  status: DmThreadStatus | "unavailable";
+  actor_blocked_peer?: boolean;
   accepted_at: string | null;
   rejected_at: string | null;
   rejection_cooldown_until: string | null;
@@ -58,7 +59,8 @@ export type DmThreadPublicView = {
   participant_high_id: string;
   initiator_id: string;
   recipient_id: string;
-  status: DmThreadStatus;
+  status: DmThreadStatus | "unavailable";
+  actor_blocked_peer?: boolean;
   accepted_at: string | null;
   rejected_at: string | null;
   rejection_cooldown_until: string | null;
@@ -542,7 +544,7 @@ export async function dmListThreadsCursorWithDeps(
     new Set(items.map((t) => t.last_message_id).filter((id): id is string => Boolean(id))),
   );
 
-  const [readReceiptPrefs, profilesMap, previewsMap] = await Promise.all([
+  const [readReceiptPrefs, profilesMap, previewsMap, blockedUsersList] = await Promise.all([
     participantIds.length > 0
       ? deps.loadReadReceiptSettingsForUsers(participantIds)
       : Promise.resolve(new Map<string, boolean>()),
@@ -552,8 +554,10 @@ export async function dmListThreadsCursorWithDeps(
     lastMessageIds.length > 0 && deps.loadMessagePreviews
       ? deps.loadMessagePreviews(lastMessageIds)
       : Promise.resolve(new Map<string, string>()),
+    deps.listBlockedUsers ? deps.listBlockedUsers(actorUserId) : Promise.resolve([] as DmBlockedUserRow[]),
   ]);
   const actorAllowsReceipts = readReceiptPrefs.get(actorUserId) ?? true;
+  const actorBlockedSet = new Set(blockedUsersList.map((b) => b.blocked_id));
 
   const threads: DmThreadPublicView[] = items.map((t) => {
     const actorIsLow = t.participant_low_id === actorUserId;
@@ -566,6 +570,7 @@ export async function dmListThreadsCursorWithDeps(
     const safeInitialTrade = t.initial_trade_id
       ? (safeInitialRefs.get(t.initial_trade_id) ?? null)
       : null;
+    const actorBlockedPeer = otherId ? actorBlockedSet.has(otherId) : false;
 
     return {
       id: t.id,
@@ -573,7 +578,8 @@ export async function dmListThreadsCursorWithDeps(
       participant_high_id: t.participant_high_id,
       initiator_id: t.initiator_id,
       recipient_id: t.recipient_id,
-      status: t.status,
+      status: t.status === "blocked" && !actorBlockedPeer ? "unavailable" : t.status,
+      ...(actorBlockedPeer ? { actor_blocked_peer: true } : {}),
       accepted_at: t.accepted_at,
       rejected_at: t.rejected_at,
       rejection_cooldown_until: t.rejection_cooldown_until,
@@ -782,7 +788,8 @@ export async function dmGetThreadContextWithDeps(
       participant_high_id: thread.participant_high_id,
       initiator_id: thread.initiator_id,
       recipient_id: thread.recipient_id,
-      status: thread.status,
+      status: thread.status === "blocked" && !blockedByActor ? "unavailable" : thread.status,
+      ...(blockedByActor ? { actor_blocked_peer: true } : {}),
       accepted_at: thread.accepted_at,
       rejected_at: thread.rejected_at,
       rejection_cooldown_until: thread.rejection_cooldown_until,
@@ -842,11 +849,22 @@ export async function dmResolveRecipientThreadWithDeps(
   const attachedTrade = input.tradeId ? (safeRefs.get(input.tradeId) ?? null) : null;
 
   if (existing) {
+    const blockedByActor =
+      existing.status === "blocked" && deps.hasActorBlockedTarget
+        ? await deps.hasActorBlockedTarget(actorUserId, input.recipientId)
+        : false;
     return {
       ok: true as const,
       existingThreadId: existing.id,
-      canStart: existing.status === "accepted" || (existing.status === "rejected" && existing.recipient_id === actorUserId),
-      unavailableReason: null as string | null,
+      canStart:
+        existing.status === "accepted" ||
+        (existing.status === "rejected" && existing.recipient_id === actorUserId),
+      unavailableReason:
+        existing.status === "blocked"
+          ? blockedByActor
+            ? "You blocked this trader. Unblock them to resume messaging."
+            : friendlyDmError("messaging_unavailable")
+          : null,
       recipient,
       attachedTrade,
     };

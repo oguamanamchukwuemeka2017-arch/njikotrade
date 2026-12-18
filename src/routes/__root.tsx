@@ -28,6 +28,7 @@ import { installNativeOAuthListener } from "@/lib/native-oauth";
 import {
   deactivateCurrentNativePushDevice,
   initializeNativePushListeners,
+  precreateAndroidChannelsOnBoot,
 } from "@/lib/native-push";
 import {
   parseNotificationDestination,
@@ -274,7 +275,25 @@ function RootComponent() {
 
   useEffect(() => {
     initAdMob();
+    void precreateAndroidChannelsOnBoot();
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+    const onSwMessage = (ev: MessageEvent) => {
+      const payload = ev.data as { type?: string; url?: string } | null | undefined;
+      if (payload?.type !== "NJIKO_NAVIGATE" || typeof payload.url !== "string") return;
+      const dest = parseNotificationDestination(payload.url);
+      if (!dest) return;
+      void router.navigate({
+        to: dest.to as never,
+        ...(dest.search ? { search: dest.search as never } : {}),
+        ...(dest.hash ? { hash: dest.hash } : {}),
+      });
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onSwMessage);
+  }, [router]);
 
   useEffect(() => {
     return installNativeOAuthListener({

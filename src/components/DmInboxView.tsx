@@ -341,9 +341,15 @@ export function DmInboxView({
                           Request pending
                         </span>
                       )}
-                      {t.status === "blocked" && (
+                      {t.status === "blocked" && t.actor_blocked_peer && (
                         <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-semibold text-destructive">
                           Blocked
+                        </span>
+                      )}
+                      {(t.status === "unavailable" ||
+                        (t.status === "blocked" && !t.actor_blocked_peer)) && (
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">
+                          Unavailable
                         </span>
                       )}
                       {t.status === "rejected" && (

@@ -313,6 +313,8 @@ describe("CE-07 Realtime Messaging & Push Notifications", () => {
         url: `/messages/${THREAD_A}`,
         tag: `dm-${THREAD_A}`,
         isPrivateMessage: true,
+        ttlSeconds: 86_400,
+        urgency: "high",
       });
 
       const redacted = redactPrivatePushPayload({
@@ -364,7 +366,7 @@ describe("CE-07 Realtime Messaging & Push Notifications", () => {
       );
       expect(okRes.dispatched).toBe(true);
       expect(okRes.recipientId).toBe(USER_BOB);
-      expect(sendPushToUser).toHaveBeenCalledWith(USER_BOB, buildDmPushPayload(THREAD_A));
+      expect(sendPushToUser).toHaveBeenCalledWith(USER_BOB, buildDmPushPayload(THREAD_A, MSG_1));
 
       const claimSpy = vi.fn();
       const dupRes = await dispatchDmPushNotificationWithDeps(

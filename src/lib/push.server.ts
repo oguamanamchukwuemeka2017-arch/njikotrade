@@ -6,6 +6,9 @@ export type PushPayload = {
   url?: string;
   tag?: string;
   requireInteraction?: boolean;
+  isPrivateMessage?: boolean;
+  ttlSeconds?: number;
+  urgency?: "very-low" | "low" | "normal" | "high";
 };
 
 type SubscriptionRow = {
@@ -15,6 +18,7 @@ type SubscriptionRow = {
   p256dh: string;
   auth: string;
   user_agent?: string | null;
+  failure_count?: number | null;
 };
 
 export function isPushConfigured(): boolean {
@@ -39,8 +43,20 @@ async function sendToSubscription(row: SubscriptionRow, payload: PushPayload) {
     keys: { p256dh: row.p256dh, auth: row.auth },
   };
 
+  const isDm =
+    payload.isPrivateMessage === true ||
+    (payload.tag ?? "").toLowerCase().startsWith("dm-") ||
+    (payload.url ?? "").toLowerCase().startsWith("/messages");
+  const ttl = Math.max(
+    60,
+    Math.min(Math.trunc(payload.ttlSeconds ?? (isDm ? 86_400 : 3_600)), 604_800),
+  );
+  const rawUrgency = payload.urgency ?? "high";
+  const urgency: "low" | "normal" | "high" =
+    rawUrgency === "very-low" ? "low" : rawUrgency;
+
   const request = await buildPushPayload(
-    { data: payload as unknown as Record<string, string>, options: { ttl: 3600, urgency: "high" } },
+    { data: payload as unknown as Record<string, string>, options: { ttl, urgency } },
     subscription,
     vapid(),
   );
@@ -77,7 +93,35 @@ export type PushSendSummary = {
   nativeFailed?: number;
   nativePruned?: number;
   suppressedWebCount?: number;
+  lastError?: string | null;
+  acceptedWebIds?: string[];
+  transientFailedWebIds?: string[];
+  permanentFailedWebIds?: string[];
+  acceptedNativeIds?: string[];
+  transientFailedNativeIds?: string[];
+  permanentFailedNativeIds?: string[];
 };
+
+export type PushTargetFilter = {
+  targetWebSubIds?: readonly string[] | null;
+  targetNativeDeviceIds?: readonly string[] | null;
+  excludeWebSubIds?: readonly string[];
+  excludeNativeDeviceIds?: readonly string[];
+};
+
+export function applyEndpointRetryFilter<T extends { id: string }>(
+  items: readonly T[],
+  targetIds?: readonly string[] | null,
+  excludeIds?: readonly string[],
+): T[] {
+  const excluded = new Set(excludeIds ?? []);
+  const targeted = Array.isArray(targetIds) ? new Set(targetIds) : null;
+  return items.filter((item) => {
+    if (excluded.has(item.id)) return false;
+    if (targeted !== null && !targeted.has(item.id)) return false;
+    return true;
+  });
+}
 
 /**
  * Fans a payload to stored push subscriptions, pruning only endpoint-specific
@@ -88,6 +132,10 @@ export async function dispatchPushSubscriptions(
   payload: PushPayload,
   sendFn: (row: SubscriptionRow, payload: PushPayload) => Promise<{ ok: boolean; status: number }>,
   pruneDeadIds?: (ids: string[]) => Promise<void>,
+  recordTelemetry?: (input: {
+    succeededIds: string[];
+    failures: Array<{ id: string; errorCode: string }>;
+  }) => Promise<void>,
 ): Promise<PushSendSummary> {
   if (!subs.length) {
     return {
@@ -98,6 +146,7 @@ export async function dispatchPushSubscriptions(
       authFailed: 0,
       payloadRejected: 0,
       gonePruned: 0,
+      lastError: null,
     };
   }
 
@@ -107,7 +156,12 @@ export async function dispatchPushSubscriptions(
   let transientFailed = 0;
   let authFailed = 0;
   let payloadRejected = 0;
+  let lastError: string | null = null;
   const dead: string[] = [];
+  const succeededIds: string[] = [];
+  const transientFailedWebIds: string[] = [];
+  const permanentFailedWebIds: string[] = [];
+  const failures: Array<{ id: string; errorCode: string }> = [];
 
   await Promise.all(
     subs.map(async (row) => {
@@ -115,13 +169,25 @@ export async function dispatchPushSubscriptions(
         const res = await sendFn(row, payload);
         if (res.ok) {
           sent += 1;
+          succeededIds.push(row.id);
         } else {
           failed += 1;
-          if (isEndpointGoneStatus(res.status)) dead.push(row.id);
+          const errCode = `web_push_http_${res.status}`;
+          if (!lastError) lastError = errCode;
+          if (isEndpointGoneStatus(res.status)) {
+            dead.push(row.id);
+          } else {
+            failures.push({ id: row.id, errorCode: errCode });
+          }
           if (isAuthConfigPushStatus(res.status)) authFailed += 1;
           if (res.status === 400 || res.status === 413) payloadRejected += 1;
-          if (isPermanentPushStatus(res.status)) permanentFailed += 1;
-          else transientFailed += 1;
+          if (isPermanentPushStatus(res.status)) {
+            permanentFailed += 1;
+            permanentFailedWebIds.push(row.id);
+          } else {
+            transientFailed += 1;
+            transientFailedWebIds.push(row.id);
+          }
           if (!isEndpointGoneStatus(res.status)) {
             console.warn(
               isAuthConfigPushStatus(res.status)
@@ -133,6 +199,9 @@ export async function dispatchPushSubscriptions(
       } catch (err) {
         failed += 1;
         transientFailed += 1;
+        transientFailedWebIds.push(row.id);
+        if (!lastError) lastError = "web_push_network_error";
+        failures.push({ id: row.id, errorCode: "web_push_network_error" });
         console.warn("[push] send failed", err instanceof Error ? err.message : err);
       }
     }),
@@ -140,6 +209,9 @@ export async function dispatchPushSubscriptions(
 
   if (dead.length && pruneDeadIds) {
     await pruneDeadIds(dead);
+  }
+  if (recordTelemetry && (succeededIds.length > 0 || failures.length > 0)) {
+    await recordTelemetry({ succeededIds, failures }).catch(() => {});
   }
 
   return {
@@ -150,14 +222,23 @@ export async function dispatchPushSubscriptions(
     authFailed,
     payloadRejected,
     gonePruned: dead.length,
+    lastError,
+    acceptedWebIds: succeededIds,
+    transientFailedWebIds,
+    permanentFailedWebIds,
   };
 }
 
 /**
- * Fan-out a notification to every device a user registered.
+ * Fan-out a notification to every device a user registered, with optional endpoint-level
+ * filtering so retries target only unresolved/failed IDs and never resend to accepted endpoints.
  * Only definitively expired/unsubscribed endpoints (404/410) are pruned.
  */
-export async function sendPushToUser(userId: string, payload: PushPayload) {
+export async function sendPushToUser(
+  userId: string,
+  payload: PushPayload,
+  filter?: PushTargetFilter,
+) {
   const {
     dispatchFcmDevices,
     getFcmServerReadiness,
@@ -175,15 +256,66 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
   const [{ data: subs }, nativeDevices] = await Promise.all([
     supabaseAdmin
       .from("push_subscriptions")
-      .select("id, user_id, endpoint, p256dh, auth, user_agent")
+      .select("id, user_id, endpoint, p256dh, auth, user_agent, failure_count")
       .eq("user_id", userId),
     listActiveNativePushDevicesForUsers([userId]),
   ]);
 
-  const { nativeTargets, webTargets, suppressedMobileWebCount } = selectPreferredPushChannels({
-    nativeDevices,
-    webSubscriptions: (subs ?? []) as SubscriptionRow[],
-  });
+  const { nativeTargets: allNativeTargets, webTargets: allWebTargets, suppressedMobileWebCount } =
+    selectPreferredPushChannels({
+      nativeDevices,
+      webSubscriptions: (subs ?? []) as SubscriptionRow[],
+    });
+
+  const nativeTargets = filter
+    ? applyEndpointRetryFilter(
+        allNativeTargets,
+        filter.targetNativeDeviceIds,
+        filter.excludeNativeDeviceIds,
+      )
+    : allNativeTargets;
+
+  const webTargets = filter
+    ? applyEndpointRetryFilter(
+        allWebTargets,
+        filter.targetWebSubIds,
+        filter.excludeWebSubIds,
+      )
+    : allWebTargets;
+
+  const recordWebTelemetry = async (input: {
+    succeededIds: string[];
+    failures: Array<{ id: string; errorCode: string }>;
+  }) => {
+    const nowIso = new Date().toISOString();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const admin = supabaseAdmin as any;
+    if (input.succeededIds.length > 0) {
+      await admin
+        .from("push_subscriptions")
+        .update({ failure_count: 0, last_error: null, updated_at: nowIso })
+        .in("id", input.succeededIds);
+    }
+    for (const f of input.failures) {
+      const existing = (subs ?? []).find((s) => s.id === f.id) as SubscriptionRow | undefined;
+      const nextCount = Number(existing?.failure_count ?? 0) + 1;
+      const res = await admin
+        .from("push_subscriptions")
+        .update({
+          failure_count: nextCount,
+          last_error: f.errorCode.slice(0, 120),
+          last_failure_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq("id", f.id);
+      if (res.error) {
+        await admin
+          .from("push_subscriptions")
+          .update({ failure_count: nextCount, updated_at: nowIso })
+          .eq("id", f.id);
+      }
+    }
+  };
 
   const [webSummary, nativeSummary] = await Promise.all([
     webPushConfigured && webTargets.length > 0
@@ -194,6 +326,7 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
           async (dead) => {
             await supabaseAdmin.from("push_subscriptions").delete().in("id", dead);
           },
+          recordWebTelemetry,
         )
       : Promise.resolve<PushSendSummary>({
           sent: 0,
@@ -203,6 +336,7 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
           authFailed: 0,
           payloadRejected: 0,
           gonePruned: 0,
+          lastError: null,
         }),
     nativeTargets.length > 0
       ? dispatchFcmDevices(nativeTargets, payload)
@@ -215,6 +349,10 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
           invalidatedTokens: 0,
           skippedByPreference: 0,
           configError: null,
+          lastError: null,
+          acceptedDeviceIds: [] as string[],
+          transientFailedDeviceIds: [] as string[],
+          permanentFailedDeviceIds: [] as string[],
         }),
   ]);
 
@@ -230,6 +368,13 @@ export async function sendPushToUser(userId: string, payload: PushPayload) {
     nativeFailed: nativeSummary.failed,
     nativePruned: nativeSummary.invalidatedTokens,
     suppressedWebCount: suppressedMobileWebCount,
+    lastError: nativeSummary.lastError ?? webSummary.lastError ?? null,
+    acceptedWebIds: webSummary.acceptedWebIds ?? [],
+    transientFailedWebIds: webSummary.transientFailedWebIds ?? [],
+    permanentFailedWebIds: webSummary.permanentFailedWebIds ?? [],
+    acceptedNativeIds: nativeSummary.acceptedDeviceIds ?? [],
+    transientFailedNativeIds: nativeSummary.transientFailedDeviceIds ?? [],
+    permanentFailedNativeIds: nativeSummary.permanentFailedDeviceIds ?? [],
     configError:
       webSummary.configError ?? (nativeSummary.configError && webTargets.length === 0 ? nativeSummary.configError : null),
   };

@@ -110,7 +110,20 @@ describe("Activation 1 — FCM HTTP v1 Channels, Deep Links & Payload Formatting
         token: string;
         notification: { title: string; body: string };
         data: { url: string; channelId: string };
-        android: { priority: string; notification: { channel_id: string; sound: string } };
+        android: {
+          priority: string;
+          ttl?: string;
+          notification: {
+            channel_id: string;
+            sound?: string;
+            click_action?: string;
+            visibility?: string;
+            default_sound: boolean;
+            default_vibrate_timings: boolean;
+            notification_priority?: string;
+          };
+        };
+        apns?: { headers?: Record<string, string> };
       };
     };
 
@@ -118,8 +131,15 @@ describe("Activation 1 — FCM HTTP v1 Channels, Deep Links & Payload Formatting
     expect(fcmMsg.message.notification.title).toBe("Report Trade Outcome");
     expect(fcmMsg.message.data.url).toBe("/trade/t1");
     expect(fcmMsg.message.android.priority).toBe("HIGH");
+    expect(fcmMsg.message.android.ttl).toBeUndefined();
     expect(fcmMsg.message.android.notification.channel_id).toBe("njikotrade_reminders_v2");
-    expect(fcmMsg.message.android.notification.sound).toBe("default");
+    expect(fcmMsg.message.android.notification.sound).toBeUndefined();
+    expect(fcmMsg.message.android.notification.click_action).toBeUndefined();
+    expect(fcmMsg.message.android.notification.visibility).toBeUndefined();
+    expect(fcmMsg.message.android.notification.default_sound).toBe(true);
+    expect(fcmMsg.message.android.notification.default_vibrate_timings).toBe(true);
+    expect(fcmMsg.message.android.notification.notification_priority).toBeUndefined();
+    expect(fcmMsg.message.apns?.headers).toBeUndefined();
   });
 
   it("migrates legacy Android channels to v2 system-default sound channels without missing res/raw/default", async () => {

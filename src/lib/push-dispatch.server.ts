@@ -14,6 +14,10 @@ export type PushDispatchDeps = {
   dispatchDueCommunityOutcomeReminders?: (opts?: {
     limit?: number;
   }) => Promise<AlertDispatchSummary>;
+  dispatchDueDmPushes?: (opts?: {
+    limit?: number;
+    ttlSeconds?: number;
+  }) => Promise<unknown>;
   campaignForNow?: () => any;
   runEngagementCampaign?: (kind: any) => Promise<unknown>;
   createDefaultRecoveryDeps?: () => any;
@@ -112,6 +116,27 @@ export async function handlePushDispatchRequest(
     }
   }
 
+  const shouldRunDmDispatches =
+    Boolean(deps.dispatchDueDmPushes) || !deps.dispatchDueScanAlerts;
+  let dmPushDispatch: unknown = null;
+  if (shouldRunDmDispatches) {
+    try {
+      const dmFn =
+        deps.dispatchDueDmPushes ??
+        (await import("@/lib/dm-push.server")).dispatchDueDmPushNotifications;
+      dmPushDispatch = await dmFn({ limit: 20 });
+    } catch (err) {
+      logger.error(
+        JSON.stringify({
+          event: "dm_push_dispatch_failed",
+          scope,
+          error: err instanceof Error ? err.message.slice(0, 120) : "dispatch_failed",
+        }),
+      );
+      dmPushDispatch = null;
+    }
+  }
+
   const totalClaimed = alertDispatch.claimed + (communityDispatch?.claimed ?? 0);
   const totalDelivered = delivered + (communityDispatch?.delivered ?? 0);
 
@@ -126,6 +151,7 @@ export async function handlePushDispatchRequest(
         cancelledRows: alertDispatch.cancelledRows,
         failedRows: alertDispatch.failedRows,
         ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
+        ...(dmPushDispatch ? { dmPushes: dmPushDispatch } : {}),
       }),
     );
     return Response.json({
@@ -134,6 +160,7 @@ export async function handlePushDispatchRequest(
       delivered: totalDelivered,
       alerts: alertDispatch,
       ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
+      ...(dmPushDispatch ? { dmPushes: dmPushDispatch } : {}),
     });
   }
 
@@ -170,18 +197,19 @@ export async function handlePushDispatchRequest(
     paymentReconcile = { error: err instanceof Error ? err.message : "reconcile failed" };
   }
 
-  logger.info(
-    JSON.stringify({
-      event: "push_dispatch_completed",
-      scope: "all",
-      claimed: alertDispatch.claimed,
-      delivered,
-      sentRows: alertDispatch.sentRows,
-      cancelledRows: alertDispatch.cancelledRows,
-      failedRows: alertDispatch.failedRows,
-      ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
-    }),
-  );
+    logger.info(
+      JSON.stringify({
+        event: "push_dispatch_completed",
+        scope: "all",
+        claimed: alertDispatch.claimed,
+        delivered,
+        sentRows: alertDispatch.sentRows,
+        cancelledRows: alertDispatch.cancelledRows,
+        failedRows: alertDispatch.failedRows,
+        ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
+        ...(dmPushDispatch ? { dmPushes: dmPushDispatch } : {}),
+      }),
+    );
 
   return Response.json({
     scope: "all",
@@ -189,6 +217,7 @@ export async function handlePushDispatchRequest(
     delivered: totalDelivered,
     alerts: alertDispatch,
     ...(communityDispatch ? { communityReminders: communityDispatch } : {}),
+    ...(dmPushDispatch ? { dmPushes: dmPushDispatch } : {}),
     engagement,
     paymentReconcile,
   });

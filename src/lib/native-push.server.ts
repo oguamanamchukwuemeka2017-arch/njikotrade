@@ -59,6 +59,10 @@ export interface FcmSendPayload {
   requireInteraction?: boolean;
   /** When true (or tagged as private/dm/chat), replaces lock-screen body with generic copy. */
   isPrivateMessage?: boolean;
+  /** Optional provider TTL in seconds (default 86400s for DM notifications, 3600s otherwise). */
+  ttlSeconds?: number;
+  /** Optional Web Push urgency hint. */
+  urgency?: "very-low" | "low" | "normal" | "high";
 }
 
 /**
@@ -108,6 +112,10 @@ export interface NativeDispatchSummary {
   invalidatedTokens: number;
   skippedByPreference: number;
   configError: string | null;
+  lastError?: string | null;
+  acceptedDeviceIds?: string[];
+  transientFailedDeviceIds?: string[];
+  permanentFailedDeviceIds?: string[];
 }
 
 let cachedAccessToken: { token: string; expiresAtMs: number; projectId: string } | null = null;
@@ -318,6 +326,19 @@ export function buildFcmV1Message(input: {
   const channelId = input.channelId ?? resolveAndroidNotificationChannel(input.payload);
   const safeUrl = safePayload.url || "/";
   const safeTag = safePayload.tag || channelId;
+  const isMarketing = channelId === "njikotrade_marketing_v2";
+  const isDm =
+    input.payload.isPrivateMessage === true ||
+    (safeTag ?? "").toLowerCase().startsWith("dm-") ||
+    (safeTag ?? "").toLowerCase().startsWith("dm:") ||
+    safeUrl.toLowerCase().startsWith("/messages");
+  const hasExplicitTtl =
+    typeof input.payload.ttlSeconds === "number" && Number.isFinite(input.payload.ttlSeconds);
+  const ttlSec = hasExplicitTtl
+    ? Math.max(60, Math.min(Math.trunc(input.payload.ttlSeconds!), 2_419_200))
+    : isDm
+      ? 86_400
+      : undefined;
 
   return {
     message: {
@@ -332,15 +353,25 @@ export function buildFcmV1Message(input: {
         channelId,
       },
       android: {
-        priority: channelId === "njikotrade_marketing_v2" ? "NORMAL" : "HIGH",
+        priority: isMarketing ? "NORMAL" : "HIGH",
+        ...(ttlSec !== undefined ? { ttl: `${ttlSec}s` } : {}),
         notification: {
           channel_id: channelId,
-          sound: "default",
+          default_sound: true,
+          default_vibrate_timings: true,
+          ...(isDm ? { notification_priority: "PRIORITY_HIGH" } : {}),
           tag: safeTag,
-          click_action: "FCM_PLUGIN_ACTIVITY",
         },
       },
       apns: {
+        ...(isDm
+          ? {
+              headers: {
+                "apns-push-type": "alert",
+                "apns-priority": "10",
+              },
+            }
+          : {}),
         payload: {
           aps: {
             sound: "default",
@@ -488,6 +519,10 @@ export async function dispatchFcmDevices(
   let transientFailed = 0;
   let authFailed = 0;
   let invalidatedTokens = 0;
+  let lastError: string | null = null;
+  const acceptedDeviceIds: string[] = [];
+  const transientFailedDeviceIds: string[] = [];
+  const permanentFailedDeviceIds: string[] = [];
 
   const markResult =
     deps?.markDeviceResultFn ??
@@ -543,6 +578,7 @@ export async function dispatchFcmDevices(
 
         if (resp.ok) {
           sent += 1;
+          acceptedDeviceIds.push(dev.id);
           await markResult({ deviceId: dev.id, ok: true }).catch(() => {});
           return;
         }
@@ -550,12 +586,15 @@ export async function dispatchFcmDevices(
         const rawErr = await resp.text().catch(() => "");
         const classified = classifyFcmErrorResponse(resp.status, rawErr);
         failed += 1;
+        if (!lastError) lastError = classified.errorCode;
         if (classified.isAuthError) authFailed += 1;
         if (classified.shouldDeactivateToken) {
           permanentFailed += 1;
           invalidatedTokens += 1;
+          permanentFailedDeviceIds.push(dev.id);
         } else {
           transientFailed += 1;
+          transientFailedDeviceIds.push(dev.id);
         }
 
         await markResult({
@@ -567,7 +606,9 @@ export async function dispatchFcmDevices(
       } catch (err) {
         failed += 1;
         transientFailed += 1;
+        transientFailedDeviceIds.push(dev.id);
         const msg = err instanceof Error ? err.message.slice(0, 120) : "network_error";
+        if (!lastError) lastError = msg;
         await markResult({
           deviceId: dev.id,
           ok: false,
@@ -586,6 +627,10 @@ export async function dispatchFcmDevices(
     invalidatedTokens,
     skippedByPreference,
     configError: null,
+    lastError,
+    acceptedDeviceIds,
+    transientFailedDeviceIds,
+    permanentFailedDeviceIds,
   };
 }
 

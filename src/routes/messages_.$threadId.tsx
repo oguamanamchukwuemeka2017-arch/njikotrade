@@ -128,6 +128,7 @@ function MessageThreadPage() {
       isValidThreadId &&
       threadView &&
       threadView.status !== "blocked" &&
+      threadView.status !== "unavailable" &&
       threadView.status !== "rejected" &&
       !actorBlockedPeer,
   );

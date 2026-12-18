@@ -418,6 +418,18 @@ export async function ensureAndroidNotificationChannels(
   }
 }
 
+/**
+ * Ensures `_v2` Android notification channels exist at app boot so closed/cold
+ * background deliveries find the target channel even before push sync completes.
+ */
+export async function precreateAndroidChannelsOnBoot(): Promise<void> {
+  if (typeof window === "undefined" || !Capacitor.isNativePlatform()) return;
+  if (Capacitor.getPlatform() !== "android") return;
+  const plugin = await loadNativePushPlugin();
+  if (!plugin) return;
+  await ensureAndroidNotificationChannels(plugin, "android");
+}
+
 export async function initializeNativePushListeners(
   input: {
     userId: string;
