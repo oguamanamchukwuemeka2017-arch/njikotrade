@@ -12,7 +12,7 @@ export const FEED_TRADE_COLUMNS =
 
 export type FeedTrade = {
   id: string;
-  user_id: string;
+  user_id: string | null;
   market: string;
   pair: string;
   timeframe: string;
@@ -119,7 +119,13 @@ export function useFeed() {
 
   // Expired setups stay on the feed (flagged as closed) so creators can settle them.
   const trades = useMemo(() => tradesQ.data ?? [], [tradesQ.data]);
-  const userIds = useMemo(() => Array.from(new Set(trades.map((t) => t.user_id))), [trades]);
+  const userIds = useMemo(
+    () =>
+      Array.from(
+        new Set(trades.map((t) => t.user_id).filter((id): id is string => Boolean(id))),
+      ),
+    [trades],
+  );
 
   const creatorsQ = useQuery({
     queryKey: ["feed", "creators", userIds.join(",")],
@@ -310,6 +316,9 @@ export function useFeedTradeById(tradeId: string | undefined, enabled = true) {
       if (error) throw error;
       if (!data) return { trade: null, creator: null };
       const trade = data as FeedTrade;
+      if (!trade.user_id) {
+        return { trade, creator: null };
+      }
       const { data: profile } = await supabase
         .from("profiles_public")
         .select("id,handle,display_name,avatar_url,followers_count,win_rate")

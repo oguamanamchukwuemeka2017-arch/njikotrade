@@ -451,7 +451,7 @@ export type GetTradeEvidenceUrlResult =
 export type GetTradeEvidenceDeps = {
   loadTradeEvidenceMeta: (tradeId: string) => Promise<{
     id: string;
-    user_id: string;
+    user_id: string | null;
     shared: boolean | null;
     unpublished_at: string | null;
     settled_at: string | null;
@@ -491,8 +491,9 @@ export async function getTradeEvidenceUrlWithDeps(
 
   const proofPath = trade.settlement_proof_path.trim();
   const validScoped =
-    isValidTradeProofObjectPath(trade.user_id, trade.id, proofPath) ||
-    isValidLegacyUploadObjectPath(trade.user_id, proofPath);
+    Boolean(trade.user_id) &&
+    (isValidTradeProofObjectPath(trade.user_id!, trade.id, proofPath) ||
+      isValidLegacyUploadObjectPath(trade.user_id!, proofPath));
   if (!validScoped) {
     return { ok: false, reason: "Trade evidence path is invalid." };
   }
@@ -584,7 +585,7 @@ export type GetTradeOutcomeStatusResult =
 export type TradeOutcomeStatusDeps = {
   loadTradeOutcomeRow: (tradeId: string) => Promise<{
     id: string;
-    user_id: string;
+    user_id: string | null;
     status: string;
     execution_state: string | null;
     user_outcome: string | null;
@@ -670,7 +671,7 @@ export type DeleteAbandonedEvidenceResult =
 export type DeleteAbandonedEvidenceDeps = {
   loadTradeEvidenceState: (tradeId: string) => Promise<{
     id: string;
-    user_id: string;
+    user_id: string | null;
     status: string;
     settled_at: string | null;
     user_outcome: string | null;

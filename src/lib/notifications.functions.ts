@@ -24,7 +24,7 @@ export const notifyTradeInteraction = createServerFn({ method: "POST" })
       .select("id, user_id, pair")
       .eq("id", data.tradeId)
       .maybeSingle();
-    if (!trade || trade.user_id === context.userId) return { ok: false as const };
+    if (!trade || !trade.user_id || trade.user_id === context.userId) return { ok: false as const };
 
     const { data: actor } = await supabaseAdmin
       .from("profiles")

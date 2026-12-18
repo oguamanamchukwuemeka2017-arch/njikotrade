@@ -34,12 +34,11 @@ import {
 
 export type DmThreadRecord = {
   id: string;
-  participant_low_id: string;
-  participant_high_id: string;
-  initiator_id: string;
-  recipient_id: string;
-  status: DmThreadStatus | "unavailable";
-  actor_blocked_peer?: boolean;
+  participant_low_id: string | null;
+  participant_high_id: string | null;
+  initiator_id: string | null;
+  recipient_id: string | null;
+  status: DmThreadStatus;
   accepted_at: string | null;
   rejected_at: string | null;
   rejection_cooldown_until: string | null;
@@ -55,10 +54,10 @@ export type DmThreadRecord = {
 
 export type DmThreadPublicView = {
   id: string;
-  participant_low_id: string;
-  participant_high_id: string;
-  initiator_id: string;
-  recipient_id: string;
+  participant_low_id: string | null;
+  participant_high_id: string | null;
+  initiator_id: string | null;
+  recipient_id: string | null;
   status: DmThreadStatus | "unavailable";
   actor_blocked_peer?: boolean;
   accepted_at: string | null;
@@ -81,7 +80,7 @@ export type DmThreadPublicView = {
 export type DmMessageRecord = {
   id: string;
   thread_id: string;
-  sender_id: string;
+  sender_id: string | null;
   body: string;
   referenced_trade_id: string | null;
   referenced_trade?: DmSafeTradeRef | null;
@@ -532,20 +531,26 @@ export async function dmListThreadsCursorWithDeps(
 
   // Scoped read-receipt preference check strictly for participants of caller's threads
   const participantIds = Array.from(
-    new Set(items.flatMap((t) => [t.participant_low_id, t.participant_high_id])),
+    new Set(
+      items
+        .flatMap((t) => [t.participant_low_id, t.participant_high_id])
+        .filter((id): id is string => Boolean(id)),
+    ),
   );
   const otherUserIds = Array.from(
     new Set(
-      items.map((t) =>
-        t.participant_low_id === actorUserId ? t.participant_high_id : t.participant_low_id,
-      ),
+      items
+        .map((t) =>
+          t.participant_low_id === actorUserId ? t.participant_high_id : t.participant_low_id,
+        )
+        .filter((id): id is string => Boolean(id)),
     ),
   );
   const lastMessageIds = Array.from(
     new Set(items.map((t) => t.last_message_id).filter((id): id is string => Boolean(id))),
   );
 
-  const [readReceiptPrefs, profilesMap, previewsMap, blockedUsersList] = await Promise.all([
+  const [readReceiptPrefs, profilesMap, previewsMap, blockedByActorRows] = await Promise.all([
     participantIds.length > 0
       ? deps.loadReadReceiptSettingsForUsers(participantIds)
       : Promise.resolve(new Map<string, boolean>()),
@@ -555,23 +560,28 @@ export async function dmListThreadsCursorWithDeps(
     lastMessageIds.length > 0 && deps.loadMessagePreviews
       ? deps.loadMessagePreviews(lastMessageIds)
       : Promise.resolve(new Map<string, string>()),
-    deps.listBlockedUsers ? deps.listBlockedUsers(actorUserId) : Promise.resolve([] as DmBlockedUserRow[]),
+    deps.listBlockedUsers
+      ? deps.listBlockedUsers(actorUserId)
+      : Promise.resolve([] as DmBlockedUserRow[]),
   ]);
+  const actorBlockedSet = new Set(blockedByActorRows.map((b) => b.blocked_id));
   const actorAllowsReceipts = readReceiptPrefs.get(actorUserId) ?? true;
-  const actorBlockedSet = new Set(blockedUsersList.map((b) => b.blocked_id));
 
   const threads: DmThreadPublicView[] = items.map((t) => {
     const actorIsLow = t.participant_low_id === actorUserId;
     const otherId = actorIsLow ? t.participant_high_id : t.participant_low_id;
+    const actorBlockedPeer = otherId ? actorBlockedSet.has(otherId) : false;
+    const publicStatus: DmThreadStatus | "unavailable" =
+      t.status === "blocked" && !actorBlockedPeer ? "unavailable" : t.status;
     const selfLastRead = actorIsLow ? (t.low_last_read_at ?? null) : (t.high_last_read_at ?? null);
     const otherRawLastRead = actorIsLow
       ? (t.high_last_read_at ?? null)
       : (t.low_last_read_at ?? null);
-    const otherAllowsReceipts = readReceiptPrefs.get(otherId) ?? true;
+    const otherAllowsReceipts = otherId ? (readReceiptPrefs.get(otherId) ?? true) : false;
     const safeInitialTrade = t.initial_trade_id
       ? (safeInitialRefs.get(t.initial_trade_id) ?? null)
       : null;
-    const actorBlockedPeer = otherId ? actorBlockedSet.has(otherId) : false;
+    const otherProfile = otherId ? (profilesMap.get(otherId) ?? null) : null;
 
     return {
       id: t.id,
@@ -579,7 +589,7 @@ export async function dmListThreadsCursorWithDeps(
       participant_high_id: t.participant_high_id,
       initiator_id: t.initiator_id,
       recipient_id: t.recipient_id,
-      status: t.status === "blocked" && !actorBlockedPeer ? "unavailable" : t.status,
+      status: publicStatus,
       ...(actorBlockedPeer ? { actor_blocked_peer: true } : {}),
       accepted_at: t.accepted_at,
       rejected_at: t.rejected_at,
@@ -601,7 +611,7 @@ export async function dmListThreadsCursorWithDeps(
         },
         actorUserId,
       ),
-      other_participant: profilesMap.get(otherId) ?? null,
+      other_participant: otherProfile,
       latest_message_preview: t.last_message_id
         ? (previewsMap.get(t.last_message_id) ?? null)
         : null,
@@ -765,25 +775,25 @@ export async function dmGetThreadContextWithDeps(
   );
 
   const [profiles, prefs, safeRefs, blockedByActor] = await Promise.all([
-    deps.loadParticipantProfiles
+    otherId && deps.loadParticipantProfiles
       ? deps.loadParticipantProfiles([otherId])
       : Promise.resolve(new Map<string, DmParticipantProfile>()),
-    deps.loadReadReceiptSettingsForUsers([actorUserId, otherId]),
+    deps.loadReadReceiptSettingsForUsers(otherId ? [actorUserId, otherId] : [actorUserId]),
     requestedTradeIds.length > 0
       ? deps.loadSafeTradeRefs(requestedTradeIds)
       : Promise.resolve(new Map<string, DmSafeTradeRef>()),
-    deps.hasActorBlockedTarget
+    otherId && deps.hasActorBlockedTarget
       ? deps.hasActorBlockedTarget(actorUserId, otherId)
       : Promise.resolve(false),
   ]);
 
   const actorAllowsReceipts = prefs.get(actorUserId) ?? true;
-  const otherAllowsReceipts = prefs.get(otherId) ?? true;
+  const otherAllowsReceipts = otherId ? (prefs.get(otherId) ?? true) : false;
   const safeInitialTrade = thread.initial_trade_id
     ? (safeRefs.get(thread.initial_trade_id) ?? null)
     : null;
   const attachedTrade = input.tradeId ? (safeRefs.get(input.tradeId) ?? null) : null;
-  const otherParticipant = profiles.get(otherId) ?? null;
+  const otherParticipant = otherId ? (profiles.get(otherId) ?? null) : null;
 
   return {
     ok: true as const,

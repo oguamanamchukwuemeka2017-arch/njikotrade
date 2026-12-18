@@ -102,6 +102,32 @@ export const requireSupabaseAuth = createMiddleware({ type: 'function' }).server
       throw new Error('Unauthorized: No user ID found in token');
     }
 
+    if (process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      const { supabaseAdmin } = await import('./client.server');
+      const sessionId =
+        typeof (data.claims as { session_id?: unknown }).session_id === 'string'
+          ? (data.claims as { session_id: string }).session_id
+          : null;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const { data: active, error: activeErr } = await (supabaseAdmin as any).rpc(
+        'auth_verify_active_request',
+        { _user_id: data.claims.sub, _session_id: sessionId },
+      );
+      if (activeErr) {
+        const msg = String(activeErr.message || activeErr.code || '').toLowerCase();
+        const missingFn =
+          msg.includes('42883') ||
+          msg.includes('pgrst202') ||
+          msg.includes('could not find the function') ||
+          msg.includes('does not exist');
+        if (!missingFn) {
+          throw new Error('Unauthorized: Session verification failed');
+        }
+      } else if (active === false) {
+        throw new Error('Unauthorized: Session revoked or account deletion in progress');
+      }
+    }
+
     return next({
       context: {
         supabase,

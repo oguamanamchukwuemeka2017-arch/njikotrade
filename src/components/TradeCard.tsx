@@ -105,8 +105,13 @@ export function TradeCard({
   const isMine = !!session?.user.id && !!trade.user_id && session.user.id === trade.user_id;
   const unlockedBase = isUnlocked || isMine;
   const confidence = resolveDisplayScore(trade);
-  const handle = creator?.handle ? `@${creator.handle}` : "@trader";
-  const avatar = creator?.avatar_url || avatarFor(creator?.handle || trade.user_id);
+  const isDeletedCreator = !trade.user_id;
+  const handle = isDeletedCreator
+    ? "Deleted Trader"
+    : creator?.handle
+      ? `@${creator.handle}`
+      : "@trader";
+  const avatar = avatarFor(creator?.handle || trade.user_id || trade.id);
   const followMut = useFollowMutation();
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -289,6 +294,7 @@ export function TradeCard({
     },
   });
 
+  const safeAvatar = creator?.avatar_url || avatar;
   return (
     <article
       id={`trade-${trade.id}`}
@@ -301,24 +307,32 @@ export function TradeCard({
     >
       <header className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
         <div className="flex min-w-0 items-center gap-3">
-          <CreatorLink handle={creator?.handle}>
-            <img src={avatar} alt="" className="h-10 w-10 shrink-0 rounded-full border border-border/60" />
-          </CreatorLink>
+          {isDeletedCreator ? (
+            <img src={safeAvatar} alt="" className="h-10 w-10 shrink-0 rounded-full border border-border/60" />
+          ) : (
+            <CreatorLink handle={creator?.handle}>
+              <img src={safeAvatar} alt="" className="h-10 w-10 shrink-0 rounded-full border border-border/60" />
+            </CreatorLink>
+          )}
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <CreatorLink handle={creator?.handle} className="truncate text-sm font-bold">
-                {handle}
-              </CreatorLink>
+              {isDeletedCreator ? (
+                <span className="truncate text-sm font-bold text-muted-foreground">{handle}</span>
+              ) : (
+                <CreatorLink handle={creator?.handle} className="truncate text-sm font-bold">
+                  {handle}
+                </CreatorLink>
+              )}
               <AccountabilityBadgePill
                 badge={accountability?.badge}
                 reportingPct={accountability?.reportingPct}
                 compact
               />
-              {!isMine && (
+              {!isMine && !!trade.user_id && (
                 <button
                   onClick={() => {
                     if (!session) { navigate({ to: "/auth" }); return; }
-                    followMut.mutate({ targetId: trade.user_id, follow: !isFollowing });
+                    if (trade.user_id) followMut.mutate({ targetId: trade.user_id, follow: !isFollowing });
                   }}
                   disabled={followMut.isPending}
                   className={cn(
@@ -637,6 +651,7 @@ export function TradeCard({
                 navigate({ to: "/auth" });
                 return;
               }
+              if (!trade.user_id) return;
               navigate({
                 to: "/messages/$threadId",
                 params: { threadId: "new" },

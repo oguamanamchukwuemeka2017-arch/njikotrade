@@ -110,12 +110,12 @@ function Feed() {
     const filtered = baseTrades.filter((t) => {
       if (targetTradeId && t.id === targetTradeId) return true;
       if (!marketMatches(t.market, market)) return false;
-      if (scope === "Following" && !following.has(t.user_id)) return false;
+      if (scope === "Following" && (!t.user_id || !following.has(t.user_id))) return false;
       if (scope === "Unlocked" && !unlockedIds.has(t.id)) return false;
       if (["Single", "Scalp", "Swing", "Position"].includes(scope) && t.trade_type?.toLowerCase() !== scope.toLowerCase())
         return false;
       if (q) {
-        const creator = mergedCreators.get(t.user_id);
+        const creator = t.user_id ? mergedCreators.get(t.user_id) : undefined;
         const haystack = [
           t.pair,
           t.pair.replace(/[^a-z0-9]/gi, ""),
@@ -142,8 +142,8 @@ function Feed() {
     } else if (sort === "Top Traders") {
       sorted.sort(
         (a, b) =>
-          (mergedCreators.get(b.user_id)?.win_rate ?? 0) -
-          (mergedCreators.get(a.user_id)?.win_rate ?? 0),
+          ((b.user_id ? mergedCreators.get(b.user_id)?.win_rate : 0) ?? 0) -
+          ((a.user_id ? mergedCreators.get(a.user_id)?.win_rate : 0) ?? 0),
       );
     }
     return orderFeedWithFocusedTrade(sorted, focusedQ.data?.trade, targetTradeId);
@@ -383,10 +383,14 @@ function Feed() {
             <TradeCard
               key={t.id}
               trade={t}
-              creator={mergedCreators.get(t.user_id)}
-              accountability={accountability.get(t.user_id) ?? focusedAcctQ.data?.get(t.user_id)}
+              creator={t.user_id ? mergedCreators.get(t.user_id) : undefined}
+              accountability={
+                t.user_id
+                  ? accountability.get(t.user_id) ?? focusedAcctQ.data?.get(t.user_id)
+                  : undefined
+              }
               isUnlocked={unlockedIds.has(t.id)}
-              isFollowing={following.has(t.user_id)}
+              isFollowing={t.user_id ? following.has(t.user_id) : false}
               isShared
               highlighted={t.id === targetTradeId}
             />
