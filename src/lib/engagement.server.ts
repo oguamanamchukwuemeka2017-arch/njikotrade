@@ -43,20 +43,103 @@ export function campaignForNow(now = new Date()): EngagementKind | null {
 const INACTIVE_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Sends one engagement campaign to every user with a registered push device.
+ * Checks whether automated promotional engagement pushes are explicitly enabled.
+ * Paused by default until explicit promotional push consent is collected.
+ */
+export function isPromotionalEngagementPushEnabled(): boolean {
+  return (
+    (typeof process !== "undefined" ? process.env?.PROMOTIONAL_ENGAGEMENT_PUSH_ENABLED : undefined) ===
+    "true"
+  );
+}
+
+/**
+ * Sends one promotional engagement campaign to non-admin users who have both:
+ * 1) an active Web Push or Android FCM endpoint, and
+ * 2) explicit promotional push opt-in (`marketing_push_opt_in === true`), with neither
+ *    global `marketing_opt_out` nor `marketing_push_unsubscribed` set.
  * Each user receives a given campaign at most once per UTC day.
  */
 export async function runEngagementCampaign(kind: EngagementKind) {
+  if (!isPromotionalEngagementPushEnabled()) {
+    return {
+      kind,
+      paused: true,
+      reason: "promotional_push_paused_pending_explicit_consent",
+      targeted: 0,
+      sent: 0,
+    };
+  }
+
   const campaign = CAMPAIGNS[kind];
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-  const { data: subs, error } = await supabaseAdmin
-    .from("push_subscriptions")
-    .select("user_id")
-    .limit(5000);
-  if (error) throw new Error(error.message);
+  const [subsRes, nativeRes] = await Promise.all([
+    supabaseAdmin
+      .from("push_subscriptions")
+      .select("user_id, failure_count")
+      .limit(5000),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (supabaseAdmin as any)
+      .from("native_push_devices")
+      .select("user_id")
+      .eq("is_active", true)
+      .eq("notifications_enabled", true)
+      .limit(5000),
+  ]);
+  if (subsRes.error) throw new Error(subsRes.error.message);
+  if (nativeRes.error) throw new Error(nativeRes.error.message);
 
-  let userIds = Array.from(new Set((subs ?? []).map((s: { user_id: string }) => s.user_id)));
+  let userIds = Array.from(
+    new Set<string>([
+      ...(subsRes.data ?? [])
+        .filter((s: { user_id?: string | null; failure_count?: number | null }) =>
+          Boolean(s.user_id) && Number(s.failure_count ?? 0) < 5,
+        )
+        .map((s: { user_id: string }) => s.user_id),
+      ...(nativeRes.data ?? [])
+        .map((d: { user_id?: string | null }) => d.user_id)
+        .filter((id: string | null | undefined): id is string => Boolean(id)),
+    ]),
+  );
+  if (!userIds.length) return { kind, targeted: 0, sent: 0 };
+
+  const [profilesRes, rolesRes] = await Promise.all([
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (supabaseAdmin as any)
+      .from("profiles")
+      .select("id, marketing_opt_out, marketing_push_opt_in, marketing_push_unsubscribed")
+      .eq("marketing_push_opt_in", true)
+      .eq("marketing_opt_out", false)
+      .eq("marketing_push_unsubscribed", false)
+      .limit(5000),
+    supabaseAdmin
+      .from("user_roles")
+      .select("user_id, role")
+      .eq("role", "admin"),
+  ]);
+  if (profilesRes.error) throw new Error(profilesRes.error.message);
+  if (rolesRes.error) throw new Error(rolesRes.error.message);
+
+  const adminIds = new Set((rolesRes.data ?? []).map((r: { user_id: string }) => r.user_id));
+  const consentedIds = new Set(
+    (profilesRes.data ?? [])
+      .filter(
+        (p: {
+          id?: string;
+          marketing_opt_out?: boolean;
+          marketing_push_opt_in?: boolean;
+          marketing_push_unsubscribed?: boolean;
+        }) =>
+          Boolean(p.id) &&
+          !adminIds.has(p.id!) &&
+          p.marketing_push_opt_in === true &&
+          !p.marketing_opt_out &&
+          !p.marketing_push_unsubscribed,
+      )
+      .map((p: { id: string }) => p.id),
+  );
+  userIds = userIds.filter((id) => consentedIds.has(id));
   if (!userIds.length) return { kind, targeted: 0, sent: 0 };
 
   // The inactive nudge only goes to people who haven't scanned in the last 24h.

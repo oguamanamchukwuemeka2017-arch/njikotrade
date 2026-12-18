@@ -43,6 +43,9 @@ export type RetentionProfileRow = {
   community_outcome_reminders: boolean;
   marketing_opt_out?: boolean;
   marketing_email_opt_in_at?: string | null;
+  marketing_email_unsubscribed?: boolean;
+  marketing_push_opt_in?: boolean;
+  marketing_push_unsubscribed?: boolean;
   referred_by: string | null;
 };
 
@@ -991,7 +994,7 @@ export type EligibilityCheckInput = {
  * Pure guardrail: evaluates whether a single delivery is eligible or must be skipped.
  *
  * Positive channel consent is required for non-transactional marketing:
- * - push: active `push_subscriptions` row, notifications enabled, non-unsubscribed, explicit push opt-in (when tracked)
+ * - push: active push endpoint, notifications enabled, non-unsubscribed, explicit `marketing_push_opt_in === true`
  * - email: explicit opt-in (`profiles.marketing_email_opt_in_at` non-null) and not unsubscribed/suppressed
  * - absence of `marketing_opt_out` alone is NEVER sufficient for email or push marketing.
  */
@@ -1024,14 +1027,14 @@ export function checkDeliveryEligibility(input: EligibilityCheckInput): {
       if (input.marketingPushUnsubscribed) {
         return { eligible: false, skipReason: "push_unsubscribed" };
       }
-      if (input.marketingPushOptIn === false) {
-        return { eligible: false, skipReason: "missing_push_opt_in" };
+      if (!input.hasActivePushSubscription) {
+        return { eligible: false, skipReason: "no_active_push_subscription" };
       }
       if (!input.notificationsEnabled) {
         return { eligible: false, skipReason: "notifications_disabled" };
       }
-      if (!input.hasActivePushSubscription) {
-        return { eligible: false, skipReason: "no_active_push_subscription" };
+      if (input.marketingPushOptIn !== true) {
+        return { eligible: false, skipReason: "missing_push_opt_in" };
       }
     }
     if (input.channel === "in_app" && !input.notificationsEnabled) {
@@ -1200,7 +1203,7 @@ async function loadRetentionDataset(): Promise<ComputeRetentionInput> {
     (supabaseAdmin as any)
       .from("profiles")
       .select(
-        "id,handle,display_name,created_at,timezone,free_scans_remaining,onboarding_free_scans_granted,onboarding_free_scans_used,subscription_plan,subscription_expires_at,subscription_notifications,auto_scan_reminders,community_outcome_reminders,marketing_opt_out,marketing_email_opt_in_at,referred_by",
+        "id,handle,display_name,created_at,timezone,free_scans_remaining,onboarding_free_scans_granted,onboarding_free_scans_used,subscription_plan,subscription_expires_at,subscription_notifications,auto_scan_reminders,community_outcome_reminders,marketing_opt_out,marketing_email_opt_in_at,marketing_email_unsubscribed,marketing_push_opt_in,marketing_push_unsubscribed,referred_by",
       )
       .limit(10000),
     supabaseAdmin.from("user_roles").select("user_id,role").eq("role", "admin"),
@@ -1526,7 +1529,7 @@ export async function previewCampaignAudienceServer(
   const profileMap = new Map(dataset.profiles.map((p) => [p.id, p]));
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [delivRes, pushSubsRes] = await Promise.all([
+  const [delivRes, pushSubsRes, nativePushRes] = await Promise.all([
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (supabaseAdmin as any)
       .from("admin_campaign_deliveries")
@@ -1535,15 +1538,30 @@ export async function previewCampaignAudienceServer(
       .limit(500),
     supabaseAdmin
       .from("push_subscriptions")
+      .select("user_id,failure_count")
+      .limit(20000),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (supabaseAdmin as any)
+      .from("native_push_devices")
       .select("user_id")
+      .eq("is_active", true)
+      .eq("notifications_enabled", true)
       .limit(20000),
   ]);
   if (delivRes.error) throw delivRes.error;
   if (pushSubsRes.error) throw pushSubsRes.error;
+  if (nativePushRes.error) throw nativePushRes.error;
 
-  const activePushUsers = new Set<string>(
-    (pushSubsRes.data ?? []).map((r) => r.user_id).filter(Boolean),
-  );
+  const activePushUsers = new Set<string>([
+    ...(pushSubsRes.data ?? [])
+      .filter((r: { user_id?: string | null; failure_count?: number | null }) =>
+        Boolean(r.user_id) && Number(r.failure_count ?? 0) < 5,
+      )
+      .map((r: { user_id: string }) => r.user_id),
+    ...(nativePushRes.data ?? [])
+      .map((r: { user_id?: string | null }) => r.user_id)
+      .filter((id: string | null | undefined): id is string => Boolean(id)),
+  ]);
   const existingKeys = new Set<string>(
     (delivRes.data ?? []).map((d: AdminCampaignDeliveryRow) => d.idempotency_key).filter(Boolean),
   );
@@ -1573,6 +1591,9 @@ export async function previewCampaignAudienceServer(
       isAdmin: dataset.adminUserIds?.has(m.userId) ?? false,
       channel: input.channel,
       marketingOptOut: m.marketingOptOut,
+      marketingEmailUnsubscribed: Boolean(p?.marketing_email_unsubscribed),
+      marketingPushOptIn: Boolean(p?.marketing_push_opt_in),
+      marketingPushUnsubscribed: Boolean(p?.marketing_push_unsubscribed),
       notificationsEnabled: notifEnabled,
       hasActivePushSubscription: activePushUsers.has(m.userId),
       hasExplicitEmailOptIn: Boolean(p?.marketing_email_opt_in_at),
