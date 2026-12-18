@@ -500,13 +500,13 @@ export function formatDmMessageTimestamp(iso: string | null | undefined): string
 export const DM_FEATURE_CACHE_TTL_MS = 30_000;
 const DM_DISABLED_FRIENDLY = friendlyDmError("messaging_disabled");
 
-let cachedDmFeature: { enabled: boolean; checkedAt: number } | null = null;
-let inflightDmFeature: Promise<boolean> | null = null;
-const featureListeners = new Set<(enabled: boolean) => void>();
+let cachedDmFeature: { userId: string | null; enabled: boolean; checkedAt: number } | null = null;
+let inflightDmFeature: { userId: string | null; promise: Promise<boolean> } | null = null;
+const featureListeners = new Set<(enabled: boolean, userId: string | null) => void>();
 
 export function setDmFeatureDisabledFromServer(): void {
-  cachedDmFeature = { enabled: false, checkedAt: Date.now() };
-  for (const fn of featureListeners) fn(false);
+  cachedDmFeature = { userId: cachedDmFeature?.userId ?? null, enabled: false, checkedAt: Date.now() };
+  for (const fn of featureListeners) fn(false, cachedDmFeature.userId);
 }
 
 export function resetDmFeatureCacheForTest(): void {
@@ -514,28 +514,38 @@ export function resetDmFeatureCacheForTest(): void {
   inflightDmFeature = null;
 }
 
-export function refreshDmFeatureStatus(force = false): Promise<boolean> {
-  if (!force && cachedDmFeature && Date.now() - cachedDmFeature.checkedAt < DM_FEATURE_CACHE_TTL_MS) {
+export function refreshDmFeatureStatus(
+  force = false,
+  userId: string | null = cachedDmFeature?.userId ?? null,
+): Promise<boolean> {
+  if (
+    !force &&
+    cachedDmFeature &&
+    cachedDmFeature.userId === userId &&
+    Date.now() - cachedDmFeature.checkedAt < DM_FEATURE_CACHE_TTL_MS
+  ) {
     return Promise.resolve(cachedDmFeature.enabled);
   }
-  if (!inflightDmFeature) {
-    inflightDmFeature = dmGetFeatureStatus()
+  if (!inflightDmFeature || inflightDmFeature.userId !== userId) {
+    const reqUserId = userId;
+    const promise = dmGetFeatureStatus()
       .then((res) => {
         const enabled = Boolean(res?.enabled);
-        cachedDmFeature = { enabled, checkedAt: Date.now() };
-        for (const fn of featureListeners) fn(enabled);
+        cachedDmFeature = { userId: reqUserId, enabled, checkedAt: Date.now() };
+        for (const fn of featureListeners) fn(enabled, reqUserId);
         return enabled;
       })
       .catch(() => {
-        cachedDmFeature = { enabled: false, checkedAt: Date.now() };
-        for (const fn of featureListeners) fn(false);
+        cachedDmFeature = { userId: reqUserId, enabled: false, checkedAt: Date.now() };
+        for (const fn of featureListeners) fn(false, reqUserId);
         return false;
       })
       .finally(() => {
-        inflightDmFeature = null;
+        if (inflightDmFeature?.userId === reqUserId) inflightDmFeature = null;
       });
+    inflightDmFeature = { userId: reqUserId, promise };
   }
-  return inflightDmFeature;
+  return inflightDmFeature.promise;
 }
 
 function syncDisabledIfReasonMatches(res: { ok?: boolean; reason?: string } | null | undefined) {
@@ -545,19 +555,27 @@ function syncDisabledIfReasonMatches(res: { ok?: boolean; reason?: string } | nu
 }
 
 export function useDmFeatureEnabled() {
-  const [enabled, setEnabled] = useState<boolean>(() => cachedDmFeature?.enabled ?? false);
-  const [isLoading, setIsLoading] = useState<boolean>(() => cachedDmFeature == null);
+  const session = useSession();
+  const userId = session?.user?.id ?? null;
+  const [enabled, setEnabled] = useState<boolean>(() =>
+    cachedDmFeature && cachedDmFeature.userId === userId ? cachedDmFeature.enabled : false,
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => !cachedDmFeature || cachedDmFeature.userId !== userId,
+  );
 
   useEffect(() => {
     let active = true;
-    const onUpdate = (next: boolean) => {
-      if (active) {
+    const onUpdate = (next: boolean, targetUserId: string | null) => {
+      if (active && targetUserId === userId) {
         setEnabled(next);
         setIsLoading(false);
       }
     };
     featureListeners.add(onUpdate);
-    void refreshDmFeatureStatus(false).then((next) => {
+    setEnabled(cachedDmFeature && cachedDmFeature.userId === userId ? cachedDmFeature.enabled : false);
+    setIsLoading(!cachedDmFeature || cachedDmFeature.userId !== userId);
+    void refreshDmFeatureStatus(false, userId).then((next) => {
       if (active) {
         setEnabled(next);
         setIsLoading(false);
@@ -566,7 +584,7 @@ export function useDmFeatureEnabled() {
 
     const onWake = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void refreshDmFeatureStatus(false);
+      void refreshDmFeatureStatus(false, userId);
     };
     if (typeof window !== "undefined") {
       window.addEventListener("focus", onWake);
@@ -581,7 +599,7 @@ export function useDmFeatureEnabled() {
         document.removeEventListener("visibilitychange", onWake);
       }
     };
-  }, []);
+  }, [userId]);
 
   return {
     enabled,

@@ -136,9 +136,14 @@ export type DmJsonValue =
 
 export type DmServerDeps = {
   /**
-   * Dual-layer server-enforced feature gate defaulting to disabled (false) until explicit CE-07 launch.
+   * Dual-layer server-enforced feature gate defaulting to disabled (false) until explicit CE-07 launch,
+   * or restricted 2-account pilot allowlist when pilot mode is explicitly enabled.
    */
-  isFeatureEnabled?: () => boolean | Promise<boolean>;
+  isFeatureEnabled?: (actorUserId?: string | null) => boolean | Promise<boolean>;
+  isPilotPeerAllowed?: (
+    actorUserId: string,
+    peerUserId: string,
+  ) => boolean | Promise<boolean>;
   /**
    * Authoritative server/DB verification of both active auth.sessions and dm_rate_limit_config.messaging_enabled.
    */
@@ -236,14 +241,46 @@ export type DmServerDeps = {
   }) => Promise<unknown>;
 };
 
+export function parseDmPilotUserIds(raw: string | undefined): Set<string> {
+  if (!raw) return new Set();
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  return new Set(
+    raw
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => uuidRe.test(s)),
+  );
+}
+
+export function isDmActorAllowedByEnv(actorUserId?: string | null): {
+  mode: "disabled" | "global" | "pilot";
+  allowed: boolean;
+} {
+  const globalOn =
+    (typeof process !== "undefined" ? process.env?.DM_ENABLED : undefined) === "true";
+  if (globalOn) return { mode: "global", allowed: true };
+
+  const pilotOn =
+    (typeof process !== "undefined" ? process.env?.DM_PILOT_ENABLED : undefined) === "true";
+  if (!pilotOn || !actorUserId) return { mode: "disabled", allowed: false };
+
+  const allowlist = parseDmPilotUserIds(
+    typeof process !== "undefined" ? process.env?.DM_PILOT_USER_IDS : undefined,
+  );
+  return {
+    mode: "pilot",
+    allowed: allowlist.has(actorUserId.trim().toLowerCase()),
+  };
+}
+
 async function ensureDmAccess(
   actorUserId: string,
   authSessionId: string | null,
   deps: DmServerDeps,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const envEnabled = deps.isFeatureEnabled
-    ? await deps.isFeatureEnabled()
-    : (typeof process !== "undefined" ? process.env?.DM_ENABLED : undefined) === "true";
+    ? await deps.isFeatureEnabled(actorUserId)
+    : isDmActorAllowedByEnv(actorUserId).allowed;
   if (!envEnabled) {
     return { ok: false, reason: friendlyDmError("messaging_disabled") };
   }
@@ -291,6 +328,12 @@ export async function dmStartOrRequestThreadWithDeps(
   const input = DmStartThreadInput.parse(rawInput);
   if (input.recipientId === actorUserId) {
     return { ok: false as const, reason: friendlyDmError("invalid_recipient") };
+  }
+  if (deps.isPilotPeerAllowed) {
+    const peerAllowed = await deps.isPilotPeerAllowed(actorUserId, input.recipientId);
+    if (!peerAllowed) {
+      return { ok: false as const, reason: friendlyDmError("messaging_disabled") };
+    }
   }
   const { data, error } = await deps.callStartThreadRpc({
     _actor_id: actorUserId,
@@ -844,19 +887,38 @@ export async function dmResolveRecipientThreadWithDeps(
   };
 }
 
-export async function isDmFeatureEnabledServer(): Promise<{ enabled: boolean }> {
-  const envEnabled =
-    (typeof process !== "undefined" ? process.env?.DM_ENABLED : undefined) === "true";
-  if (!envEnabled) return { enabled: false };
+export async function isDmFeatureEnabledServer(
+  actorUserId?: string | null,
+): Promise<{ enabled: boolean }> {
+  const envState = isDmActorAllowedByEnv(actorUserId);
+  if (!envState.allowed) return { enabled: false };
+
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const admin = supabaseAdmin as any;
   const { data } = await admin
     .from("dm_rate_limit_config")
-    .select("messaging_enabled")
+    .select("messaging_enabled,pilot_enabled")
     .eq("id", true)
     .maybeSingle();
-  return { enabled: Boolean((data as { messaging_enabled?: boolean } | null)?.messaging_enabled) };
+
+  const cfg = (data as { messaging_enabled?: boolean; pilot_enabled?: boolean } | null) ?? null;
+  if (!cfg) return { enabled: false };
+
+  if (cfg.messaging_enabled === true && envState.mode === "global") {
+    return { enabled: true };
+  }
+
+  if (cfg.pilot_enabled === true && actorUserId) {
+    const { data: pilotRow } = await admin
+      .from("dm_pilot_accounts")
+      .select("user_id")
+      .eq("user_id", actorUserId)
+      .maybeSingle();
+    return { enabled: Boolean(pilotRow?.user_id) };
+  }
+
+  return { enabled: false };
 }
 
 export type AdminDmReportReviewDeps = {
@@ -971,8 +1033,21 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const admin = supabaseAdmin as any;
   return {
-    isFeatureEnabled: () =>
-      (typeof process !== "undefined" ? process.env?.DM_ENABLED : undefined) === "true",
+    isFeatureEnabled: (actorUserId) => isDmActorAllowedByEnv(actorUserId).allowed,
+    async isPilotPeerAllowed(actorUserId, peerUserId) {
+      const envState = isDmActorAllowedByEnv(actorUserId);
+      if (envState.mode === "global") return true;
+      if (!envState.allowed) return false;
+      const allowlist = parseDmPilotUserIds(
+        typeof process !== "undefined" ? process.env?.DM_PILOT_USER_IDS : undefined,
+      );
+      if (!allowlist.has(peerUserId.trim().toLowerCase())) return false;
+      const { data: pilotRows } = await admin
+        .from("dm_pilot_accounts")
+        .select("user_id")
+        .in("user_id", [actorUserId, peerUserId]);
+      return (pilotRows?.length ?? 0) === 2;
+    },
     verifyAccess: (args) => admin.rpc("dm_verify_access", args),
     callStartThreadRpc: (args) => admin.rpc("dm_start_or_request_thread", args),
     callSendMessageRpc: (args) => admin.rpc("dm_send_message", args),

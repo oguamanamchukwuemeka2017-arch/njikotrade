@@ -39,7 +39,31 @@ function getAuthSessionId(claims: unknown): string | null {
 
 export const dmGetFeatureStatus = createServerFn({ method: "GET" }).handler(async () => {
   const { isDmFeatureEnabledServer } = await import("@/lib/dm.server");
-  return isDmFeatureEnabledServer();
+  let callerUserId: string | null = null;
+  try {
+    const { getRequest } = await import("@tanstack/react-start/server");
+    const req = getRequest();
+    const authHeader = req?.headers?.get("authorization");
+    if (authHeader?.startsWith("Bearer ")) {
+      const token = authHeader.slice(7).trim();
+      if (token.split(".").length === 3 && process.env.SUPABASE_URL && (process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY)) {
+        const { createClient } = await import("@supabase/supabase-js");
+        const key =
+          process.env.SUPABASE_PUBLISHABLE_KEY ||
+          process.env.SUPABASE_ANON_KEY ||
+          process.env.VITE_SUPABASE_PUBLISHABLE_KEY!;
+        const client = createClient(process.env.SUPABASE_URL, key, {
+          global: { headers: { Authorization: `Bearer ${token}` } },
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const { data } = await client.auth.getClaims(token);
+        if (data?.claims?.sub) callerUserId = String(data.claims.sub);
+      }
+    }
+  } catch {
+    callerUserId = null;
+  }
+  return isDmFeatureEnabledServer(callerUserId);
 });
 
 export const dmGetUnreadSummary = createServerFn({ method: "POST" })
