@@ -29,7 +29,9 @@ export function buildNativeAuthLinks(accessToken: string, refreshToken: string) 
   };
 }
 
-export async function signInWithGoogleNative(): Promise<{ error?: Error }> {
+export async function signInWithGoogleNative(options?: {
+  reauthPrompt?: boolean;
+}): Promise<{ error?: Error }> {
   // Start Supabase Google OAuth directly from the user's tap. The authorize URL
   // is on an external origin, so Android opens it in the system browser while
   // the app's WebView remains available for the deep-link return.
@@ -37,13 +39,14 @@ export async function signInWithGoogleNative(): Promise<{ error?: Error }> {
     provider: "google",
     options: {
       redirectTo: NATIVE_WEB_BRIDGE,
+      ...(options?.reauthPrompt ? { queryParams: { prompt: "consent select_account" } } : {}),
     },
   });
   if (error) return { error };
   return {};
 }
 
-type NativeOAuthResult = { ok: true } | { ok: false; error: Error };
+type NativeOAuthResult = { ok: true; userId: string } | { ok: false; error: Error };
 
 function readOAuthValue(url: URL, key: string): string | null {
   const queryValue = url.searchParams.get(key);
@@ -83,7 +86,7 @@ async function establishNativeSession(rawUrl: string): Promise<NativeOAuthResult
     if (verifyError) throw verifyError;
     if (!data.user) throw new Error("Google sign-in could not be verified.");
     await mirrorSessionToNative();
-    return { ok: true };
+    return { ok: true, userId: data.user.id };
   } catch (error) {
     return {
       ok: false,
@@ -98,7 +101,7 @@ async function establishNativeSession(rawUrl: string): Promise<NativeOAuthResult
  * cleanup function removes the single listener registered by the root shell.
  */
 export function installNativeOAuthListener(options: {
-  onSuccess: () => void;
+  onSuccess: (info?: { userId?: string }) => void;
   onError: (error: Error) => void;
 }): () => void {
   if (!isNativeApp()) return () => {};
@@ -113,7 +116,7 @@ export function installNativeOAuthListener(options: {
     lastUrl = rawUrl;
     const result = await establishNativeSession(rawUrl);
     if (!active) return;
-    if (result.ok) options.onSuccess();
+    if (result.ok) options.onSuccess({ userId: result.userId });
     else options.onError(result.error);
   };
 

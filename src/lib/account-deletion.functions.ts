@@ -107,12 +107,28 @@ export const adminListAccountDeletionJobs = createServerFn({ method: "POST" })
     });
 
     const { createSupabaseAccountDeletionDeps } = await import("@/lib/account-deletion.server");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const deps = await createSupabaseAccountDeletionDeps();
-    const res = await deps.adminListJobsRpc!({
-      _actor_user_id: context.userId,
-      _status: data.status ?? null,
-    });
+    const [res, cfgRes] = await Promise.all([
+      deps.adminListJobsRpc!({
+        _actor_user_id: context.userId,
+        _status: data.status ?? null,
+      }),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (supabaseAdmin as any)
+        .from("account_retention_config")
+        .select(
+          "deletion_enabled, manual_deletion_enabled, accounting_retention_days, abuse_evidence_retention_days",
+        )
+        .eq("id", true)
+        .maybeSingle(),
+    ]);
     if (res.error) throw new Error(res.error.message);
+
+    const selfServiceEnvEnabled = deps.isFeatureEnabled ? deps.isFeatureEnabled() : false;
+    const manualEnvEnabled = deps.isManualDeletionEnabled ? deps.isManualDeletionEnabled() : false;
+    const dbDeletionEnabled = Boolean(cfgRes.data?.deletion_enabled);
+    const dbManualDeletionEnabled = Boolean(cfgRes.data?.manual_deletion_enabled);
 
     await recordAdminAuditServer({
       adminUserId: context.userId,
@@ -122,7 +138,21 @@ export const adminListAccountDeletionJobs = createServerFn({ method: "POST" })
       metadata: { status: data.status ?? "all", count: (res.data ?? []).length },
     });
 
-    return { ok: true as const, jobs: res.data ?? [] };
+    return {
+      ok: true as const,
+      jobs: res.data ?? [],
+      gates: {
+        selfServiceEnvEnabled,
+        manualEnvEnabled,
+        dbDeletionEnabled,
+        dbManualDeletionEnabled,
+        selfServiceEnabled: selfServiceEnvEnabled && dbDeletionEnabled,
+        manualDeletionEnabled: manualEnvEnabled && dbManualDeletionEnabled,
+        accountingRetentionDays: (cfgRes.data?.accounting_retention_days as number | null) ?? null,
+        abuseEvidenceRetentionDays:
+          (cfgRes.data?.abuse_evidence_retention_days as number | null) ?? null,
+      },
+    };
   });
 
 export const adminRecoverAccountDeletion = createServerFn({ method: "POST" })

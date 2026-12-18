@@ -8,6 +8,7 @@ import {
   markPendingOAuthRegistration,
 } from "@/lib/meta-pixel";
 import { buildNativeAuthLinks, NATIVE_AUTH_CALLBACK } from "@/lib/native-oauth";
+import { peekPendingDeletionOAuthReturnTarget } from "@/lib/account-deletion-reauth";
 
 export const Route = createFileRoute("/auth_/callback")({
   head: () => ({
@@ -59,7 +60,16 @@ export function AuthCallbackPage({ forceNative = false }: { forceNative?: boolea
         if (user && isGenuineNewOAuthSignupUser(user)) {
           markPendingOAuthRegistration(user.id!);
         }
-        void navigate({ to: "/", replace: true });
+        const deletionReturn = peekPendingDeletionOAuthReturnTarget(user?.id);
+        if (deletionReturn) {
+          void navigate({
+            to: deletionReturn.to,
+            search: deletionReturn.search as never,
+            replace: true,
+          });
+        } else {
+          void navigate({ to: "/", replace: true });
+        }
       }
     };
 

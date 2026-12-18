@@ -41,6 +41,8 @@ import {
 } from "@/lib/native-push";
 import { purgeOfflineUserCaches } from "@/lib/offline-shell";
 import { DmPrivacySettingsCard } from "@/components/DmPrivacySettingsCard";
+import { AccountDeletionCard } from "@/components/AccountDeletionCard";
+import { clearPendingDeletionOAuthReauth } from "@/lib/account-deletion-reauth";
 import {
   useDmBlockedUsers,
   useDmFeatureEnabled,
@@ -492,6 +494,10 @@ function MessagingPrivacySection() {
 }
 
 function SettingsPage() {
+  const initialDeletionReauth =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("deletion_reauth")
+      : null;
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [theme, setTheme] = useState<"dark" | "light">(() => {
@@ -509,6 +515,7 @@ function SettingsPage() {
     await revokeAdminStepUp({ data: {} }).catch(() => {});
     await deactivateCurrentNativePushDevice().catch(() => {});
     await purgeOfflineUserCaches().catch(() => {});
+    clearPendingDeletionOAuthReauth();
     qc.removeQueries({ queryKey: ["dm"] });
     await supabase.auth.signOut();
     setSigningOut(false);
@@ -576,24 +583,7 @@ function SettingsPage() {
       </Section>
 
       <Section title="Danger zone">
-        <Row
-          label="Delete account & data"
-          hint="Automated in-app deletion is unavailable; request manual deletion via support@njikotrade.com"
-          right={
-            <a
-              href="mailto:support@njikotrade.com?subject=Account%20Deletion%20Request"
-              onClick={() =>
-                toast.info(
-                  "Automated self-service deletion is not yet active. Email support@njikotrade.com from your registered email for verified manual deletion.",
-                )
-              }
-            >
-              <Button type="button" variant="outline" size="sm">
-                Request via Email
-              </Button>
-            </a>
-          }
-        />
+        <AccountDeletionCard initialDeletionReauth={initialDeletionReauth} />
       </Section>
 
       <Button variant="ghost" className="mt-4 w-full text-muted-foreground" onClick={signOut} disabled={signingOut}>

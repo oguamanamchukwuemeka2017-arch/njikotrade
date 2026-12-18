@@ -8,6 +8,7 @@ import { UnresolvedTradesCard } from "@/components/admin/UnresolvedTradesCard";
 import { AdminNavShell, ADMIN_SECTIONS, type AdminSectionId } from "@/components/admin/AdminNavShell";
 import { AdminCardErrorBoundary, AdminSubNav } from "@/components/admin/AdminUiShared";
 import { SecuritySettingsSection } from "@/components/admin/SecuritySettingsSection";
+import { AccountDeletionAdminCard } from "@/components/admin/AccountDeletionAdminCard";
 import { IntegrationsSection } from "@/components/admin/IntegrationsSection";
 import { FinanceCenterSection } from "@/components/admin/FinanceCenterSection";
 import { AdsAnalyticsSection } from "@/components/admin/AdsAnalyticsSection";
@@ -344,9 +345,14 @@ export function AdminSectionContent({ section }: { section: AdminSectionId }) {
       )}
       {section === "system-health" && <SystemHealthSection />}
       {section === "security" && (
-        <AdminCardErrorBoundary title="Security & Settings">
-          <SecuritySettingsSection />
-        </AdminCardErrorBoundary>
+        <div className="space-y-4">
+          <AdminCardErrorBoundary title="Security & Settings">
+            <SecuritySettingsSection />
+          </AdminCardErrorBoundary>
+          <AdminCardErrorBoundary title="Account Deletion & Recovery">
+            <AccountDeletionAdminCard />
+          </AdminCardErrorBoundary>
+        </div>
       )}
     </>
   );

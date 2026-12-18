@@ -29,12 +29,18 @@ export const AccountDeletionConfirmChallengeInput = z.object({
 
 export type AccountDeletionPreview = {
   deletion_enabled: boolean;
+  manual_deletion_enabled?: boolean;
   subscription_active: boolean;
   subscription_plan: string | null;
   subscription_expires_at: string | null;
   subscription_credits: number;
   purchased_credits: number;
   wallet_credits: number;
+  cash_ngn?: number;
+  wallet_usd?: number;
+  creator_earnings_ngn?: number;
+  pending_creator_payouts_ngn?: number;
+  pending_affiliate_commissions_ngn?: number;
   private_trades_to_delete: number;
   shared_trades_to_anonymize: number;
   pending_reminders_to_cancel: number;
@@ -42,6 +48,17 @@ export type AccountDeletionPreview = {
   moderation_reports_preserved: number;
   accounting_retention_days: number | null;
   abuse_evidence_retention_days: number | null;
+};
+
+export type AccountRetentionGateStatus = {
+  selfServiceEnvEnabled: boolean;
+  manualEnvEnabled: boolean;
+  dbDeletionEnabled: boolean;
+  dbManualDeletionEnabled: boolean;
+  selfServiceEnabled: boolean;
+  manualDeletionEnabled: boolean;
+  accountingRetentionDays: number | null;
+  abuseEvidenceRetentionDays: number | null;
 };
 
 export type AccountDeletionJsonValue =
@@ -185,6 +202,11 @@ export async function getAccountDeletionPreviewWithDeps(
   const envEnabled = deps.isFeatureEnabled
     ? deps.isFeatureEnabled()
     : (typeof process !== "undefined" ? process.env?.ACCOUNT_DELETION_ENABLED : undefined) === "true";
+  const envManualEnabled = deps.isManualDeletionEnabled
+    ? deps.isManualDeletionEnabled()
+    : (typeof process !== "undefined"
+        ? process.env?.ACCOUNT_MANUAL_DELETION_ENABLED
+        : undefined) === "true";
 
   const { data, error } = await deps.getPreviewRpc({
     _actor_id: actorUserId,
@@ -198,6 +220,12 @@ export async function getAccountDeletionPreviewWithDeps(
     preview: {
       ...data,
       deletion_enabled: Boolean(envEnabled && data.deletion_enabled),
+      manual_deletion_enabled: Boolean(envManualEnabled && data.manual_deletion_enabled),
+      cash_ngn: Number(data.cash_ngn ?? 0),
+      wallet_usd: Number(data.wallet_usd ?? 0),
+      creator_earnings_ngn: Number(data.creator_earnings_ngn ?? 0),
+      pending_creator_payouts_ngn: Number(data.pending_creator_payouts_ngn ?? 0),
+      pending_affiliate_commissions_ngn: Number(data.pending_affiliate_commissions_ngn ?? 0),
     },
   };
 }
@@ -607,7 +635,62 @@ export async function createSupabaseAccountDeletionDeps(): Promise<AccountDeleti
       (typeof process !== "undefined"
         ? process.env?.ACCOUNT_MANUAL_DELETION_ENABLED
         : undefined) === "true",
-    getPreviewRpc: (args) => admin.rpc("account_get_deletion_preview", args),
+    getPreviewRpc: async (args) => {
+      const rpcRes = await admin.rpc("account_get_deletion_preview", args);
+      if (rpcRes.error || !rpcRes.data) return rpcRes;
+      if (typeof rpcRes.data.cash_ngn === "number") return rpcRes;
+      const [profRes, payoutRes, affProfRes, cfgRes] = await Promise.all([
+        admin
+          .from("profiles")
+          .select("cash_ngn, wallet_usd, creator_earnings_ngn")
+          .eq("id", args._actor_id)
+          .maybeSingle(),
+        admin
+          .from("creator_payouts")
+          .select("amount_ngn")
+          .eq("user_id", args._actor_id)
+          .eq("status", "pending"),
+        admin
+          .from("affiliate_profiles")
+          .select("id")
+          .eq("user_id", args._actor_id)
+          .maybeSingle(),
+        admin
+          .from("account_retention_config")
+          .select("manual_deletion_enabled")
+          .eq("id", true)
+          .maybeSingle(),
+      ]);
+      let pendingAffNgn = 0;
+      if (affProfRes?.data?.id) {
+        const commRes = await admin
+          .from("affiliate_commissions")
+          .select("commission_amount_ngn")
+          .eq("affiliate_id", affProfRes.data.id)
+          .in("status", ["pending_review", "approved"]);
+        pendingAffNgn = (commRes.data ?? []).reduce(
+          (sum: number, r: { commission_amount_ngn?: number }) =>
+            sum + Number(r.commission_amount_ngn ?? 0),
+          0,
+        );
+      }
+      const pendingPayoutNgn = (payoutRes.data ?? []).reduce(
+        (sum: number, r: { amount_ngn?: number }) => sum + Number(r.amount_ngn ?? 0),
+        0,
+      );
+      return {
+        data: {
+          ...rpcRes.data,
+          manual_deletion_enabled: Boolean(cfgRes.data?.manual_deletion_enabled),
+          cash_ngn: Number(profRes.data?.cash_ngn ?? 0),
+          wallet_usd: Number(profRes.data?.wallet_usd ?? 0),
+          creator_earnings_ngn: Number(profRes.data?.creator_earnings_ngn ?? 0),
+          pending_creator_payouts_ngn: pendingPayoutNgn,
+          pending_affiliate_commissions_ngn: pendingAffNgn,
+        },
+        error: null,
+      };
+    },
     issueReauthChallengeRpc: (args) => admin.rpc("account_deletion_issue_reauth_challenge", args),
     confirmReauthChallengeRpc: (args) => admin.rpc("account_deletion_confirm_reauth_challenge", args),
     prepareAndScrubRpc: (args) => admin.rpc("account_delete_prepare_and_scrub", args),

@@ -423,5 +423,135 @@ describe("Stage B: Account Deletion Workflow & Recoverability", () => {
       "utf8",
     );
     expect(dmServerSrc).toContain(".filter((id): id is string => Boolean(id))");
+
+    const sql0038 = fs.readFileSync(
+      path.resolve(process.cwd(), "drizzle/migrations/0038_sync_stage_b_realtime_and_preview.sql"),
+      "utf8",
+    );
+    expect(sql0038).toContain("_dm_realtime_can_select_thread");
+    expect(sql0038).toContain("account_get_deletion_preview");
+    expect(sql0038).toContain("pending_creator_payouts_ngn");
+    expect(sql0038).toContain("pending_affiliate_commissions_ngn");
+
+    const settingsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/routes/settings.tsx"),
+      "utf8",
+    );
+    expect(settingsSrc).toContain("AccountDeletionCard");
+    expect(settingsSrc).toContain("clearPendingDeletionOAuthReauth");
+
+    const adminSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/routes/admin.tsx"),
+      "utf8",
+    );
+    expect(adminSrc).toContain("AccountDeletionAdminCard");
+
+    const cardSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/AccountDeletionCard.tsx"),
+      "utf8",
+    );
+    expect(cardSrc).toContain("getAccountDeletionPreview");
+    expect(cardSrc).toContain("issueAccountDeletionReauthChallenge");
+    expect(cardSrc).toContain("confirmAccountDeletionReauthChallenge");
+    expect(cardSrc).toContain("requestAccountDeletion");
+    expect(cardSrc).toContain("signInWithGoogleNative");
+    expect(cardSrc).toContain("support@njikotrade.com");
+
+    const adminCardSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/admin/AccountDeletionAdminCard.tsx"),
+      "utf8",
+    );
+    expect(adminCardSrc).toContain("adminListAccountDeletionJobs");
+    expect(adminCardSrc).toContain("adminRecoverAccountDeletion");
+    expect(adminCardSrc).toContain("adminFulfillManualAccountDeletion");
+    expect(adminCardSrc).toContain("2555");
+    expect(adminCardSrc).toContain("365");
+  });
+
+  it("handles Google OAuth deletion return navigation strictly per user and challenge TTL", async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+    try {
+      const {
+        savePendingDeletionOAuthReauth,
+        peekPendingDeletionOAuthReturnTarget,
+        clearPendingDeletionOAuthReauth,
+        buildGoogleOAuthReauthOptions,
+      } = await import("@/lib/account-deletion-reauth");
+
+      expect(peekPendingDeletionOAuthReturnTarget(USER_ID)).toBeNull();
+      savePendingDeletionOAuthReauth({
+        challengeId: CHALLENGE_ID,
+        challengeNonce: CHALLENGE_NONCE,
+        actorUserId: USER_ID,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect(peekPendingDeletionOAuthReturnTarget(USER_ID)).toEqual({
+        to: "/settings",
+        search: { deletion_reauth: "google" },
+      });
+
+      // Mismatched user clears pending challenge and falls back to normal login route
+      expect(peekPendingDeletionOAuthReturnTarget(ADMIN_ID)).toBeNull();
+      expect(peekPendingDeletionOAuthReturnTarget(USER_ID)).toBeNull();
+
+      // Expired challenge returns null
+      savePendingDeletionOAuthReauth({
+        challengeId: CHALLENGE_ID,
+        challengeNonce: CHALLENGE_NONCE,
+        actorUserId: USER_ID,
+        expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      });
+      expect(peekPendingDeletionOAuthReturnTarget(USER_ID)).toBeNull();
+
+      clearPendingDeletionOAuthReauth();
+      expect(buildGoogleOAuthReauthOptions("https://njikotrade.com/auth/callback")).toEqual({
+        redirectTo: "https://njikotrade.com/auth/callback",
+        queryParams: { prompt: "consent select_account" },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("preserves ordinary native Google login options while supporting explicit reauth prompts", async () => {
+    vi.stubEnv("VITE_SUPABASE_URL", "https://example.supabase.co");
+    vi.stubEnv("VITE_SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test");
+    vi.resetModules();
+    const { supabase } = await import("@/integrations/supabase/client");
+    const spy = vi.spyOn(supabase.auth, "signInWithOAuth").mockResolvedValue({
+      data: { provider: "google", url: "https://accounts.google.com/o/oauth2/auth" },
+      error: null,
+    } as never);
+    try {
+      const { signInWithGoogleNative, NATIVE_WEB_BRIDGE } = await import("@/lib/native-oauth");
+      await signInWithGoogleNative();
+      expect(spy).toHaveBeenNthCalledWith(1, {
+        provider: "google",
+        options: { redirectTo: NATIVE_WEB_BRIDGE },
+      });
+
+      await signInWithGoogleNative({ reauthPrompt: true });
+      expect(spy).toHaveBeenNthCalledWith(2, {
+        provider: "google",
+        options: {
+          redirectTo: NATIVE_WEB_BRIDGE,
+          queryParams: { prompt: "consent select_account" },
+        },
+      });
+    } finally {
+      spy.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 });

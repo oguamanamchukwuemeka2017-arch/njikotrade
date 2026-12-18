@@ -25,6 +25,7 @@ import { useAcquisitionAttribution } from "@/lib/attribution";
 import { MetaConsentBanner } from "@/components/MetaConsentBanner";
 import { initAdMob } from "@/lib/admob-init";
 import { installNativeOAuthListener } from "@/lib/native-oauth";
+import { peekPendingDeletionOAuthReturnTarget } from "@/lib/account-deletion-reauth";
 import {
   deactivateCurrentNativePushDevice,
   initializeNativePushListeners,
@@ -297,9 +298,19 @@ function RootComponent() {
 
   useEffect(() => {
     return installNativeOAuthListener({
-      onSuccess: () => {
-        toast.success("Signed in with Google");
-        void router.navigate({ to: "/", replace: true });
+      onSuccess: (info) => {
+        const deletionReturn = peekPendingDeletionOAuthReturnTarget(info?.userId);
+        if (deletionReturn) {
+          toast.info("Returning to account deletion check");
+          void router.navigate({
+            to: deletionReturn.to,
+            search: deletionReturn.search as never,
+            replace: true,
+          });
+        } else {
+          toast.success("Signed in with Google");
+          void router.navigate({ to: "/", replace: true });
+        }
         void router.invalidate();
       },
       onError: (error) => {
