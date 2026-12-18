@@ -49,6 +49,7 @@ export function DmThreadView({
   composeCanStart,
   composeUnavailableReason,
   attachedTrade,
+  attachedTradeUnavailable,
   messagesNewestFirst,
   outbox,
   hasMoreOlder,
@@ -82,6 +83,7 @@ export function DmThreadView({
   composeCanStart?: boolean;
   composeUnavailableReason?: string | null;
   attachedTrade?: DmSafeTradeRef | null;
+  attachedTradeUnavailable?: boolean;
   messagesNewestFirst: readonly DmMessageRecord[];
   outbox: readonly DmOptimisticMessage[];
   hasMoreOlder: boolean;
@@ -339,7 +341,7 @@ export function DmThreadView({
             </div>
           )}
 
-          {thread?.initial_trade && (
+          {timeline.length === 0 && thread?.initial_trade && (
             <MessageTradeRefCard trade={thread.initial_trade} compact />
           )}
 
@@ -442,11 +444,12 @@ export function DmThreadView({
                             msg.deliveryState === "pending" && "opacity-75",
                           )}
                         >
-                          {msg.referenced_trade && (
+                          {(msg.referenced_trade || msg.referenced_trade_unavailable) && (
                             <MessageTradeRefCard
                               trade={msg.referenced_trade}
+                              unavailable={Boolean(msg.referenced_trade_unavailable && !msg.referenced_trade)}
                               compact
-                              className="mb-2 bg-background/80 text-foreground"
+                              className="mb-2 bg-background/90 text-foreground"
                             />
                           )}
                           {/* Plain-text rendering only — never interpret user text as HTML */}
@@ -491,22 +494,14 @@ export function DmThreadView({
 
         {/* Sticky Mobile-Friendly Composer */}
         <footer className="shrink-0 z-20 border-t border-border/60 bg-background/95 px-3 pb-[calc(env(safe-area-inset-bottom)+0.65rem)] pt-2.5 backdrop-blur">
-          {attachedTrade && (
-            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/5 px-2.5 py-1.5 text-xs">
-              <span className="truncate font-medium text-foreground">
-                Referencing {attachedTrade.pair} ({attachedTrade.timeframe} {attachedTrade.trade_type})
-              </span>
-              {onClearAttachedTrade && (
-                <button
-                  type="button"
-                  aria-label="Remove referenced trade"
-                  onClick={onClearAttachedTrade}
-                  className="text-muted-foreground hover:text-foreground"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
+          {(attachedTrade || attachedTradeUnavailable) && (
+            <MessageTradeRefCard
+              trade={attachedTrade}
+              unavailable={Boolean(attachedTradeUnavailable && !attachedTrade)}
+              compact
+              onRemove={onClearAttachedTrade}
+              className="mb-2"
+            />
           )}
 
           <div className="flex items-end gap-2">

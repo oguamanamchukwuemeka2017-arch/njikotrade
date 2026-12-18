@@ -220,6 +220,7 @@ function PublicProfile() {
               accountability={accountability}
               isUnlocked={unlockedIds.has(t.id)}
               isFollowing={isFollowing}
+              isShared
             />
           ))
         )}

@@ -162,6 +162,7 @@ export type DmSafeTradeRef = {
   trade_type: string;
   status: string;
   direction: string | null;
+  created_at?: string | null;
 };
 
 /**
@@ -175,6 +176,7 @@ export function toSafeDmTradeRef(row: {
   trade_type: string;
   status: string;
   direction?: string | null;
+  created_at?: string | null;
   shared?: boolean | null;
   unpublished_at?: string | null;
 } | null | undefined): DmSafeTradeRef | null {
@@ -186,6 +188,7 @@ export function toSafeDmTradeRef(row: {
     trade_type: row.trade_type,
     status: row.status,
     direction: row.direction ?? null,
+    ...(row.created_at ? { created_at: row.created_at } : {}),
   };
 }
 
@@ -237,6 +240,7 @@ export const DmListThreadsInput = z.object({
 
 export const DmThreadContextInput = z.object({
   threadId: z.string().uuid(),
+  tradeId: z.string().uuid().optional(),
 });
 
 export const DmResolveRecipientInput = z.object({

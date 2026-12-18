@@ -42,8 +42,8 @@ export const dmKeys = {
   unread: (userId: string | undefined) => ["dm", userId ?? "anon", "unread"] as const,
   threads: (userId: string | undefined, scope: "inbox" | "requests") =>
     ["dm", userId ?? "anon", "threads", scope] as const,
-  threadContext: (userId: string | undefined, threadId: string) =>
-    ["dm", userId ?? "anon", "threadContext", threadId] as const,
+  threadContext: (userId: string | undefined, threadId: string, tradeId?: string) =>
+    ["dm", userId ?? "anon", "threadContext", threadId, ...(tradeId ? [tradeId] : [])] as const,
   messages: (userId: string | undefined, threadId: string) =>
     ["dm", userId ?? "anon", "messages", threadId] as const,
   resolveRecipient: (userId: string | undefined, recipientId: string, tradeId?: string) =>
@@ -143,12 +143,19 @@ export function buildOrderedConversationTimeline(
     errorReason?: string | null;
   }
 > {
+  const outboxById = new Map(outbox.map((o) => [o.id, o]));
   const serverIds = new Set(serverMessagesNewestFirst.map((m) => m.id));
-  const orderedServer = [...serverMessagesNewestFirst].reverse().map((m) => ({
-    ...m,
-    deliveryState: "sent" as const,
-    errorReason: null,
-  }));
+  const orderedServer = [...serverMessagesNewestFirst].reverse().map((m) => {
+    const matchedOutbox = outboxById.get(m.id);
+    const referencedTrade = m.referenced_trade ?? matchedOutbox?.referenced_trade ?? null;
+    return {
+      ...m,
+      referenced_trade: referencedTrade,
+      referenced_trade_unavailable: referencedTrade ? false : Boolean(m.referenced_trade_unavailable),
+      deliveryState: "sent" as const,
+      errorReason: null,
+    };
+  });
   const remainingLocal = outbox
     .filter((o) => o.deliveryState !== "sent" && !serverIds.has(o.id))
     .map((o) => ({
@@ -158,6 +165,7 @@ export function buildOrderedConversationTimeline(
       body: o.body,
       referenced_trade_id: o.referenced_trade_id,
       referenced_trade: o.referenced_trade ?? null,
+      referenced_trade_unavailable: false,
       created_at: o.created_at,
       clientMsgId: o.clientMsgId,
       deliveryState: o.deliveryState,
@@ -681,14 +689,15 @@ export function useDmMessagesInfinite(threadId: string, featureEnabled: boolean)
   });
 }
 
-export function useDmThreadContext(threadId: string, featureEnabled: boolean) {
+export function useDmThreadContext(threadId: string, featureEnabled: boolean, tradeId?: string) {
   const session = useSession();
   const userId = session?.user.id;
   return ReactQuery.useQuery({
-    queryKey: dmKeys.threadContext(userId, threadId),
+    queryKey: dmKeys.threadContext(userId, threadId, tradeId),
     enabled: Boolean(userId && featureEnabled && threadId && threadId !== "new"),
     staleTime: 15_000,
-    queryFn: async () => dmGetThreadContext({ data: { threadId } }),
+    placeholderData: (prev) => prev,
+    queryFn: async () => dmGetThreadContext({ data: { threadId, ...(tradeId ? { tradeId } : {}) } }),
   });
 }
 

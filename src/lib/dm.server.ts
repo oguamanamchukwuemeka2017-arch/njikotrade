@@ -85,6 +85,7 @@ export type DmMessageRecord = {
   body: string;
   referenced_trade_id: string | null;
   referenced_trade?: DmSafeTradeRef | null;
+  referenced_trade_unavailable?: boolean;
   created_at: string;
 };
 
@@ -650,13 +651,15 @@ export async function dmListMessagesCursorWithDeps(
   );
   const safeRefs = tradeIds.length > 0 ? await deps.loadSafeTradeRefs(tradeIds) : new Map();
 
-  // Dynamic trade-reference revalidation: null out both reference and ID if unpublished/deleted
+  // Dynamic trade-reference revalidation: null out both reference and ID if unpublished/deleted,
+  // while flagging availability cleanly so UI displays "Referenced setup unavailable" without leaking details.
   const messages = items.map((m) => {
     const safeRef = m.referenced_trade_id ? (safeRefs.get(m.referenced_trade_id) ?? null) : null;
     return {
       ...m,
       referenced_trade_id: safeRef ? m.referenced_trade_id : null,
       referenced_trade: safeRef,
+      referenced_trade_unavailable: Boolean(m.referenced_trade_id && !safeRef),
     };
   });
   const last = messages[messages.length - 1];
@@ -757,13 +760,17 @@ export async function dmGetThreadContextWithDeps(
     ? (thread.high_last_read_at ?? null)
     : (thread.low_last_read_at ?? null);
 
+  const requestedTradeIds = Array.from(
+    new Set([thread.initial_trade_id, input.tradeId].filter((id): id is string => Boolean(id))),
+  );
+
   const [profiles, prefs, safeRefs, blockedByActor] = await Promise.all([
     deps.loadParticipantProfiles
       ? deps.loadParticipantProfiles([otherId])
       : Promise.resolve(new Map<string, DmParticipantProfile>()),
     deps.loadReadReceiptSettingsForUsers([actorUserId, otherId]),
-    thread.initial_trade_id
-      ? deps.loadSafeTradeRefs([thread.initial_trade_id])
+    requestedTradeIds.length > 0
+      ? deps.loadSafeTradeRefs(requestedTradeIds)
       : Promise.resolve(new Map<string, DmSafeTradeRef>()),
     deps.hasActorBlockedTarget
       ? deps.hasActorBlockedTarget(actorUserId, otherId)
@@ -775,6 +782,7 @@ export async function dmGetThreadContextWithDeps(
   const safeInitialTrade = thread.initial_trade_id
     ? (safeRefs.get(thread.initial_trade_id) ?? null)
     : null;
+  const attachedTrade = input.tradeId ? (safeRefs.get(input.tradeId) ?? null) : null;
   const otherParticipant = profiles.get(otherId) ?? null;
 
   return {
@@ -782,6 +790,8 @@ export async function dmGetThreadContextWithDeps(
     actorBlockedPeer: blockedByActor,
     actorAllowsReadReceipts: actorAllowsReceipts,
     peerAllowsReadReceipts: otherAllowsReceipts,
+    attachedTrade,
+    attachedTradeUnavailable: Boolean(input.tradeId && !attachedTrade),
     thread: {
       id: thread.id,
       participant_low_id: thread.participant_low_id,
@@ -847,6 +857,7 @@ export async function dmResolveRecipientThreadWithDeps(
 
   const recipient = profiles.get(input.recipientId) ?? null;
   const attachedTrade = input.tradeId ? (safeRefs.get(input.tradeId) ?? null) : null;
+  const attachedTradeUnavailable = Boolean(input.tradeId && !attachedTrade);
 
   if (existing) {
     const blockedByActor =
@@ -867,6 +878,7 @@ export async function dmResolveRecipientThreadWithDeps(
           : null,
       recipient,
       attachedTrade,
+      attachedTradeUnavailable,
     };
   }
 
@@ -878,6 +890,7 @@ export async function dmResolveRecipientThreadWithDeps(
       unavailableReason: "This trader account is unavailable or deleted.",
       recipient: null,
       attachedTrade,
+      attachedTradeUnavailable,
     };
   }
 
@@ -891,6 +904,7 @@ export async function dmResolveRecipientThreadWithDeps(
         unavailableReason: friendlyDmError(check.unavailableCode ?? "messaging_unavailable"),
         recipient,
         attachedTrade,
+        attachedTradeUnavailable,
       };
     }
   }
@@ -902,6 +916,7 @@ export async function dmResolveRecipientThreadWithDeps(
     unavailableReason: null as string | null,
     recipient,
     attachedTrade,
+    attachedTradeUnavailable,
   };
 }
 
@@ -1143,7 +1158,7 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
     async loadSafeTradeRefs(tradeIds) {
       const { data, error } = await admin
         .from("trades")
-        .select("id,pair,timeframe,trade_type,status,direction,shared,unpublished_at")
+        .select("id,pair,timeframe,trade_type,status,direction,created_at,shared,unpublished_at")
         .in("id", tradeIds)
         .eq("shared", true)
         .is("unpublished_at", null);

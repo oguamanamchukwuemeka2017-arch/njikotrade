@@ -57,7 +57,11 @@ function MessageThreadPage() {
   const isValidThreadId = isNewCompose || UUID_RE.test(threadId);
   const { enabled: featureEnabled, isLoading: isFeatureLoading } = useDmFeatureEnabled();
 
-  const contextQ = useDmThreadContext(isValidThreadId ? threadId : "", featureEnabled);
+  const contextQ = useDmThreadContext(
+    isValidThreadId ? threadId : "",
+    featureEnabled,
+    !isNewCompose ? tradeIdParam : undefined,
+  );
   const messagesQ = useDmMessagesInfinite(isValidThreadId ? threadId : "", featureEnabled);
   const resolveQ = useDmResolveRecipient(
     isNewCompose ? recipientIdParam : undefined,
@@ -75,19 +79,23 @@ function MessageThreadPage() {
   } = useDmMutations();
 
   const [outbox, setOutbox] = useState<DmOptimisticMessage[]>([]);
-  const [tradeRemoved, setTradeRemoved] = useState(false);
+  const [tradeDismissedKey, setTradeDismissedKey] = useState<string | null>(null);
   const inFlightKeysRef = useRef<Set<string>>(new Set());
   const lastMarkedReadThreadRef = useRef<string | null>(null);
   const activeContextKey = `${userId ?? "anon"}:${threadId}`;
   const activeContextKeyRef = useRef(activeContextKey);
   activeContextKeyRef.current = activeContextKey;
+  const activeTradeAttachmentKey = tradeIdParam ? `${activeContextKey}:${tradeIdParam}` : null;
+  const tradeRemoved = Boolean(
+    activeTradeAttachmentKey && tradeDismissedKey === activeTradeAttachmentKey,
+  );
 
   // Account switching / thread switching isolation: clear local unsent outbox & read markers immediately.
   useEffect(() => {
     setOutbox([]);
     inFlightKeysRef.current.clear();
     lastMarkedReadThreadRef.current = null;
-    setTradeRemoved(false);
+    setTradeDismissedKey(null);
   }, [userId, threadId]);
 
   // If composing to a recipient who already has a canonical pair thread, jump directly to it.
@@ -204,12 +212,36 @@ function MessageThreadPage() {
     }
   }
 
-  const attachedTrade =
-    tradeRemoved
-      ? null
-      : isNewCompose && resolveQ.data?.ok
-        ? resolveQ.data.attachedTrade
-        : undefined;
+  const attachedTrade = tradeRemoved
+    ? null
+    : isNewCompose
+      ? resolveQ.data?.ok
+        ? (resolveQ.data.attachedTrade ?? null)
+        : null
+      : contextQ.data?.ok
+        ? (contextQ.data.attachedTrade ?? null)
+        : null;
+
+  const attachedTradeUnavailable =
+    !tradeRemoved &&
+    Boolean(tradeIdParam) &&
+    (isNewCompose
+      ? Boolean(resolveQ.data?.ok && !resolveQ.data.attachedTrade)
+      : Boolean(contextQ.data?.ok && !contextQ.data.attachedTrade));
+
+  const clearAttachedTradeDraft = () => {
+    if (activeTradeAttachmentKey) {
+      setTradeDismissedKey(activeTradeAttachmentKey);
+    }
+    if (!isNewCompose && tradeIdParam) {
+      void navigate({
+        to: "/messages/$threadId",
+        params: { threadId },
+        search: {},
+        replace: true,
+      });
+    }
+  };
 
   const dispatchExistingSend = async (clientMsgId: string, body: string, tradeRefId: string | null) => {
     if (!userId || inFlightKeysRef.current.has(clientMsgId)) return;
@@ -279,7 +311,7 @@ function MessageThreadPage() {
   const handleSend = (body: string) => {
     if (!userId) return;
     const clientMsgId = crypto.randomUUID();
-    const tradeRefId = isNewCompose ? (attachedTrade?.id ?? null) : null;
+    const tradeRefId = attachedTrade?.id ?? null;
     setOutbox((q) =>
       enqueueOptimisticMessage(q, {
         id: `local:${clientMsgId}`,
@@ -291,6 +323,9 @@ function MessageThreadPage() {
         created_at: new Date().toISOString(),
       }),
     );
+    if (tradeRefId || attachedTradeUnavailable) {
+      clearAttachedTradeDraft();
+    }
     if (isNewCompose) {
       void dispatchStartThread(clientMsgId, body, tradeRefId);
     } else {
@@ -386,6 +421,7 @@ function MessageThreadPage() {
         isNewCompose && resolveQ.data?.ok ? resolveQ.data.unavailableReason : null
       }
       attachedTrade={attachedTrade}
+      attachedTradeUnavailable={attachedTradeUnavailable}
       messagesNewestFirst={messagesNewestFirst}
       outbox={outbox}
       hasMoreOlder={Boolean(messagesQ.hasNextPage)}
@@ -396,7 +432,7 @@ function MessageThreadPage() {
       isRespondingRequest={respondRequest.isPending}
       isBlocking={blockUser.isPending || unblockUser.isPending}
       isReporting={submitReport.isPending}
-      onClearAttachedTrade={() => setTradeRemoved(true)}
+      onClearAttachedTrade={clearAttachedTradeDraft}
       onLoadOlder={() => void messagesQ.fetchNextPage()}
       onSend={handleSend}
       onRetryMessage={handleRetryMessage}

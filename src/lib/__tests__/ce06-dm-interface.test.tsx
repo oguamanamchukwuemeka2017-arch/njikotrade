@@ -611,7 +611,7 @@ describe("CE-06: Private Text Messaging & Inbox Interface", () => {
     const unpublishedTradeHtml = renderToStaticMarkup(
       <MessageTradeRefCard trade={null} unavailable={true} />,
     );
-    expect(unpublishedTradeHtml).toContain("Referenced community setup is unavailable or unpublished.");
+    expect(unpublishedTradeHtml).toContain("Referenced setup unavailable");
   });
 
   it("renders privacy settings without false E2EE claims, isolates DM query cache on account switching, and keeps privacy reasons generic", async () => {
