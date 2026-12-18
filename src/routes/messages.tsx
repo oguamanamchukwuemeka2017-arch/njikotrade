@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
 import { DmInboxView } from "@/components/DmInboxView";
 import {
+  useDmBlockedUsers,
   useDmFeatureEnabled,
   useDmMutations,
   useDmPrivacySettings,
@@ -35,7 +36,9 @@ function MessagesPage() {
   const inboxQ = useDmThreadsInfinite("inbox", featureEnabled);
   const requestsQ = useDmThreadsInfinite("requests", featureEnabled);
   const privacyQ = useDmPrivacySettings(featureEnabled);
-  const { respondRequest, updatePrivacy } = useDmMutations();
+  const blockedQ = useDmBlockedUsers(featureEnabled);
+  const [unblockingId, setUnblockingId] = useState<string | null>(null);
+  const { respondRequest, updatePrivacy, unblockUser } = useDmMutations();
 
   const extractThreads = (
     pages: Array<{ ok: boolean; threads?: DmThreadPublicView[]; reason?: string }> | undefined,
@@ -121,6 +124,19 @@ function MessagesPage() {
     }
   };
 
+  const handleUnblockUser = async (targetUserId: string) => {
+    setUnblockingId(targetUserId);
+    try {
+      const res = await unblockUser.mutateAsync(targetUserId);
+      if (!res.ok) toast.error(res.reason || "Could not unblock user");
+      else toast.success("Account unblocked");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not unblock user");
+    } finally {
+      setUnblockingId(null);
+    }
+  };
+
   return (
     <AppShell wide title="Messages" subtitle="Free text-only conversations and requests">
       <DmInboxView
@@ -144,12 +160,16 @@ function MessagesPage() {
         isPrivacyLoading={privacyQ.isLoading}
         isPrivacySaving={updatePrivacy.isPending}
         privacyError={privacyError}
+        blockedUsers={blockedQ.data?.ok ? blockedQ.data.blocked : []}
+        isBlockedLoading={blockedQ.isLoading}
+        unblockingUserId={unblockingId}
         onLoadMore={() => void activeQuery.fetchNextPage()}
         onRetry={() => void activeQuery.refetch()}
         onRespondRequest={(id, decision) => void handleRespondRequest(id, decision)}
         onChangePrivacyMode={(m) => void handleChangePrivacy(m)}
         onToggleReadReceipts={(v) => void handleToggleReceipts(v)}
         onToggleMessageNotifications={(v) => void handleToggleMessageNotifications(v)}
+        onUnblockUser={(id) => void handleUnblockUser(id)}
       />
     </AppShell>
   );

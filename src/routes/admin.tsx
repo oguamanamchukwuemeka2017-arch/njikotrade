@@ -13,6 +13,7 @@ import { FinanceCenterSection } from "@/components/admin/FinanceCenterSection";
 import { AdsAnalyticsSection } from "@/components/admin/AdsAnalyticsSection";
 import { RetentionCenterSection } from "@/components/admin/RetentionCenterSection";
 import { CommunityRoiIntegrityCard } from "@/components/admin/CommunityRoiIntegrityCard";
+import { MessageReportsCard } from "@/components/admin/MessageReportsCard";
 import { SystemHealthCenterSection } from "@/components/admin/SystemHealthCenterSection";
 import { EngagementCenterSection } from "@/components/admin/EngagementCenterSection";
 import { ReferralAffiliateSection } from "@/components/admin/ReferralAffiliateSection";
@@ -210,7 +211,7 @@ function GrowthSection() {
 }
 
 function CommunitySection() {
-  const [subTab, setSubTab] = useState<"moderation" | "roi">("moderation");
+  const [subTab, setSubTab] = useState<"moderation" | "reports" | "roi">("moderation");
   return (
     <div className="space-y-4">
       <AdminSubNav
@@ -219,6 +220,7 @@ function CommunitySection() {
         onSelect={setSubTab}
         items={[
           { id: "moderation", label: "Moderation & Links" },
+          { id: "reports", label: "Message Reports" },
           { id: "roi", label: "ROI Integrity" },
         ]}
       />
@@ -242,6 +244,11 @@ function CommunitySection() {
             </div>
           </AdminCardErrorBoundary>
         </div>
+      )}
+      {subTab === "reports" && (
+        <AdminCardErrorBoundary title="Message Reports">
+          <MessageReportsCard />
+        </AdminCardErrorBoundary>
       )}
       {subTab === "roi" && (
         <AdminCardErrorBoundary title="Community ROI Integrity">

@@ -22,7 +22,7 @@ import {
 } from "@/components/ui/dialog";
 import { DmPrivacySettingsCard } from "@/components/DmPrivacySettingsCard";
 import { filterThreadsBySearch, formatDmTimeLabel } from "@/lib/dm-client";
-import type { DmPrivacySettingsRecord, DmThreadPublicView } from "@/lib/dm.server";
+import type { DmBlockedUserView, DmPrivacySettingsRecord, DmThreadPublicView } from "@/lib/dm.server";
 import type { DmPrivacyMode } from "@/lib/dm";
 import { avatarFor } from "@/lib/mock";
 import { cn } from "@/lib/utils";
@@ -48,12 +48,16 @@ export function DmInboxView({
   isPrivacyLoading,
   isPrivacySaving,
   privacyError,
+  blockedUsers,
+  isBlockedLoading,
+  unblockingUserId,
   onLoadMore,
   onRetry,
   onRespondRequest,
   onChangePrivacyMode,
   onToggleReadReceipts,
   onToggleMessageNotifications,
+  onUnblockUser,
 }: {
   featureEnabled: boolean;
   isFeatureLoading?: boolean;
@@ -75,12 +79,16 @@ export function DmInboxView({
   isPrivacyLoading?: boolean;
   isPrivacySaving?: boolean;
   privacyError?: string | null;
+  blockedUsers?: readonly DmBlockedUserView[];
+  isBlockedLoading?: boolean;
+  unblockingUserId?: string | null;
   onLoadMore: () => void;
   onRetry: () => void;
   onRespondRequest: (threadId: string, decision: "accept" | "reject") => void;
   onChangePrivacyMode: (mode: DmPrivacyMode) => void;
   onToggleReadReceipts: (next: boolean) => void;
   onToggleMessageNotifications?: (next: boolean) => void;
+  onUnblockUser?: (targetUserId: string) => void;
 }) {
   const [search, setSearch] = useState("");
   const [privacyOpen, setPrivacyOpen] = useState(false);
@@ -412,12 +420,16 @@ export function DmInboxView({
             allowMessagesFrom={privacySettings?.allow_messages_from ?? "followers"}
             readReceiptsEnabled={privacySettings?.read_receipts_enabled ?? true}
             messageNotificationsEnabled={privacySettings?.message_notifications_enabled ?? true}
+            blockedUsers={blockedUsers}
+            isBlockedLoading={isBlockedLoading}
+            unblockingUserId={unblockingUserId}
             isLoading={isPrivacyLoading}
             isSaving={isPrivacySaving}
             errorReason={privacyError}
             onChangeMode={onChangePrivacyMode}
             onToggleReadReceipts={onToggleReadReceipts}
             onToggleMessageNotifications={onToggleMessageNotifications}
+            onUnblockUser={onUnblockUser}
           />
         </DialogContent>
       </Dialog>

@@ -1,6 +1,7 @@
 import {
   DM_PAGE_SIZE_DEFAULT,
   DM_PAGE_SIZE_MAX,
+  DmAdminListReportsInput,
   DmBlockInput,
   DmListMessagesInput,
   DmListThreadsInput,
@@ -20,10 +21,16 @@ import {
   toSafeDmTradeRef,
   type DmParticipantProfile,
   type DmPrivacyMode,
+  type DmReportCategory,
+  type DmReportStatus,
   type DmSafeTradeRef,
   type DmThreadStatus,
 } from "@/lib/dm";
-import { requireAdminStepUp, type AdminSecurityDeps } from "@/lib/admin-security.server";
+import {
+  defaultAdminSecurityDeps,
+  requireAdminStepUp,
+  type AdminSecurityDeps,
+} from "@/lib/admin-security.server";
 
 export type DmThreadRecord = {
   id: string;
@@ -85,6 +92,38 @@ export type DmPrivacySettingsRecord = {
   read_receipts_enabled: boolean;
   message_notifications_enabled?: boolean;
   updated_at: string;
+};
+
+export type DmBlockedUserRow = {
+  blocked_id: string;
+  reason: string | null;
+  created_at: string;
+};
+
+export type DmBlockedUserView = {
+  blocked_id: string;
+  reason: string | null;
+  created_at: string;
+  profile: DmParticipantProfile | null;
+};
+
+export type AdminDmReportListItem = {
+  id: string;
+  reporter_id: string;
+  reported_user_id: string;
+  thread_id: string;
+  message_id: string | null;
+  category: DmReportCategory;
+  details: string | null;
+  message_excerpt: string | null;
+  status: DmReportStatus;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  resolution_note: string | null;
+  created_at: string;
+  reporter_profile: DmParticipantProfile | null;
+  reported_profile: DmParticipantProfile | null;
+  reported_creator_access: boolean;
 };
 
 export type DmJsonValue =
@@ -188,6 +227,7 @@ export type DmServerDeps = {
       message_notifications_enabled?: boolean;
     },
   ) => Promise<DmPrivacySettingsRecord>;
+  listBlockedUsers?: (actorUserId: string) => Promise<DmBlockedUserRow[]>;
   notifyNewMessage?: (input: {
     threadId: string;
     messageId: string;
@@ -388,6 +428,32 @@ export async function dmSubmitReportWithDeps(
   });
   if (error) return { ok: false as const, reason: friendlyDmError(error.message) };
   return { ok: true as const, data };
+}
+
+export async function dmListBlockedUsersWithDeps(
+  actorUserId: string,
+  authSessionId: string | null,
+  deps: DmServerDeps,
+): Promise<
+  { ok: true; blocked: DmBlockedUserView[] } | { ok: false; reason: string; blocked: DmBlockedUserView[] }
+> {
+  const gate = await ensureDmAccess(actorUserId, authSessionId, deps);
+  if (!gate.ok) return { ok: false, reason: gate.reason, blocked: [] };
+
+  const rows = deps.listBlockedUsers ? await deps.listBlockedUsers(actorUserId) : [];
+  if (rows.length === 0) return { ok: true, blocked: [] };
+  const profiles = deps.loadParticipantProfiles
+    ? await deps.loadParticipantProfiles(rows.map((r) => r.blocked_id))
+    : new Map<string, DmParticipantProfile>();
+  return {
+    ok: true,
+    blocked: rows.map((r) => ({
+      blocked_id: r.blocked_id,
+      reason: r.reason ?? null,
+      created_at: r.created_at,
+      profile: profiles.get(r.blocked_id) ?? null,
+    })),
+  };
 }
 
 export async function dmListThreadsCursorWithDeps(
@@ -795,6 +861,10 @@ export async function isDmFeatureEnabledServer(): Promise<{ enabled: boolean }> 
 
 export type AdminDmReportReviewDeps = {
   adminSecurityDeps?: AdminSecurityDeps;
+  listReports?: (
+    status: "all" | DmReportStatus,
+    limit: number,
+  ) => Promise<AdminDmReportListItem[]>;
   fetchReportEvidence: (actorUserId: string, reportId: string) => Promise<DmJsonValue>;
   resolveReport: (
     actorUserId: string,
@@ -803,6 +873,45 @@ export type AdminDmReportReviewDeps = {
     resolutionNote?: string | null,
   ) => Promise<DmJsonValue>;
 };
+
+export async function adminListDmReportsServer(
+  input: {
+    actorUserId: string;
+    authSessionId?: string | null;
+    stepUpToken?: string | null;
+    status?: "all" | DmReportStatus;
+    limit?: number;
+  },
+  deps: AdminDmReportReviewDeps,
+): Promise<AdminDmReportListItem[]> {
+  const parsed = DmAdminListReportsInput.parse({
+    stepUpToken: input.stepUpToken,
+    status: input.status ?? "all",
+    limit: input.limit ?? 50,
+  });
+  const secDeps = deps.adminSecurityDeps ?? (await defaultAdminSecurityDeps());
+  await requireAdminStepUp(
+    {
+      actorUserId: input.actorUserId,
+      authSessionId: input.authSessionId,
+      stepUpToken: input.stepUpToken,
+      action: "dm.report.list",
+      resourceType: "dm_reports",
+    },
+    secDeps,
+  );
+  const rows = deps.listReports ? await deps.listReports(parsed.status, parsed.limit) : [];
+  await secDeps
+    .recordAudit({
+      adminUserId: input.actorUserId,
+      action: "dm.report.list",
+      resourceType: "dm_reports",
+      outcome: "success",
+      metadata: { status: parsed.status, limit: parsed.limit, returnedCount: rows.length },
+    })
+    .catch(() => {});
+  return rows;
+}
 
 export async function adminGetDmReportEvidenceServer(
   input: {
@@ -1109,10 +1218,134 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
           (data as DmPrivacySettingsRecord).message_notifications_enabled ?? true,
       };
     },
+    async listBlockedUsers(actorUserId) {
+      const { data, error } = await admin
+        .from("dm_blocks")
+        .select("blocked_id,reason,created_at")
+        .eq("blocker_id", actorUserId)
+        .order("created_at", { ascending: false })
+        .limit(100);
+      if (error) throw new Error(error.message);
+      return (data ?? []) as DmBlockedUserRow[];
+    },
     async notifyNewMessage(input) {
       const { createSupabaseDmPushDispatcher } = await import("@/lib/dm-push.server");
       const notifyFn = await createSupabaseDmPushDispatcher();
       return notifyFn(input);
+    },
+  };
+}
+
+export async function createSupabaseAdminDmReportDeps(): Promise<AdminDmReportReviewDeps> {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const admin = supabaseAdmin as any;
+
+  async function loadPublicProfilesMap(userIds: string[]) {
+    const unique = [...new Set(userIds.filter(Boolean))];
+    const map = new Map<string, DmParticipantProfile>();
+    if (unique.length === 0) return map;
+    const { data, error } = await admin
+      .from("profiles_public")
+      .select("id,handle,display_name,avatar_url")
+      .in("id", unique);
+    if (error) throw new Error(error.message);
+    for (const row of (data ?? []) as DmParticipantProfile[]) {
+      if (row.id) map.set(row.id, row);
+    }
+    return map;
+  }
+
+  return {
+    async listReports(status, limit) {
+      let q = admin
+        .from("dm_reports")
+        .select(
+          "id,reporter_id,reported_user_id,thread_id,message_id,category,details,message_excerpt,status,reviewed_by,reviewed_at,resolution_note,created_at",
+        )
+        .order("created_at", { ascending: false })
+        .limit(limit);
+      if (status !== "all") {
+        q = q.eq("status", status);
+      }
+      const { data, error } = await q;
+      if (error) throw new Error(error.message);
+      const rows = (data ?? []) as Array<{
+        id: string;
+        reporter_id: string;
+        reported_user_id: string;
+        thread_id: string;
+        message_id: string | null;
+        category: DmReportCategory;
+        details: string | null;
+        message_excerpt: string | null;
+        status: DmReportStatus;
+        reviewed_by: string | null;
+        reviewed_at: string | null;
+        resolution_note: string | null;
+        created_at: string;
+      }>;
+      if (rows.length === 0) return [];
+
+      const reportedIds = [...new Set(rows.map((r) => r.reported_user_id))];
+      const allProfileIds = rows.flatMap((r) => [r.reporter_id, r.reported_user_id]);
+      const [profilesMap, creatorRes] = await Promise.all([
+        loadPublicProfilesMap(allProfileIds),
+        admin
+          .from("profiles")
+          .select("id,creator_access_granted")
+          .in("id", reportedIds),
+      ]);
+      const creatorMap = new Map<string, boolean>();
+      for (const p of (creatorRes.data ?? []) as Array<{
+        id: string;
+        creator_access_granted?: boolean;
+      }>) {
+        creatorMap.set(p.id, Boolean(p.creator_access_granted));
+      }
+
+      return rows.map((r) => ({
+        ...r,
+        reporter_profile: profilesMap.get(r.reporter_id) ?? null,
+        reported_profile: profilesMap.get(r.reported_user_id) ?? null,
+        reported_creator_access: creatorMap.get(r.reported_user_id) ?? false,
+      }));
+    },
+    async fetchReportEvidence(actorId, reportId) {
+      const { data: res, error } = await admin.rpc("admin_get_dm_report_evidence", {
+        _actor_user_id: actorId,
+        _report_id: reportId,
+      });
+      if (error) throw new Error(error.message);
+      const payload = res as {
+        report?: { reporter_id?: string; reported_user_id?: string };
+        context_messages?: Array<{ sender_id?: string }>;
+      } | null;
+      if (!payload || !payload.report) return res;
+      const ids = [
+        payload.report.reporter_id ?? "",
+        payload.report.reported_user_id ?? "",
+        ...(payload.context_messages ?? []).map((m) => m.sender_id ?? ""),
+      ].filter(Boolean);
+      const profilesMap = await loadPublicProfilesMap(ids);
+      const profilesRecord: Record<string, DmParticipantProfile> = {};
+      for (const [k, v] of profilesMap.entries()) {
+        profilesRecord[k] = v;
+      }
+      return {
+        ...(payload as unknown as Record<string, DmJsonValue>),
+        participant_profiles: profilesRecord as unknown as DmJsonValue,
+      };
+    },
+    async resolveReport(actorId, reportId, status, note) {
+      const { data: res, error } = await admin.rpc("admin_resolve_dm_report", {
+        _actor_user_id: actorId,
+        _report_id: reportId,
+        _status: status,
+        _resolution_note: note ?? null,
+      });
+      if (error) throw new Error(error.message);
+      return res;
     },
   };
 }

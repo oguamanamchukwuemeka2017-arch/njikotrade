@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import {
+  DmAdminListReportsInput,
   DmBlockInput,
   DmListMessagesInput,
   DmListThreadsInput,
@@ -183,6 +184,18 @@ export const dmUnblockUser = createServerFn({ method: "POST" })
     );
   });
 
+export const dmListBlockedUsers = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => z.object({}).parse(raw ?? {}))
+  .handler(async ({ context }) => {
+    const { createSupabaseDmDeps, dmListBlockedUsersWithDeps } = await import("@/lib/dm.server");
+    return dmListBlockedUsersWithDeps(
+      context.userId,
+      getAuthSessionId(context.claims),
+      await createSupabaseDmDeps(),
+    );
+  });
+
 export const dmSubmitReport = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((raw: unknown) => DmSubmitReportInput.parse(raw))
@@ -221,14 +234,32 @@ export const dmUpdatePrivacySettings = createServerFn({ method: "POST" })
     );
   });
 
+export const adminListDmReports = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((raw: unknown) => DmAdminListReportsInput.parse(raw ?? {}))
+  .handler(async ({ data, context }) => {
+    const { adminListDmReportsServer, createSupabaseAdminDmReportDeps } = await import(
+      "@/lib/dm.server"
+    );
+    return adminListDmReportsServer(
+      {
+        actorUserId: context.userId,
+        authSessionId: getAuthSessionId(context.claims),
+        stepUpToken: data.stepUpToken,
+        status: data.status,
+        limit: data.limit,
+      },
+      await createSupabaseAdminDmReportDeps(),
+    );
+  });
+
 export const adminGetDmReportEvidence = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((raw: unknown) => AdminDmReportViewInput.parse(raw))
   .handler(async ({ data, context }) => {
-    const { adminGetDmReportEvidenceServer } = await import("@/lib/dm.server");
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const admin = supabaseAdmin as any;
+    const { adminGetDmReportEvidenceServer, createSupabaseAdminDmReportDeps } = await import(
+      "@/lib/dm.server"
+    );
     return adminGetDmReportEvidenceServer(
       {
         actorUserId: context.userId,
@@ -236,19 +267,7 @@ export const adminGetDmReportEvidence = createServerFn({ method: "POST" })
         stepUpToken: data.stepUpToken,
         reportId: data.reportId,
       },
-      {
-        async fetchReportEvidence(actorId, reportId) {
-          const { data: res, error } = await admin.rpc("admin_get_dm_report_evidence", {
-            _actor_user_id: actorId,
-            _report_id: reportId,
-          });
-          if (error) throw new Error(error.message);
-          return res;
-        },
-        async resolveReport() {
-          return null;
-        },
-      },
+      await createSupabaseAdminDmReportDeps(),
     );
   });
 
@@ -256,10 +275,9 @@ export const adminResolveDmReport = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((raw: unknown) => AdminDmReportResolveInput.parse(raw))
   .handler(async ({ data, context }) => {
-    const { adminResolveDmReportServer } = await import("@/lib/dm.server");
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const admin = supabaseAdmin as any;
+    const { adminResolveDmReportServer, createSupabaseAdminDmReportDeps } = await import(
+      "@/lib/dm.server"
+    );
     return adminResolveDmReportServer(
       {
         actorUserId: context.userId,
@@ -269,20 +287,6 @@ export const adminResolveDmReport = createServerFn({ method: "POST" })
         status: data.status,
         resolutionNote: data.resolutionNote,
       },
-      {
-        async fetchReportEvidence() {
-          return null;
-        },
-        async resolveReport(actorId, reportId, status, note) {
-          const { data: res, error } = await admin.rpc("admin_resolve_dm_report", {
-            _actor_user_id: actorId,
-            _report_id: reportId,
-            _status: status,
-            _resolution_note: note ?? null,
-          });
-          if (error) throw new Error(error.message);
-          return res;
-        },
-      },
+      await createSupabaseAdminDmReportDeps(),
     );
   });

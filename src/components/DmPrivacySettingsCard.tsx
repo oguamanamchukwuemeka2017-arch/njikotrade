@@ -1,4 +1,5 @@
-import { ShieldAlert, ShieldCheck, Loader2 } from "lucide-react";
+import { ShieldAlert, ShieldCheck, Loader2, UserX } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import {
   DM_PRIVACY_MODE_OPTIONS,
@@ -6,28 +7,37 @@ import {
   DM_SECURITY_DISCLOSURE,
   type DmPrivacyMode,
 } from "@/lib/dm";
+import type { DmBlockedUserView } from "@/lib/dm.server";
 import { cn } from "@/lib/utils";
 
 export function DmPrivacySettingsCard({
   allowMessagesFrom,
   readReceiptsEnabled,
   messageNotificationsEnabled = true,
+  blockedUsers,
+  isBlockedLoading,
+  unblockingUserId,
   isLoading,
   isSaving,
   errorReason,
   onChangeMode,
   onToggleReadReceipts,
   onToggleMessageNotifications,
+  onUnblockUser,
 }: {
   allowMessagesFrom: DmPrivacyMode;
   readReceiptsEnabled: boolean;
   messageNotificationsEnabled?: boolean;
+  blockedUsers?: readonly DmBlockedUserView[];
+  isBlockedLoading?: boolean;
+  unblockingUserId?: string | null;
   isLoading?: boolean;
   isSaving?: boolean;
   errorReason?: string | null;
   onChangeMode: (mode: DmPrivacyMode) => void;
   onToggleReadReceipts: (next: boolean) => void;
   onToggleMessageNotifications?: (next: boolean) => void;
+  onUnblockUser?: (targetUserId: string) => void;
 }) {
   return (
     <div className="space-y-4">
@@ -123,6 +133,57 @@ export function DmPrivacySettingsCard({
             disabled={isLoading || isSaving}
             onCheckedChange={onToggleMessageNotifications}
           />
+        </div>
+      )}
+
+      {onUnblockUser && (
+        <div className="space-y-2 rounded-xl border border-border/60 bg-card p-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+              <UserX className="h-4 w-4 text-muted-foreground" />
+              Blocked accounts
+            </div>
+            {isBlockedLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
+          </div>
+          {!blockedUsers || blockedUsers.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              No blocked accounts. Blocked traders cannot message you or send push alerts.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {blockedUsers.map((b) => {
+                const label = b.profile?.handle
+                  ? `@${b.profile.handle}`
+                  : b.profile?.display_name || `${b.blocked_id.slice(0, 8)}…`;
+                const isBusy = unblockingUserId === b.blocked_id;
+                return (
+                  <div
+                    key={b.blocked_id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border/50 bg-background/50 px-2.5 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-foreground">{label}</div>
+                      <div className="truncate text-[10px] text-muted-foreground">
+                        Blocked {new Date(b.created_at).toLocaleDateString()}
+                        {b.reason ? ` · ${b.reason}` : ""}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isBusy}
+                      aria-label={`Unblock ${label}`}
+                      onClick={() => onUnblockUser(b.blocked_id)}
+                      className="h-7 shrink-0 px-2.5 text-[11px]"
+                    >
+                      {isBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : "Unblock"}
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

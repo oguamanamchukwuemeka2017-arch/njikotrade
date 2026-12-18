@@ -41,7 +41,12 @@ import {
 } from "@/lib/native-push";
 import { purgeOfflineUserCaches } from "@/lib/offline-shell";
 import { DmPrivacySettingsCard } from "@/components/DmPrivacySettingsCard";
-import { useDmFeatureEnabled, useDmMutations, useDmPrivacySettings } from "@/lib/dm-client";
+import {
+  useDmBlockedUsers,
+  useDmFeatureEnabled,
+  useDmMutations,
+  useDmPrivacySettings,
+} from "@/lib/dm-client";
 
 export const Route = createFileRoute("/settings")({
   head: () => ({
@@ -425,7 +430,9 @@ function MessagingPrivacySection() {
   const session = useSession();
   const { enabled: dmEnabled } = useDmFeatureEnabled();
   const privacyQ = useDmPrivacySettings(dmEnabled);
-  const { updatePrivacy } = useDmMutations();
+  const blockedQ = useDmBlockedUsers(dmEnabled);
+  const [unblockingId, setUnblockingId] = useState<string | null>(null);
+  const { updatePrivacy, unblockUser } = useDmMutations();
 
   if (!dmEnabled || !session) return null;
   const settings = privacyQ.data?.ok ? privacyQ.data.settings : null;
@@ -440,6 +447,9 @@ function MessagingPrivacySection() {
           allowMessagesFrom={settings?.allow_messages_from ?? "followers"}
           readReceiptsEnabled={settings?.read_receipts_enabled ?? true}
           messageNotificationsEnabled={settings?.message_notifications_enabled ?? true}
+          blockedUsers={blockedQ.data?.ok ? blockedQ.data.blocked : []}
+          isBlockedLoading={blockedQ.isLoading}
+          unblockingUserId={unblockingId}
           isLoading={privacyQ.isLoading}
           isSaving={updatePrivacy.isPending}
           errorReason={errorReason}
@@ -464,6 +474,16 @@ function MessagingPrivacySection() {
                 );
               }
             });
+          }}
+          onUnblockUser={(targetId) => {
+            setUnblockingId(targetId);
+            void unblockUser
+              .mutateAsync(targetId)
+              .then((res) => {
+                if (!res.ok) toast.error(res.reason || "Could not unblock user");
+                else toast.success("Account unblocked");
+              })
+              .finally(() => setUnblockingId(null));
           }}
         />
       </div>
@@ -538,6 +558,9 @@ function SettingsPage() {
         <Link to="/privacy">
           <Row label="Privacy Policy" hint="How we collect, use, and protect your data" />
         </Link>
+        <a href="mailto:support@njikotrade.com" className="block">
+          <Row label="Customer support" hint="Email support@njikotrade.com for account & billing help" />
+        </a>
         <Row label="Trading & analytics disclaimer" hint="Educational use only — see note below" />
       </Section>
 
@@ -553,7 +576,24 @@ function SettingsPage() {
       </Section>
 
       <Section title="Danger zone">
-        <Row label="Delete account & data" hint="This cannot be undone" right={<Button variant="destructive" size="sm">Delete</Button>} />
+        <Row
+          label="Delete account & data"
+          hint="Automated in-app deletion is unavailable; request manual deletion via support@njikotrade.com"
+          right={
+            <a
+              href="mailto:support@njikotrade.com?subject=Account%20Deletion%20Request"
+              onClick={() =>
+                toast.info(
+                  "Automated self-service deletion is not yet active. Email support@njikotrade.com from your registered email for verified manual deletion.",
+                )
+              }
+            >
+              <Button type="button" variant="outline" size="sm">
+                Request via Email
+              </Button>
+            </a>
+          }
+        />
       </Section>
 
       <Button variant="ghost" className="mt-4 w-full text-muted-foreground" onClick={signOut} disabled={signingOut}>

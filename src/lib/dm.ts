@@ -264,6 +264,21 @@ export const DmSubmitReportInput = z.object({
   details: z.string().max(1000).optional(),
 });
 
+export const DM_REPORT_STATUSES = [
+  "pending",
+  "reviewing",
+  "resolved_action",
+  "dismissed",
+] as const;
+
+export type DmReportStatus = (typeof DM_REPORT_STATUSES)[number];
+
+export const DmAdminListReportsInput = z.object({
+  stepUpToken: z.string().max(256).optional(),
+  status: z.enum(["all", ...DM_REPORT_STATUSES]).default("all"),
+  limit: z.number().int().min(1).max(100).default(50),
+});
+
 export const DmUpdatePrivacyInput = z.object({
   allow_messages_from: z.enum(DM_PRIVACY_MODES).optional(),
   read_receipts_enabled: z.boolean().optional(),

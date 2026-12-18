@@ -22,6 +22,7 @@ import {
   dmGetPrivacySettings,
   dmGetThreadContext,
   dmGetUnreadSummary,
+  dmListBlockedUsers,
   dmListMessages,
   dmListThreads,
   dmMarkThreadRead,
@@ -48,6 +49,7 @@ export const dmKeys = {
   resolveRecipient: (userId: string | undefined, recipientId: string, tradeId?: string) =>
     ["dm", userId ?? "anon", "resolve", recipientId, tradeId ?? ""] as const,
   privacy: (userId: string | undefined) => ["dm", userId ?? "anon", "privacy"] as const,
+  blocked: (userId: string | undefined) => ["dm", userId ?? "anon", "blocked"] as const,
 };
 
 export type DmLocalDeliveryState = "pending" | "failed" | "sent";
@@ -701,6 +703,17 @@ export function useDmPrivacySettings(featureEnabled: boolean) {
       dmGetPrivacySettings({ data: {} }) as Promise<
         { ok: true; settings: DmPrivacySettingsRecord } | { ok: false; reason: string }
       >,
+  });
+}
+
+export function useDmBlockedUsers(featureEnabled: boolean) {
+  const session = useSession();
+  const userId = session?.user.id;
+  return ReactQuery.useQuery({
+    queryKey: dmKeys.blocked(userId),
+    enabled: Boolean(userId && featureEnabled),
+    staleTime: 20_000,
+    queryFn: async () => dmListBlockedUsers({ data: {} }),
   });
 }
 
