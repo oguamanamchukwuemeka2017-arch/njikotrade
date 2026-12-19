@@ -298,7 +298,8 @@ const DM_ERROR_MAP: Record<string, string> = {
   recipient_not_found: "Trader account not found.",
   invalid_message_length: `Messages must be between 1 and ${DM_MAX_MESSAGE_LENGTH} characters.`,
   messaging_unavailable: "You cannot message this trader.",
-  recipient_privacy_restricted: "This trader is not accepting messages under their privacy settings.",
+  recipient_privacy_restricted:
+    "Message requests for this account are restricted by the trader's privacy settings.",
   request_rejected_cooldown: "This message request was declined. You cannot send another request yet.",
   request_pending_limit: "Wait for this trader to accept your message request before sending more messages.",
   rate_limit_new_threads: "Too many new conversation requests. Please wait before starting another.",

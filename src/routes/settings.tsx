@@ -446,7 +446,7 @@ function MessagingPrivacySection() {
     <Section title="Messaging & Safety">
       <div className="p-3">
         <DmPrivacySettingsCard
-          allowMessagesFrom={settings?.allow_messages_from ?? "followers"}
+          allowMessagesFrom={settings?.allow_messages_from ?? "everyone"}
           readReceiptsEnabled={settings?.read_receipts_enabled ?? true}
           messageNotificationsEnabled={settings?.message_notifications_enabled ?? true}
           blockedUsers={blockedQ.data?.ok ? blockedQ.data.blocked : []}

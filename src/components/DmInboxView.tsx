@@ -23,7 +23,7 @@ import {
 import { DmPrivacySettingsCard } from "@/components/DmPrivacySettingsCard";
 import { filterThreadsBySearch, formatDmTimeLabel } from "@/lib/dm-client";
 import type { DmBlockedUserView, DmPrivacySettingsRecord, DmThreadPublicView } from "@/lib/dm.server";
-import type { DmPrivacyMode } from "@/lib/dm";
+import { DM_PRIVACY_MODE_OPTIONS, type DmPrivacyMode } from "@/lib/dm";
 import { avatarFor } from "@/lib/mock";
 import { cn } from "@/lib/utils";
 
@@ -92,6 +92,9 @@ export function DmInboxView({
 }) {
   const [search, setSearch] = useState("");
   const [privacyOpen, setPrivacyOpen] = useState(false);
+  const activePrivacyMode: DmPrivacyMode = privacySettings?.allow_messages_from ?? "everyone";
+  const activePrivacyLabel =
+    DM_PRIVACY_MODE_OPTIONS.find((opt) => opt.value === activePrivacyMode)?.label ?? "Everyone";
 
   const visibleThreads = useMemo(() => {
     const source = activeTab === "requests" ? requestThreads : inboxThreads;
@@ -230,6 +233,21 @@ export function DmInboxView({
         />
       </div>
 
+      <button
+        type="button"
+        onClick={() => setPrivacyOpen(true)}
+        className="flex w-full items-center justify-between gap-2 rounded-xl border border-border/60 bg-card/70 px-3 py-2 text-left text-xs transition hover:bg-accent/40"
+      >
+        <span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+          <Shield className="h-3.5 w-3.5 shrink-0 text-primary" />
+          <span className="truncate">
+            Who can message you:{" "}
+            <strong className="font-semibold text-foreground">{activePrivacyLabel}</strong>
+          </span>
+        </span>
+        <span className="shrink-0 font-semibold text-primary">Manage</span>
+      </button>
+
       {errorMessage ? (
         <div
           role="alert"
@@ -264,7 +282,7 @@ export function DmInboxView({
             {search.trim()
               ? "Try a different trader handle or clear your search filter."
               : activeTab === "requests"
-                ? "New message requests from traders who meet your privacy settings appear here."
+                ? "Message requests from traders you do not follow arrive here (max 1 message until accepted)."
                 : "Tap Message on any trader profile or community trade setup to start a text conversation."}
           </p>
         </div>
@@ -423,7 +441,7 @@ export function DmInboxView({
             </DialogDescription>
           </DialogHeader>
           <DmPrivacySettingsCard
-            allowMessagesFrom={privacySettings?.allow_messages_from ?? "followers"}
+            allowMessagesFrom={privacySettings?.allow_messages_from ?? "everyone"}
             readReceiptsEnabled={privacySettings?.read_receipts_enabled ?? true}
             messageNotificationsEnabled={privacySettings?.message_notifications_enabled ?? true}
             blockedUsers={blockedUsers}

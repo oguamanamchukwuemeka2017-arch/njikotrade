@@ -685,7 +685,7 @@ describe("CE-06: Private Text Messaging & Inbox Interface", () => {
     if (resolved.ok) {
       expect(resolved.canStart).toBe(false);
       expect(resolved.unavailableReason).toBe(
-        "This trader is not accepting messages under their privacy settings.",
+        "Message requests for this account are restricted by the trader's privacy settings.",
       );
       expect(resolved.unavailableReason).not.toContain("nobody");
       expect(resolved.unavailableReason).not.toContain("following");

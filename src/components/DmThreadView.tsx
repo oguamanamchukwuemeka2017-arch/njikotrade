@@ -127,9 +127,14 @@ export function DmThreadView({
   const pendingLimitReached = isOutboundPending && outboundSentCount >= 1;
 
   let unavailableBanner: string | null = null;
+  let isPrivacyRestrictedCompose = false;
   if (isNewCompose) {
     if (!composeCanStart) {
-      unavailableBanner = composeUnavailableReason || "Messaging is unavailable with this trader.";
+      unavailableBanner =
+        composeUnavailableReason || "Message requests are limited by this trader's privacy settings.";
+      isPrivacyRestrictedCompose = Boolean(
+        composeUnavailableReason && /privacy settings/i.test(composeUnavailableReason),
+      );
     }
   } else if (thread) {
     if (thread.status === "blocked" || thread.status === "unavailable") {
@@ -516,7 +521,9 @@ export function DmThreadView({
                 placeholder={
                   canSend
                     ? "Write a plain-text message..."
-                    : "Messaging is currently unavailable in this conversation"
+                    : isPrivacyRestrictedCompose
+                      ? "Restricted by this trader's privacy settings"
+                      : "Messaging is currently unavailable in this conversation"
                 }
                 aria-label="Message input"
                 className="min-h-11 max-h-32 resize-none py-2.5 text-sm"

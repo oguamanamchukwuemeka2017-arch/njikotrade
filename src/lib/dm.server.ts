@@ -1263,7 +1263,7 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
 
       const mode =
         ((privacyRes.data as { allow_messages_from?: DmPrivacyMode } | null)
-          ?.allow_messages_from ?? "followers");
+          ?.allow_messages_from ?? "everyone");
       const follows = (followRes.data ?? []) as Array<{
         follower_id: string;
         following_id: string;
@@ -1302,7 +1302,7 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
       }
       return {
         user_id: userId,
-        allow_messages_from: "followers",
+        allow_messages_from: "everyone",
         read_receipts_enabled: true,
         message_notifications_enabled: true,
         updated_at: new Date().toISOString(),
