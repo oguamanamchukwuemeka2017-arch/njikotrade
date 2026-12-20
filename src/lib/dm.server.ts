@@ -39,6 +39,8 @@ export type DmThreadRecord = {
   initiator_id: string | null;
   recipient_id: string | null;
   status: DmThreadStatus;
+  is_official_channel?: boolean;
+  last_official_campaign_id?: string | null;
   accepted_at: string | null;
   rejected_at: string | null;
   rejection_cooldown_until: string | null;
@@ -59,6 +61,7 @@ export type DmThreadPublicView = {
   initiator_id: string | null;
   recipient_id: string | null;
   status: DmThreadStatus | "unavailable";
+  is_official_channel?: boolean;
   actor_blocked_peer?: boolean;
   accepted_at: string | null;
   rejected_at: string | null;
@@ -85,6 +88,8 @@ export type DmMessageRecord = {
   referenced_trade_id: string | null;
   referenced_trade?: DmSafeTradeRef | null;
   referenced_trade_unavailable?: boolean;
+  announcement_campaign_id?: string | null;
+  announcement_category?: "service" | "promotional" | null;
   created_at: string;
 };
 
@@ -93,6 +98,7 @@ export type DmPrivacySettingsRecord = {
   allow_messages_from: DmPrivacyMode;
   read_receipts_enabled: boolean;
   message_notifications_enabled?: boolean;
+  official_announcements_muted?: boolean;
   updated_at: string;
 };
 
@@ -226,12 +232,13 @@ export type DmServerDeps = {
     recipientId: string,
   ) => Promise<{ canStart: boolean; unavailableCode: string | null }>;
   getOrCreatePrivacySettings: (userId: string) => Promise<DmPrivacySettingsRecord>;
-  upsertPrivacySettings: (
+      upsertPrivacySettings: (
     userId: string,
     patch: {
       allow_messages_from?: DmPrivacyMode;
       read_receipts_enabled?: boolean;
       message_notifications_enabled?: boolean;
+      official_announcements_muted?: boolean;
     },
   ) => Promise<DmPrivacySettingsRecord>;
   listBlockedUsers?: (actorUserId: string) => Promise<DmBlockedUserRow[]>;
@@ -590,6 +597,7 @@ export async function dmListThreadsCursorWithDeps(
       initiator_id: t.initiator_id,
       recipient_id: t.recipient_id,
       status: publicStatus,
+      is_official_channel: Boolean(t.is_official_channel || otherProfile?.is_official),
       ...(actorBlockedPeer ? { actor_blocked_peer: true } : {}),
       accepted_at: t.accepted_at,
       rejected_at: t.rejected_at,
@@ -809,6 +817,7 @@ export async function dmGetThreadContextWithDeps(
       initiator_id: thread.initiator_id,
       recipient_id: thread.recipient_id,
       status: thread.status === "blocked" && !blockedByActor ? "unavailable" : thread.status,
+      is_official_channel: Boolean(thread.is_official_channel || otherParticipant?.is_official),
       ...(blockedByActor ? { actor_blocked_peer: true } : {}),
       accepted_at: thread.accepted_at,
       rejected_at: thread.rejected_at,
@@ -1103,7 +1112,7 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
       const { data, error } = await admin
         .from("dm_threads")
         .select(
-          "id,participant_low_id,participant_high_id,initiator_id,recipient_id,status,accepted_at,rejected_at,rejection_cooldown_until,initial_trade_id,last_message_id,last_message_at,last_message_sender_id,low_last_read_at,high_last_read_at,created_at,updated_at",
+          "id,participant_low_id,participant_high_id,initiator_id,recipient_id,status,is_official_channel,last_official_campaign_id,accepted_at,rejected_at,rejection_cooldown_until,initial_trade_id,last_message_id,last_message_at,last_message_sender_id,low_last_read_at,high_last_read_at,created_at,updated_at",
         )
         .eq("id", threadId)
         .maybeSingle();
@@ -1114,7 +1123,7 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
       const { data, error } = await admin
         .from("dm_threads")
         .select(
-          "id,participant_low_id,participant_high_id,initiator_id,recipient_id,status,accepted_at,rejected_at,rejection_cooldown_until,initial_trade_id,last_message_id,last_message_at,last_message_sender_id,low_last_read_at,high_last_read_at,created_at,updated_at",
+          "id,participant_low_id,participant_high_id,initiator_id,recipient_id,status,is_official_channel,last_official_campaign_id,accepted_at,rejected_at,rejection_cooldown_until,initial_trade_id,last_message_id,last_message_at,last_message_sender_id,low_last_read_at,high_last_read_at,created_at,updated_at",
         )
         .eq("participant_low_id", lowId)
         .eq("participant_high_id", highId)
@@ -1126,7 +1135,7 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
       let q = admin
         .from("dm_threads")
         .select(
-          "id,participant_low_id,participant_high_id,initiator_id,recipient_id,status,accepted_at,rejected_at,rejection_cooldown_until,initial_trade_id,last_message_id,last_message_at,last_message_sender_id,low_last_read_at,high_last_read_at,created_at,updated_at",
+          "id,participant_low_id,participant_high_id,initiator_id,recipient_id,status,is_official_channel,last_official_campaign_id,accepted_at,rejected_at,rejection_cooldown_until,initial_trade_id,last_message_id,last_message_at,last_message_sender_id,low_last_read_at,high_last_read_at,created_at,updated_at",
         )
         .or(`participant_low_id.eq.${userId},participant_high_id.eq.${userId}`)
         .order("updated_at", { ascending: false })
@@ -1151,7 +1160,9 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
     async listMessagesForThread({ threadId, limit, cursor }) {
       let q = admin
         .from("dm_messages")
-        .select("id,thread_id,sender_id,body,referenced_trade_id,created_at")
+        .select(
+          "id,thread_id,sender_id,body,referenced_trade_id,announcement_campaign_id,announcement_category,created_at",
+        )
         .eq("thread_id", threadId)
         .order("created_at", { ascending: false })
         .order("id", { ascending: false })
@@ -1201,7 +1212,7 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
       if (userIds.length === 0) return map;
       const { data, error } = await admin
         .from("profiles_public")
-        .select("id,handle,display_name,avatar_url")
+        .select("id,handle,display_name,avatar_url,is_official")
         .in("id", userIds);
       if (error) throw new Error(error.message);
       for (const row of (data ?? []) as DmParticipantProfile[]) {
@@ -1289,7 +1300,9 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
     async getOrCreatePrivacySettings(userId) {
       const { data: existing, error } = await admin
         .from("dm_privacy_settings")
-        .select("user_id,allow_messages_from,read_receipts_enabled,message_notifications_enabled,updated_at")
+        .select(
+          "user_id,allow_messages_from,read_receipts_enabled,message_notifications_enabled,official_announcements_muted,updated_at",
+        )
         .eq("user_id", userId)
         .maybeSingle();
       if (error) throw new Error(error.message);
@@ -1298,6 +1311,8 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
           ...(existing as DmPrivacySettingsRecord),
           message_notifications_enabled:
             (existing as DmPrivacySettingsRecord).message_notifications_enabled ?? true,
+          official_announcements_muted:
+            (existing as DmPrivacySettingsRecord).official_announcements_muted ?? false,
         };
       }
       return {
@@ -1305,6 +1320,7 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
         allow_messages_from: "everyone",
         read_receipts_enabled: true,
         message_notifications_enabled: true,
+        official_announcements_muted: false,
         updated_at: new Date().toISOString(),
       };
     },
@@ -1323,17 +1339,24 @@ export async function createSupabaseDmDeps(): Promise<DmServerDeps> {
             ...(patch.message_notifications_enabled !== undefined
               ? { message_notifications_enabled: patch.message_notifications_enabled }
               : {}),
+            ...(patch.official_announcements_muted !== undefined
+              ? { official_announcements_muted: patch.official_announcements_muted }
+              : {}),
             updated_at: new Date().toISOString(),
           },
           { onConflict: "user_id" },
         )
-        .select("user_id,allow_messages_from,read_receipts_enabled,message_notifications_enabled,updated_at")
+        .select(
+          "user_id,allow_messages_from,read_receipts_enabled,message_notifications_enabled,official_announcements_muted,updated_at",
+        )
         .single();
       if (error) throw new Error(error.message);
       return {
         ...(data as DmPrivacySettingsRecord),
         message_notifications_enabled:
           (data as DmPrivacySettingsRecord).message_notifications_enabled ?? true,
+        official_announcements_muted:
+          (data as DmPrivacySettingsRecord).official_announcements_muted ?? false,
       };
     },
     async listBlockedUsers(actorUserId) {

@@ -8,6 +8,7 @@ export type {
   AdminCampaignRow,
   AffiliateCommissionRow,
   AffiliateProfileRow,
+  CampaignAudienceKey,
   CampaignChannel,
   CampaignKind,
   CampaignStatus,
@@ -21,6 +22,10 @@ export type {
   SegmentPreviewUser,
   SegmentSummary,
 } from "@/lib/admin-retention.server";
+export type {
+  OfficialCampaignStats,
+  OfficialInboxThreadSummary,
+} from "@/lib/official-messaging.server";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function getAuthSessionId(claims: unknown): string | null {
@@ -50,6 +55,26 @@ const SegmentKeySchema = z.enum([
   "active_community",
 ]);
 
+const CampaignAudienceKeySchema = z.enum([
+  "all_eligible",
+  "newly_registered",
+  "never_scanned",
+  "unused_free_scans",
+  "partial_free_scans",
+  "completed_free_scans",
+  "never_purchased",
+  "active_subscribers",
+  "expiring_subscribers",
+  "expired_subscribers",
+  "former_paying",
+  "repeat_buyers",
+  "inactive_7d",
+  "inactive_14d",
+  "inactive_30d",
+  "inactive_60d",
+  "active_community",
+]);
+
 const SegmentPreviewSchema = StepUpInputSchema.extend({
   segmentKey: SegmentKeySchema,
   page: z.number().int().min(1).max(1000).optional(),
@@ -61,8 +86,8 @@ const SaveCampaignSchema = StepUpInputSchema.extend({
   kind: z.enum(["reactivation", "engagement"]),
   templateKey: z.string().min(1).max(100),
   name: z.string().min(1).max(160),
-  channel: z.enum(["email", "push", "in_app"]),
-  segmentKey: SegmentKeySchema,
+  channel: z.enum(["email", "push", "in_app", "official_dm"]),
+  segmentKey: CampaignAudienceKeySchema,
   subject: z.string().max(240).nullable().optional(),
   body: z.string().min(1).max(5000),
   status: z.enum(["draft", "paused", "cancelled"]),
@@ -76,8 +101,8 @@ const SaveCampaignSchema = StepUpInputSchema.extend({
 
 const PreviewAudienceSchema = StepUpInputSchema.extend({
   campaignId: z.string().uuid().optional(),
-  segmentKey: SegmentKeySchema,
-  channel: z.enum(["email", "push", "in_app"]),
+  segmentKey: CampaignAudienceKeySchema,
+  channel: z.enum(["email", "push", "in_app", "official_dm"]),
   isTransactional: z.boolean(),
   frequencyCapHours: z.number().int().min(0).max(720),
   quietHoursStart: z.number().int().min(0).max(23),
@@ -278,4 +303,85 @@ export const reviewAffiliateCommission = createServerFn({ method: "POST" })
       stepUpToken,
       authSessionId: getAuthSessionId(context.claims),
     });
+  });
+
+// ---------------------------------------------------------------------------
+// MK-04: Official NjikoTrade Messaging & Admin Inbox
+// ---------------------------------------------------------------------------
+
+const OfficialOverviewSchema = StepUpInputSchema.extend({
+  limit: z.number().int().min(10).max(100).optional(),
+});
+
+const OfficialThreadSchema = StepUpInputSchema.extend({
+  threadId: z.string().uuid(),
+});
+
+const OfficialDispatchSchema = StepUpInputSchema.extend({
+  campaignId: z.string().uuid(),
+  mode: z.enum(["live", "test"]),
+  recipientIds: z.array(z.string().uuid()).max(10).optional(),
+  confirmationPhrase: z.string().min(1).max(100),
+});
+
+const OfficialReplySchema = StepUpInputSchema.extend({
+  threadId: z.string().uuid(),
+  body: z.string().trim().min(1).max(1000),
+  clientMsgId: z.string().uuid().optional(),
+});
+
+export const getOfficialInboxOverview = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => OfficialOverviewSchema.parse(d ?? {}))
+  .handler(async ({ data, context }) => {
+    const { getOfficialInboxOverviewServer } = await import("@/lib/official-messaging.server");
+    return getOfficialInboxOverviewServer(
+      context.userId,
+      { limit: data.limit },
+      { stepUpToken: data.stepUpToken, authSessionId: getAuthSessionId(context.claims) },
+    );
+  });
+
+export const getOfficialThreadMessagesAdmin = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => OfficialThreadSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { getOfficialThreadMessagesAdminServer } = await import(
+      "@/lib/official-messaging.server"
+    );
+    return getOfficialThreadMessagesAdminServer(context.userId, data.threadId, {
+      stepUpToken: data.stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const dispatchOfficialAnnouncementAdmin = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => OfficialDispatchSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { dispatchOfficialAnnouncementServer } = await import(
+      "@/lib/official-messaging.server"
+    );
+    return dispatchOfficialAnnouncementServer(
+      context.userId,
+      {
+        campaignId: data.campaignId,
+        mode: data.mode,
+        recipientIds: data.recipientIds,
+        confirmationPhrase: data.confirmationPhrase,
+      },
+      { stepUpToken: data.stepUpToken, authSessionId: getAuthSessionId(context.claims) },
+    );
+  });
+
+export const replyOfficialInboxThread = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => OfficialReplySchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { replyOfficialInboxThreadServer } = await import("@/lib/official-messaging.server");
+    return replyOfficialInboxThreadServer(
+      context.userId,
+      { threadId: data.threadId, body: data.body, clientMsgId: data.clientMsgId },
+      { stepUpToken: data.stepUpToken, authSessionId: getAuthSessionId(context.claims) },
+    );
   });

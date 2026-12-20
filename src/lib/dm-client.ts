@@ -849,6 +849,7 @@ export function useDmMutations() {
       allow_messages_from?: DmPrivacyMode;
       read_receipts_enabled?: boolean;
       message_notifications_enabled?: boolean;
+      official_announcements_muted?: boolean;
     }) => {
       const res = await dmUpdatePrivacySettings({ data: patch });
       syncDisabledIfReasonMatches(res);

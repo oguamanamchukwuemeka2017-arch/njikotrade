@@ -14,6 +14,7 @@ export function DmPrivacySettingsCard({
   allowMessagesFrom,
   readReceiptsEnabled,
   messageNotificationsEnabled = true,
+  officialAnnouncementsMuted = false,
   blockedUsers,
   isBlockedLoading,
   unblockingUserId,
@@ -23,11 +24,13 @@ export function DmPrivacySettingsCard({
   onChangeMode,
   onToggleReadReceipts,
   onToggleMessageNotifications,
+  onToggleOfficialMuted,
   onUnblockUser,
 }: {
   allowMessagesFrom: DmPrivacyMode;
   readReceiptsEnabled: boolean;
   messageNotificationsEnabled?: boolean;
+  officialAnnouncementsMuted?: boolean;
   blockedUsers?: readonly DmBlockedUserView[];
   isBlockedLoading?: boolean;
   unblockingUserId?: string | null;
@@ -37,6 +40,7 @@ export function DmPrivacySettingsCard({
   onChangeMode: (mode: DmPrivacyMode) => void;
   onToggleReadReceipts: (next: boolean) => void;
   onToggleMessageNotifications?: (next: boolean) => void;
+  onToggleOfficialMuted?: (next: boolean) => void;
   onUnblockUser?: (targetUserId: string) => void;
 }) {
   return (
@@ -132,6 +136,25 @@ export function DmPrivacySettingsCard({
             checked={messageNotificationsEnabled}
             disabled={isLoading || isSaving}
             onCheckedChange={onToggleMessageNotifications}
+          />
+        </div>
+      )}
+
+      {onToggleOfficialMuted && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-border/60 bg-card p-3">
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-foreground">
+              Mute promotional NjikoTrade Official updates
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Pause promotional updates from @njikotrade_official while still keeping essential account or service notices.
+            </p>
+          </div>
+          <Switch
+            aria-label="Mute promotional official updates"
+            checked={officialAnnouncementsMuted}
+            disabled={isLoading || isSaving}
+            onCheckedChange={onToggleOfficialMuted}
           />
         </div>
       )}

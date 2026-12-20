@@ -732,7 +732,8 @@ export function evaluateUserSegments(input: ComputeRetentionInput): {
 // ---------------------------------------------------------------------------
 
 export type CampaignKind = "reactivation" | "engagement";
-export type CampaignChannel = "email" | "push" | "in_app";
+export type CampaignChannel = "email" | "push" | "in_app" | "official_dm";
+export type CampaignAudienceKey = RetentionSegmentKey | "all_eligible";
 export type CampaignStatus = "draft" | "scheduled" | "paused" | "cancelled";
 
 export type CampaignTemplateDef = {
@@ -976,6 +977,8 @@ export type EligibilityCheckInput = {
   marketingEmailUnsubscribed?: boolean;
   marketingPushOptIn?: boolean;
   marketingPushUnsubscribed?: boolean;
+  officialMuted?: boolean;
+  isBlockedByRecipient?: boolean;
   suppressedRecipient?: boolean;
   notificationsEnabled: boolean;
   hasActivePushSubscription?: boolean;
@@ -1008,11 +1011,17 @@ export function checkDeliveryEligibility(input: EligibilityCheckInput): {
   if (input.suppressedRecipient) {
     return { eligible: false, skipReason: "suppressed_recipient" };
   }
+  if (input.isBlockedByRecipient) {
+    return { eligible: false, skipReason: "blocked_official" };
+  }
   if (!input.isTransactional && input.isAdmin) {
     return { eligible: false, skipReason: "admin_excluded" };
   }
   if (!input.isTransactional && input.marketingOptOut) {
     return { eligible: false, skipReason: "marketing_opt_out" };
+  }
+  if (!input.isTransactional && input.channel === "official_dm" && input.officialMuted) {
+    return { eligible: false, skipReason: "official_muted" };
   }
   if (!input.isTransactional) {
     if (input.channel === "email") {
@@ -1321,13 +1330,17 @@ export async function getRetentionSegmentPreviewServer(
 // Workstream G & H Server Actions (Draft / Test-mode / Foundation Only)
 // ---------------------------------------------------------------------------
 
+export async function loadRetentionDatasetPublic(): Promise<ComputeRetentionInput> {
+  return loadRetentionDataset();
+}
+
 export type AdminCampaignRow = {
   id: string;
   kind: CampaignKind;
   template_key: string;
   name: string;
   channel: CampaignChannel;
-  segment_key: RetentionSegmentKey;
+  segment_key: CampaignAudienceKey;
   subject: string | null;
   body: string;
   status: CampaignStatus;
@@ -1351,6 +1364,10 @@ export type AdminCampaignDeliveryRow = {
   skip_reason: string | null;
   idempotency_key: string | null;
   error_detail: string | null;
+  thread_id?: string | null;
+  message_id?: string | null;
+  read_at?: string | null;
+  replied_at?: string | null;
   created_at: string;
   sent_at: string | null;
 };
@@ -1406,7 +1423,7 @@ export async function saveCampaignDraftServer(
     templateKey: string;
     name: string;
     channel: CampaignChannel;
-    segmentKey: RetentionSegmentKey;
+    segmentKey: CampaignAudienceKey;
     subject?: string | null;
     body: string;
     status: CampaignStatus;
@@ -1445,8 +1462,14 @@ export async function saveCampaignDraftServer(
   }
 
   const dataset = await loadRetentionDataset();
+  const nonAdminCount = dataset.profiles.filter(
+    (p) => !(dataset.adminUserIds?.has(p.id) ?? false),
+  ).length;
   const { summaries } = evaluateUserSegments(dataset);
-  const estimatedAudience = summaries.find((s) => s.key === input.segmentKey)?.count ?? 0;
+  const estimatedAudience =
+    input.segmentKey === "all_eligible"
+      ? nonAdminCount
+      : (summaries.find((s) => s.key === input.segmentKey)?.count ?? 0);
 
   // CRITICAL: test_mode is always enforced true in foundation mode; never activates live sends
   const payload = {
@@ -1499,7 +1522,7 @@ export async function previewCampaignAudienceServer(
   actorUserId: string,
   input: {
     campaignId?: string;
-    segmentKey: RetentionSegmentKey;
+    segmentKey: CampaignAudienceKey;
     channel: CampaignChannel;
     isTransactional: boolean;
     frequencyCapHours: number;
@@ -1525,17 +1548,33 @@ export async function previewCampaignAudienceServer(
 
   const dataset = await loadRetentionDataset();
   const { membersBySegment } = evaluateUserSegments(dataset);
-  const members = membersBySegment[input.segmentKey] ?? [];
+  const members: SegmentPreviewUser[] =
+    input.segmentKey === "all_eligible"
+      ? dataset.profiles
+          .filter((p) => !(dataset.adminUserIds?.has(p.id) ?? false) && !(p as { is_official?: boolean }).is_official)
+          .map((p) => ({
+            userId: p.id,
+            handle: p.handle ?? "unknown",
+            displayName: p.display_name ?? null,
+            createdAt: p.created_at,
+            lastActivityAt: null,
+            freeScansRemaining: p.free_scans_remaining ?? 0,
+            subscriptionPlan: p.subscription_plan ?? null,
+            subscriptionExpiresAt: p.subscription_expires_at ?? null,
+            confirmedPayments: 0,
+            marketingOptOut: Boolean(p.marketing_opt_out),
+          }))
+      : (membersBySegment[input.segmentKey] ?? []);
   const profileMap = new Map(dataset.profiles.map((p) => [p.id, p]));
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [delivRes, pushSubsRes, nativePushRes] = await Promise.all([
+  const [delivRes, pushSubsRes, nativePushRes, officialPrivacyRes, officialBlocksRes] = await Promise.all([
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (supabaseAdmin as any)
       .from("admin_campaign_deliveries")
       .select("user_id,idempotency_key,created_at,status")
       .order("created_at", { ascending: false })
-      .limit(500),
+      .limit(10000),
     supabaseAdmin
       .from("push_subscriptions")
       .select("user_id,failure_count")
@@ -1547,10 +1586,42 @@ export async function previewCampaignAudienceServer(
       .eq("is_active", true)
       .eq("notifications_enabled", true)
       .limit(20000),
+    input.channel === "official_dm"
+      ? (supabaseAdmin as any)
+          .from("dm_privacy_settings")
+          .select("user_id,official_announcements_muted")
+          .limit(20000)
+      : Promise.resolve({ data: [], error: null }),
+    input.channel === "official_dm"
+      ? (supabaseAdmin as any)
+          .from("dm_blocks")
+          .select("blocker_id,blocked_id")
+          .or("blocker_id.eq.00000000-0000-4000-8000-000000000001,blocked_id.eq.00000000-0000-4000-8000-000000000001")
+          .limit(5000)
+      : Promise.resolve({ data: [], error: null }),
   ]);
   if (delivRes.error) throw delivRes.error;
   if (pushSubsRes.error) throw pushSubsRes.error;
   if (nativePushRes.error) throw nativePushRes.error;
+  if (officialPrivacyRes.error) throw officialPrivacyRes.error;
+  if (officialBlocksRes.error) throw officialBlocksRes.error;
+
+  const officialMutedUsers = new Set<string>(
+    (officialPrivacyRes.data ?? [])
+      .filter((r: { user_id?: string; official_announcements_muted?: boolean }) =>
+        Boolean(r.user_id && r.official_announcements_muted),
+      )
+      .map((r: { user_id: string }) => r.user_id),
+  );
+  const officialBlockedUsers = new Set<string>();
+  for (const b of (officialBlocksRes.data ?? []) as Array<{ blocker_id?: string; blocked_id?: string }>) {
+    if (b.blocker_id && b.blocker_id !== "00000000-0000-4000-8000-000000000001") {
+      officialBlockedUsers.add(b.blocker_id);
+    }
+    if (b.blocked_id && b.blocked_id !== "00000000-0000-4000-8000-000000000001") {
+      officialBlockedUsers.add(b.blocked_id);
+    }
+  }
 
   const activePushUsers = new Set<string>([
     ...(pushSubsRes.data ?? [])
@@ -1594,6 +1665,8 @@ export async function previewCampaignAudienceServer(
       marketingEmailUnsubscribed: Boolean(p?.marketing_email_unsubscribed),
       marketingPushOptIn: Boolean(p?.marketing_push_opt_in),
       marketingPushUnsubscribed: Boolean(p?.marketing_push_unsubscribed),
+      officialMuted: officialMutedUsers.has(m.userId),
+      isBlockedByRecipient: officialBlockedUsers.has(m.userId),
       notificationsEnabled: notifEnabled,
       hasActivePushSubscription: activePushUsers.has(m.userId),
       hasExplicitEmailOptIn: Boolean(p?.marketing_email_opt_in_at),

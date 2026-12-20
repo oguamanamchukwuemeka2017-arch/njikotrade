@@ -124,6 +124,22 @@ function MessagesPage() {
     }
   };
 
+  const handleToggleOfficialMuted = async (next: boolean) => {
+    try {
+      const res = await updatePrivacy.mutateAsync({ official_announcements_muted: next });
+      if (!res.ok) toast.error(res.reason || "Could not update official announcement setting");
+      else {
+        toast.success(
+          next
+            ? "Promotional updates from NjikoTrade Official muted"
+            : "Promotional updates from NjikoTrade Official enabled",
+        );
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not update official announcement setting");
+    }
+  };
+
   const handleUnblockUser = async (targetUserId: string) => {
     setUnblockingId(targetUserId);
     try {
@@ -169,6 +185,7 @@ function MessagesPage() {
         onChangePrivacyMode={(m) => void handleChangePrivacy(m)}
         onToggleReadReceipts={(v) => void handleToggleReceipts(v)}
         onToggleMessageNotifications={(v) => void handleToggleMessageNotifications(v)}
+        onToggleOfficialMuted={(v) => void handleToggleOfficialMuted(v)}
         onUnblockUser={(id) => void handleUnblockUser(id)}
       />
     </AppShell>

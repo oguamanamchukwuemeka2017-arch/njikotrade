@@ -4,6 +4,7 @@ import { Loader2, MessageSquare, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { AccountabilityBadgePill } from "@/components/AccountabilityBadgePill";
 import { AccountabilityStatsCard } from "@/components/AccountabilityStatsCard";
+import { OfficialVerifiedBadge } from "@/components/OfficialVerifiedBadge";
 import { TradeCard } from "@/components/TradeCard";
 import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
@@ -37,6 +38,7 @@ type PublicProfileRow = Creator & {
   max_drawdown: number | null;
   settled_trades: number | null;
   unresolved_trades: number | null;
+  is_official?: boolean | null;
 };
 
 function PublicProfile() {
@@ -52,7 +54,7 @@ function PublicProfile() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("profiles_public")
-        .select("id,handle,display_name,avatar_url,followers_count,win_rate,roi,max_drawdown,settled_trades,unresolved_trades")
+        .select("id,handle,display_name,avatar_url,followers_count,win_rate,roi,max_drawdown,settled_trades,unresolved_trades,is_official")
         .eq("handle", handle)
         .maybeSingle();
       if (error) throw error;
@@ -128,8 +130,14 @@ function PublicProfile() {
         />
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
-            <h1 className="truncate text-xl font-black">@{profile.handle}</h1>
-            <ShieldCheck className="h-4 w-4 shrink-0 text-primary" />
+            <h1 className="truncate text-xl font-black">
+              {profile.is_official ? profile.display_name || "NjikoTrade Official" : `@${profile.handle}`}
+            </h1>
+            {profile.is_official ? (
+              <OfficialVerifiedBadge showLabel />
+            ) : (
+              <ShieldCheck className="h-4 w-4 shrink-0 text-primary" />
+            )}
             <AccountabilityBadgePill
               badge={accountability?.badge}
               reportingPct={accountability?.reportingPct}

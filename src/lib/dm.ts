@@ -58,7 +58,12 @@ export type DmParticipantProfile = {
   handle: string;
   display_name: string | null;
   avatar_url: string | null;
+  is_official?: boolean;
 };
+
+export const OFFICIAL_NJIKOTRADE_USER_ID = "00000000-0000-4000-8000-000000000001";
+export const OFFICIAL_NJIKOTRADE_HANDLE = "njikotrade_official";
+export const OFFICIAL_NJIKOTRADE_DISPLAY_NAME = "NjikoTrade Official";
 
 export function extractDmPreviewSnippet(body: string | null | undefined, maxLen = 96): string {
   const cleaned = String(body ?? "")
@@ -288,6 +293,7 @@ export const DmUpdatePrivacyInput = z.object({
   allow_messages_from: z.enum(DM_PRIVACY_MODES).optional(),
   read_receipts_enabled: z.boolean().optional(),
   message_notifications_enabled: z.boolean().optional(),
+  official_announcements_muted: z.boolean().optional(),
 });
 
 const DM_ERROR_MAP: Record<string, string> = {

@@ -2,6 +2,20 @@ import { PGlite } from "@electric-sql/pglite";
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/integrations/supabase/client", () => ({
+  supabase: {
+    auth: {
+      getSession: vi.fn().mockResolvedValue({ data: { session: null } }),
+      onAuthStateChange: vi.fn(() => ({
+        data: { subscription: { unsubscribe: vi.fn() } },
+      })),
+    },
+    channel: vi.fn(),
+    removeChannel: vi.fn(),
+  },
+}));
+
 import { friendlyDmError } from "@/lib/dm";
 import { dmGetPrivacySettingsWithDeps, dmResolveRecipientThreadWithDeps, type DmServerDeps } from "@/lib/dm.server";
 import { buildDmPushPayload } from "@/lib/dm-push.server";

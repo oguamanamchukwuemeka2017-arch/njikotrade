@@ -18,6 +18,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { MessageTradeRefCard } from "@/components/MessageTradeRefCard";
+import { OfficialVerifiedBadge } from "@/components/OfficialVerifiedBadge";
 import { DmBlockConfirmDialog, DmReportAbuseDialog } from "@/components/DmSafetyDialogs";
 import {
   DM_MAX_MESSAGE_LENGTH,
@@ -109,8 +110,9 @@ export function DmThreadView({
   const [reportOpen, setReportOpen] = useState(false);
 
   const peer = isNewCompose ? (recipientProfile ?? null) : (thread?.other_participant ?? null);
+  const isOfficialChannel = Boolean(thread?.is_official_channel || peer?.is_official);
   const peerHandle = peer?.handle ?? null;
-  const peerAvatar = avatarFor(peerHandle || thread?.id || "trader");
+  const peerAvatar = peer?.avatar_url || (isOfficialChannel ? "/icon-192.png" : avatarFor(peerHandle || thread?.id || "trader"));
 
   const timeline = buildOrderedConversationTimeline(messagesNewestFirst, outbox);
   const lastSentByActor = [...timeline]
@@ -249,9 +251,12 @@ export function DmThreadView({
               <Link
                 to="/u/$handle"
                 params={{ handle: peerHandle }}
-                className="block truncate text-sm font-bold hover:text-primary"
+                className="flex items-center gap-1.5 truncate text-sm font-bold hover:text-primary"
               >
-                @{peerHandle}
+                <span className="truncate">
+                  {isOfficialChannel ? peer?.display_name || "NjikoTrade Official" : `@${peerHandle}`}
+                </span>
+                {isOfficialChannel && <OfficialVerifiedBadge showLabel />}
               </Link>
             ) : (
               <div className="truncate text-sm font-bold text-muted-foreground">
@@ -259,7 +264,9 @@ export function DmThreadView({
               </div>
             )}
             <div className="truncate text-[11px] text-muted-foreground">
-              Text-only chat · TLS protected (not end-to-end encrypted)
+              {isOfficialChannel
+                ? `@${peerHandle || "njikotrade_official"} · Official NjikoTrade Channel (replies go to Support)`
+                : "Text-only chat · TLS protected (not end-to-end encrypted)"}
             </div>
           </div>
 
@@ -449,6 +456,22 @@ export function DmThreadView({
                             msg.deliveryState === "pending" && "opacity-75",
                           )}
                         >
+                          {msg.announcement_category && (
+                            <div className="mb-1 flex items-center gap-1">
+                              <span
+                                className={cn(
+                                  "rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider",
+                                  msg.announcement_category === "service"
+                                    ? "bg-sky-500/20 text-sky-200"
+                                    : "bg-amber-500/20 text-amber-200",
+                                )}
+                              >
+                                {msg.announcement_category === "service"
+                                  ? "Service Notice"
+                                  : "Promotional Update"}
+                              </span>
+                            </div>
+                          )}
                           {(msg.referenced_trade || msg.referenced_trade_unavailable) && (
                             <MessageTradeRefCard
                               trade={msg.referenced_trade}

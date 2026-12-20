@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { AdminActionConfirmDialog } from "@/components/admin/AdminConfirmDialog";
+import { OfficialInboxPanel } from "@/components/admin/OfficialInboxPanel";
 import {
   AdminCardErrorBoundary,
   AdminQueryErrorBanner,
@@ -19,17 +20,18 @@ import {
   previewCampaignAudience,
   saveCampaignDraft,
   simulateTestDelivery,
+  type CampaignAudienceKey,
   type CampaignChannel,
   type CampaignKind,
   type CampaignStatus,
   type CampaignTemplateDef,
-  type RetentionSegmentKey,
 } from "@/lib/admin-retention.functions";
 import { useAdminStepUp } from "@/lib/admin-stepup";
 
-type EngagementTab = "builder" | "campaigns" | "deliveries";
+type EngagementTab = "builder" | "campaigns" | "deliveries" | "official_inbox";
 
-const SEGMENT_OPTIONS: Array<{ key: RetentionSegmentKey; label: string }> = [
+const SEGMENT_OPTIONS: Array<{ key: CampaignAudienceKey; label: string }> = [
+  { key: "all_eligible", label: "All Eligible Customers" },
   { key: "newly_registered", label: "Newly Registered (<=7d)" },
   { key: "never_scanned", label: "Never Scanned" },
   { key: "unused_free_scans", label: "Unused Free Scans" },
@@ -56,8 +58,8 @@ function EngagementCenterInner() {
   const [kind, setKind] = useState<CampaignKind>("reactivation");
   const [templateKey, setTemplateKey] = useState("welcome_back");
   const [name, setName] = useState("Welcome back");
-  const [channel, setChannel] = useState<CampaignChannel>("email");
-  const [segmentKey, setSegmentKey] = useState<RetentionSegmentKey>("inactive_14d");
+  const [channel, setChannel] = useState<CampaignChannel>("official_dm");
+  const [segmentKey, setSegmentKey] = useState<CampaignAudienceKey>("inactive_14d");
   const [subject, setSubject] = useState("Your NjikoTrade journal is ready when you are");
   const [body, setBody] = useState(
     "Hi {{handle}}, your chart journal and past setups are waiting whenever you return to review your trading plan.",
@@ -238,6 +240,7 @@ function EngagementCenterInner() {
           { id: "builder", label: "Templates & Draft Builder" },
           { id: "campaigns", label: "Saved Campaigns", badge: listData?.campaigns?.length ?? 0 },
           { id: "deliveries", label: "Deliveries & Failures", badge: failedCount > 0 ? failedCount : deliveries.length },
+          { id: "official_inbox", label: "Official Inbox & Stats" },
         ]}
       />
 
@@ -311,6 +314,7 @@ function EngagementCenterInner() {
                     onChange={(e) => setChannel(e.target.value as CampaignChannel)}
                     className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
                   >
+                    <option value="official_dm">Official Messages Inbox (@njikotrade_official)</option>
                     <option value="email">Email</option>
                     <option value="push">Push Notification</option>
                     <option value="in_app">In-App Banner</option>
@@ -320,7 +324,7 @@ function EngagementCenterInner() {
                   <label className="text-[11px] font-semibold text-muted-foreground">Target Segment</label>
                   <select
                     value={segmentKey}
-                    onChange={(e) => setSegmentKey(e.target.value as RetentionSegmentKey)}
+                    onChange={(e) => setSegmentKey(e.target.value as CampaignAudienceKey)}
                     className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
                   >
                     {SEGMENT_OPTIONS.map((opt) => (
@@ -566,6 +570,12 @@ function EngagementCenterInner() {
               </tbody>
             </table>
           </div>
+        </AdminCardErrorBoundary>
+      )}
+
+      {tab === "official_inbox" && (
+        <AdminCardErrorBoundary title="Official NjikoTrade Messaging & Inbox">
+          <OfficialInboxPanel />
         </AdminCardErrorBoundary>
       )}
 

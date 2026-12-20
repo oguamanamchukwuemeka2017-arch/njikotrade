@@ -12,6 +12,7 @@ import { avatarFor } from "@/lib/mock";
 import { FEED_TRADE_COLUMNS, useTraderAccountabilityBatch, type FeedTrade } from "@/lib/feed";
 import { AccountabilityBadgePill } from "@/components/AccountabilityBadgePill";
 import { AccountabilityStatsCard } from "@/components/AccountabilityStatsCard";
+import { OfficialVerifiedBadge } from "@/components/OfficialVerifiedBadge";
 import { ManualSignalSheet } from "@/components/ManualSignalSheet";
 import { UnreportedSetupsSection } from "@/components/UnreportedSetupsSection";
 import { manualSignalEligibility, manualSignalTier } from "@/lib/creator-tier";
@@ -99,7 +100,11 @@ function Profile() {
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
             <h1 className="truncate text-xl font-black">{handle}</h1>
-            <ShieldCheck className="h-4 w-4 shrink-0 text-primary" />
+            {(profile as { is_official?: boolean }).is_official ? (
+              <OfficialVerifiedBadge showLabel />
+            ) : (
+              <ShieldCheck className="h-4 w-4 shrink-0 text-primary" />
+            )}
             <AccountabilityBadgePill
               badge={accountability?.badge}
               reportingPct={accountability?.reportingPct}

@@ -449,6 +449,7 @@ function MessagingPrivacySection() {
           allowMessagesFrom={settings?.allow_messages_from ?? "everyone"}
           readReceiptsEnabled={settings?.read_receipts_enabled ?? true}
           messageNotificationsEnabled={settings?.message_notifications_enabled ?? true}
+          officialAnnouncementsMuted={settings?.official_announcements_muted ?? false}
           blockedUsers={blockedQ.data?.ok ? blockedQ.data.blocked : []}
           isBlockedLoading={blockedQ.isLoading}
           unblockingUserId={unblockingId}
@@ -473,6 +474,18 @@ function MessagingPrivacySection() {
               else {
                 toast.success(
                   next ? "Private message alerts enabled" : "Private message alerts paused",
+                );
+              }
+            });
+          }}
+          onToggleOfficialMuted={(next) => {
+            void updatePrivacy.mutateAsync({ official_announcements_muted: next }).then((res) => {
+              if (!res.ok) toast.error(res.reason || "Could not update official announcement setting");
+              else {
+                toast.success(
+                  next
+                    ? "Promotional updates from NjikoTrade Official muted"
+                    : "Promotional updates from NjikoTrade Official enabled",
                 );
               }
             });

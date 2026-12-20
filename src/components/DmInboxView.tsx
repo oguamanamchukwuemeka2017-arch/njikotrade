@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { DmPrivacySettingsCard } from "@/components/DmPrivacySettingsCard";
+import { OfficialVerifiedBadge } from "@/components/OfficialVerifiedBadge";
 import { filterThreadsBySearch, formatDmTimeLabel } from "@/lib/dm-client";
 import type { DmBlockedUserView, DmPrivacySettingsRecord, DmThreadPublicView } from "@/lib/dm.server";
 import { DM_PRIVACY_MODE_OPTIONS, type DmPrivacyMode } from "@/lib/dm";
@@ -57,6 +58,7 @@ export function DmInboxView({
   onChangePrivacyMode,
   onToggleReadReceipts,
   onToggleMessageNotifications,
+  onToggleOfficialMuted,
   onUnblockUser,
 }: {
   featureEnabled: boolean;
@@ -88,6 +90,7 @@ export function DmInboxView({
   onChangePrivacyMode: (mode: DmPrivacyMode) => void;
   onToggleReadReceipts: (next: boolean) => void;
   onToggleMessageNotifications?: (next: boolean) => void;
+  onToggleOfficialMuted?: (next: boolean) => void;
   onUnblockUser?: (targetUserId: string) => void;
 }) {
   const [search, setSearch] = useState("");
@@ -290,9 +293,16 @@ export function DmInboxView({
         <div className="divide-y divide-border/60 overflow-hidden rounded-2xl border border-border/60 bg-card">
           {visibleThreads.map((t) => {
             const peer = t.other_participant;
-            const peerLabel = peer?.handle ? `@${peer.handle}` : "Unavailable trader";
-            const peerSub = peer?.display_name || (peer ? "Trader" : "Account unavailable");
-            const avatar = peer?.avatar_url || avatarFor(peer?.handle || t.id);
+            const isOfficial = Boolean(t.is_official_channel || peer?.is_official);
+            const peerLabel = isOfficial
+              ? peer?.display_name || "NjikoTrade Official"
+              : peer?.handle
+                ? `@${peer.handle}`
+                : "Unavailable trader";
+            const peerSub = isOfficial
+              ? `@${peer?.handle || "njikotrade_official"}`
+              : peer?.display_name || (peer ? "Trader" : "Account unavailable");
+            const avatar = peer?.avatar_url || (isOfficial ? "/icon-192.png" : avatarFor(peer?.handle || t.id));
             const preview =
               t.latest_message_preview ||
               (t.initial_trade ? `Referenced ${t.initial_trade.pair} setup` : "No messages yet");
@@ -306,6 +316,7 @@ export function DmInboxView({
                 className={cn(
                   "flex flex-col gap-2 p-3.5 transition hover:bg-accent/30",
                   t.is_unread && "bg-primary/5",
+                  isOfficial && "border-l-2 border-l-amber-400 bg-amber-500/[0.04]",
                 )}
               >
                 <Link
@@ -333,6 +344,7 @@ export function DmInboxView({
                         <span className="truncate text-sm font-bold text-foreground">
                           {peerLabel}
                         </span>
+                        {isOfficial && <OfficialVerifiedBadge showLabel />}
                         <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
                           · {peerSub}
                         </span>
@@ -444,6 +456,7 @@ export function DmInboxView({
             allowMessagesFrom={privacySettings?.allow_messages_from ?? "everyone"}
             readReceiptsEnabled={privacySettings?.read_receipts_enabled ?? true}
             messageNotificationsEnabled={privacySettings?.message_notifications_enabled ?? true}
+            officialAnnouncementsMuted={privacySettings?.official_announcements_muted ?? false}
             blockedUsers={blockedUsers}
             isBlockedLoading={isBlockedLoading}
             unblockingUserId={unblockingUserId}
@@ -453,6 +466,7 @@ export function DmInboxView({
             onChangeMode={onChangePrivacyMode}
             onToggleReadReceipts={onToggleReadReceipts}
             onToggleMessageNotifications={onToggleMessageNotifications}
+            onToggleOfficialMuted={onToggleOfficialMuted}
             onUnblockUser={onUnblockUser}
           />
         </DialogContent>
