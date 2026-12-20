@@ -16,6 +16,7 @@ import {
 import {
   approveCampaignDraft,
   cancelCampaignAdmin,
+  createLiveOfficialCampaign,
   listCampaignsAdmin,
   previewCampaignAudience,
   saveCampaignDraft,
@@ -50,6 +51,37 @@ const SEGMENT_OPTIONS: Array<{ key: CampaignAudienceKey; label: string }> = [
   { key: "active_community", label: "Active Community (30d)" },
 ];
 
+const REACTIVATION_SEGMENT_SET = new Set<CampaignAudienceKey>([
+  "never_scanned",
+  "unused_free_scans",
+  "partial_free_scans",
+  "never_purchased",
+  "expired_subscribers",
+  "former_paying",
+  "inactive_7d",
+  "inactive_14d",
+  "inactive_30d",
+  "inactive_60d",
+]);
+
+const NON_TRANSACTIONAL_TEMPLATE_SET = new Set<string>([
+  "welcome_back",
+  "complete_first_scan",
+  "use_remaining_free_scans",
+  "discover_improved_analysis",
+  "explore_academy",
+  "return_expired_subscription",
+  "discover_community_features",
+  "first_scan_guidance",
+  "free_scan_reminders",
+  "educational_recommendations",
+  "inactive_user_nudge",
+  "weekly_performance_summary",
+  "monthly_activity_summary",
+  "daily_market_briefing",
+  "csat_feedback",
+]);
+
 function EngagementCenterInner() {
   const qc = useQueryClient();
   const { token, handleStepUpError } = useAdminStepUp();
@@ -72,6 +104,12 @@ function EngagementCenterInner() {
 
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
 
+  const reactivationLocked =
+    kind === "reactivation" ||
+    REACTIVATION_SEGMENT_SET.has(segmentKey) ||
+    NON_TRANSACTIONAL_TEMPLATE_SET.has(templateKey);
+  const effectiveTransactional = reactivationLocked ? false : isTransactional;
+
   const listQ = useQuery({
     queryKey: ["admin", "campaigns", token],
     queryFn: async () => {
@@ -91,7 +129,7 @@ function EngagementCenterInner() {
           stepUpToken: token ?? undefined,
           segmentKey,
           channel,
-          isTransactional,
+          isTransactional: effectiveTransactional,
           frequencyCapHours,
           quietHoursStart,
           quietHoursEnd,
@@ -117,7 +155,7 @@ function EngagementCenterInner() {
           subject: subject || null,
           body,
           status: status === "scheduled" ? "draft" : status,
-          isTransactional,
+          isTransactional: effectiveTransactional,
           testMode: true,
           scheduledFor: null,
           frequencyCapHours,
@@ -134,6 +172,38 @@ function EngagementCenterInner() {
     onError: (e: unknown) => {
       if (handleStepUpError(e)) return;
       toast.error(e instanceof Error ? e.message : "Failed to save campaign draft");
+    },
+  });
+
+  const saveLiveOfficialM = useMutation({
+    mutationFn: async () => {
+      return createLiveOfficialCampaign({
+        data: {
+          stepUpToken: token ?? undefined,
+          kind,
+          templateKey,
+          name,
+          segmentKey,
+          subject: subject || null,
+          body,
+          isTransactional: effectiveTransactional,
+          frequencyCapHours,
+          quietHoursStart,
+          quietHoursEnd,
+        },
+      });
+    },
+    onSuccess: (saved) => {
+      toast.success(
+        `Created live official campaign "${saved.name}" (batch cap 25, 0 sent yet). Review stats & send manually in Official Inbox & Stats.`,
+      );
+      qc.invalidateQueries({ queryKey: ["admin", "campaigns"] });
+      qc.invalidateQueries({ queryKey: ["admin", "official-inbox"] });
+      setTab("official_inbox");
+    },
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Failed to create live official campaign");
     },
   });
 
@@ -385,13 +455,19 @@ function EngagementCenterInner() {
                   <label className="flex items-center gap-2 text-xs font-medium">
                     <input
                       type="checkbox"
-                      checked={isTransactional}
+                      checked={effectiveTransactional}
+                      disabled={reactivationLocked}
                       onChange={(e) => setIsTransactional(e.target.checked)}
                     />
                     Essential Transactional
                   </label>
                 </div>
               </div>
+              {reactivationLocked && (
+                <p className="text-[11px] text-amber-300">
+                  Reactivation &amp; engagement-nudge campaigns cannot be marked essential transactional; opt-outs, muted channels, and consent checks always apply.
+                </p>
+              )}
 
               <div>
                 <label className="text-[11px] font-semibold text-muted-foreground">Subject</label>
@@ -430,7 +506,27 @@ function EngagementCenterInner() {
                   <MailCheck className="h-3.5 w-3.5" />
                   {saveDraftM.isPending ? "Saving…" : "Save Test-Mode Draft"}
                 </Button>
+                {channel === "official_dm" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={saveLiveOfficialM.isPending}
+                    onClick={() => saveLiveOfficialM.mutate()}
+                    className="gap-1.5 text-xs"
+                  >
+                    <MailCheck className="h-3.5 w-3.5" />
+                    {saveLiveOfficialM.isPending
+                      ? "Creating…"
+                      : "Create Live Official Campaign (Batch-Gated)"}
+                  </Button>
+                )}
               </div>
+              {channel === "official_dm" && (
+                <p className="text-[11px] text-muted-foreground">
+                  Creating a live official campaign saves it in draft state with <span className="font-mono">0</span> messages sent and a mandatory initial batch cap of 25 customers. Dispatch manually from Official Inbox &amp; Stats.
+                </p>
+              )}
 
               {previewM.data && (
                 <div className="space-y-2 rounded-xl border border-border/60 bg-background/50 p-3 text-xs">
@@ -484,27 +580,41 @@ function EngagementCenterInner() {
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={c.status === "cancelled" || approveM.isPending}
-                    onClick={() => approveM.mutate({ campaignId: c.id, approvalStatus: "approved" })}
-                    className="gap-1 text-xs"
-                  >
-                    Approve Draft
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={c.status === "cancelled" || simulateM.isPending}
-                    onClick={() => simulateM.mutate(c.id)}
-                    className="gap-1 text-xs"
-                  >
-                    <FlaskConical className="h-3.5 w-3.5" />
-                    Simulate Test
-                  </Button>
+                  {c.test_mode ? (
+                    <>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={c.status === "cancelled" || approveM.isPending}
+                        onClick={() => approveM.mutate({ campaignId: c.id, approvalStatus: "approved" })}
+                        className="gap-1 text-xs"
+                      >
+                        Approve Draft
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={c.status === "cancelled" || simulateM.isPending}
+                        onClick={() => simulateM.mutate(c.id)}
+                        className="gap-1 text-xs"
+                      >
+                        <FlaskConical className="h-3.5 w-3.5" />
+                        Simulate Test
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setTab("official_inbox")}
+                      className="gap-1 text-xs"
+                    >
+                      Manage Live Batch
+                    </Button>
+                  )}
                   {c.status !== "cancelled" && (
                     <Button
                       type="button"

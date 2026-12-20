@@ -241,7 +241,12 @@ function buildUserIndex(input: ComputeRetentionInput): {
   const adminIds = input.adminUserIds ?? new Set<string>();
   const sharedIds = input.communitySharedUserIds ?? new Set<string>();
   const excludedAdminCount = input.profiles.filter((p) => adminIds.has(p.id)).length;
-  const nonAdminProfiles = input.profiles.filter((p) => !adminIds.has(p.id));
+  const nonAdminProfiles = input.profiles.filter(
+    (p) =>
+      !adminIds.has(p.id) &&
+      !(p as { is_official?: boolean }).is_official &&
+      p.id !== "00000000-0000-4000-8000-000000000001",
+  );
 
   const byUserId = new Map<string, UserIndex>();
   for (const p of nonAdminProfiles) {
@@ -969,6 +974,73 @@ export function validateCampaignCopy(subject: string | null | undefined, body: s
   return { ok: violations.length === 0, violations };
 }
 
+const REACTIVATION_SEGMENTS_NON_TRANSACTIONAL = new Set<string>([
+  "never_scanned",
+  "unused_free_scans",
+  "partial_free_scans",
+  "never_purchased",
+  "expired_subscribers",
+  "former_paying",
+  "inactive_7d",
+  "inactive_14d",
+  "inactive_30d",
+  "inactive_60d",
+]);
+
+const NON_TRANSACTIONAL_TEMPLATE_KEYS = new Set<string>([
+  ...REACTIVATION_TEMPLATES.map((t) => t.key),
+  "first_scan_guidance",
+  "free_scan_reminders",
+  "educational_recommendations",
+  "inactive_user_nudge",
+  "weekly_performance_summary",
+  "monthly_activity_summary",
+  "daily_market_briefing",
+  "csat_feedback",
+]);
+
+export function isReactivationClassification(input: {
+  kind: CampaignKind;
+  segmentKey: CampaignAudienceKey;
+  templateKey?: string | null;
+}): boolean {
+  if (input.kind === "reactivation") return true;
+  if (REACTIVATION_SEGMENTS_NON_TRANSACTIONAL.has(input.segmentKey)) return true;
+  if (input.templateKey && NON_TRANSACTIONAL_TEMPLATE_KEYS.has(input.templateKey)) return true;
+  return false;
+}
+
+export function assertNotReactivationTransactional(input: {
+  kind: CampaignKind;
+  segmentKey: CampaignAudienceKey;
+  templateKey?: string | null;
+  isTransactional: boolean;
+}): void {
+  if (input.isTransactional && isReactivationClassification(input)) {
+    throw new Error(
+      "Customer reactivation messages cannot be classified as essential transactional notices.",
+    );
+  }
+}
+
+function getLocalHourForTimezone(nowMs: number, tz?: string | null): number {
+  const cleanTz = (tz ?? "").trim();
+  if (cleanTz) {
+    try {
+      const hourStr = new Intl.DateTimeFormat("en-US", {
+        hour: "numeric",
+        hour12: false,
+        timeZone: cleanTz,
+      }).format(new Date(nowMs));
+      const parsed = Number(hourStr);
+      if (Number.isFinite(parsed)) return parsed % 24;
+    } catch {
+      // Invalid timezone string: fall back to UTC
+    }
+  }
+  return new Date(nowMs).getUTCHours();
+}
+
 export type EligibilityCheckInput = {
   isTransactional: boolean;
   isAdmin?: boolean;
@@ -1212,8 +1284,10 @@ async function loadRetentionDataset(): Promise<ComputeRetentionInput> {
     (supabaseAdmin as any)
       .from("profiles")
       .select(
-        "id,handle,display_name,created_at,timezone,free_scans_remaining,onboarding_free_scans_granted,onboarding_free_scans_used,subscription_plan,subscription_expires_at,subscription_notifications,auto_scan_reminders,community_outcome_reminders,marketing_opt_out,marketing_email_opt_in_at,marketing_email_unsubscribed,marketing_push_opt_in,marketing_push_unsubscribed,referred_by",
+        "id,handle,display_name,created_at,timezone,free_scans_remaining,onboarding_free_scans_granted,onboarding_free_scans_used,subscription_plan,subscription_expires_at,subscription_notifications,auto_scan_reminders,community_outcome_reminders,marketing_opt_out,marketing_email_opt_in_at,marketing_email_unsubscribed,marketing_push_opt_in,marketing_push_unsubscribed,referred_by,is_official",
       )
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
       .limit(10000),
     supabaseAdmin.from("user_roles").select("user_id,role").eq("role", "admin"),
     supabaseAdmin.from("scan_jobs").select("user_id,created_at,status").limit(20000),
@@ -1460,10 +1534,19 @@ export async function saveCampaignDraftServer(
   if (!copyCheck.ok) {
     throw new Error(`Campaign copy policy violation: ${copyCheck.violations.join(" ")}`);
   }
+  assertNotReactivationTransactional({
+    kind: input.kind,
+    segmentKey: input.segmentKey,
+    templateKey: input.templateKey,
+    isTransactional: input.isTransactional,
+  });
 
   const dataset = await loadRetentionDataset();
   const nonAdminCount = dataset.profiles.filter(
-    (p) => !(dataset.adminUserIds?.has(p.id) ?? false),
+    (p) =>
+      !(dataset.adminUserIds?.has(p.id) ?? false) &&
+      !(p as { is_official?: boolean }).is_official &&
+      p.id !== "00000000-0000-4000-8000-000000000001",
   ).length;
   const { summaries } = evaluateUserSegments(dataset);
   const estimatedAudience =
@@ -1518,8 +1601,7 @@ export async function saveCampaignDraftServer(
   return res.data as AdminCampaignRow;
 }
 
-export async function previewCampaignAudienceServer(
-  actorUserId: string,
+export async function evaluateCampaignAudienceServer(
   input: {
     campaignId?: string;
     segmentKey: CampaignAudienceKey;
@@ -1529,29 +1611,26 @@ export async function previewCampaignAudienceServer(
     quietHoursStart: number;
     quietHoursEnd: number;
   },
-  stepUp?: StepUpContext,
 ): Promise<{
   totalMatched: number;
   eligibleCount: number;
   skippedCount: number;
+  alreadyDeliveredCount: number;
   skipReasons: Record<string, number>;
   sample: Array<{ userId: string; handle: string; eligible: boolean; skipReason: string | null }>;
+  eligibleUserIds: string[];
 }> {
-  await requireAdminStepUp({
-    actorUserId,
-    authSessionId: stepUp?.authSessionId,
-    stepUpToken: stepUp?.stepUpToken,
-    action: "campaigns.preview_audience",
-    resourceType: "admin_campaigns",
-    resourceId: input.campaignId ?? null,
-  });
-
   const dataset = await loadRetentionDataset();
   const { membersBySegment } = evaluateUserSegments(dataset);
   const members: SegmentPreviewUser[] =
     input.segmentKey === "all_eligible"
       ? dataset.profiles
-          .filter((p) => !(dataset.adminUserIds?.has(p.id) ?? false) && !(p as { is_official?: boolean }).is_official)
+          .filter(
+            (p) =>
+              !(dataset.adminUserIds?.has(p.id) ?? false) &&
+              !(p as { is_official?: boolean }).is_official &&
+              p.id !== "00000000-0000-4000-8000-000000000001",
+          )
           .map((p) => ({
             userId: p.id,
             handle: p.handle ?? "unknown",
@@ -1572,7 +1651,7 @@ export async function previewCampaignAudienceServer(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (supabaseAdmin as any)
       .from("admin_campaign_deliveries")
-      .select("user_id,idempotency_key,created_at,status")
+      .select("campaign_id,user_id,channel,idempotency_key,created_at,status")
       .order("created_at", { ascending: false })
       .limit(10000),
     supabaseAdmin
@@ -1636,9 +1715,21 @@ export async function previewCampaignAudienceServer(
   const existingKeys = new Set<string>(
     (delivRes.data ?? []).map((d: AdminCampaignDeliveryRow) => d.idempotency_key).filter(Boolean),
   );
+  const processedCampaignUsers = new Set<string>();
   const lastByUser = new Map<string, number>();
-  for (const d of (delivRes.data ?? []) as AdminCampaignDeliveryRow[]) {
-    if (!d.user_id || d.status === "skipped" || d.status === "cancelled") continue;
+  for (const d of (delivRes.data ?? []) as Array<
+    AdminCampaignDeliveryRow & { campaign_id?: string | null; channel?: string }
+  >) {
+    if (!d.user_id) continue;
+    if (input.campaignId && d.campaign_id === input.campaignId) {
+      processedCampaignUsers.add(d.user_id);
+      continue;
+    }
+    if (input.channel === "official_dm") {
+      if (d.channel !== "official_dm" || d.status !== "sent") continue;
+    } else if (d.status === "skipped" || d.status === "cancelled") {
+      continue;
+    }
     const ms = Date.parse(d.created_at);
     if (Number.isFinite(ms) && (!lastByUser.has(d.user_id) || ms > lastByUser.get(d.user_id)!)) {
       lastByUser.set(d.user_id, ms);
@@ -1650,13 +1741,22 @@ export async function previewCampaignAudienceServer(
   const skipReasons: Record<string, number> = {};
   let eligibleCount = 0;
   let skippedCount = 0;
+  let alreadyDeliveredCount = 0;
 
   const sample: Array<{ userId: string; handle: string; eligible: boolean; skipReason: string | null }> = [];
+  const eligibleUserIds: string[] = [];
 
   for (const m of members) {
     const p = profileMap.get(m.userId);
     const notifEnabled = Boolean(p?.subscription_notifications || p?.auto_scan_reminders || p?.community_outcome_reminders);
-    const idempotencyKey = `${input.campaignId ?? "preview"}:${m.userId}:${windowKey}`;
+    const idempotencyKey =
+      input.channel === "official_dm" && input.campaignId
+        ? `official:${input.campaignId}:${m.userId}`
+        : `${input.campaignId ?? "preview"}:${m.userId}:${windowKey}`;
+    if (processedCampaignUsers.has(m.userId)) {
+      existingKeys.add(idempotencyKey);
+      alreadyDeliveredCount += 1;
+    }
     const res = checkDeliveryEligibility({
       isTransactional: input.isTransactional,
       isAdmin: dataset.adminUserIds?.has(m.userId) ?? false,
@@ -1674,7 +1774,7 @@ export async function previewCampaignAudienceServer(
       frequencyCapHours: input.frequencyCapHours,
       quietHoursStart: input.quietHoursStart,
       quietHoursEnd: input.quietHoursEnd,
-      userLocalHour: new Date(nowMs).getUTCHours(),
+      userLocalHour: getLocalHourForTimezone(nowMs, (p as { timezone?: string | null } | undefined)?.timezone),
       existingIdempotencyKeys: existingKeys,
       idempotencyKey,
       nowMs,
@@ -1682,6 +1782,7 @@ export async function previewCampaignAudienceServer(
 
     if (res.eligible) {
       eligibleCount += 1;
+      eligibleUserIds.push(m.userId);
     } else {
       skippedCount += 1;
       const reason = res.skipReason ?? "unknown";
@@ -1702,9 +1803,44 @@ export async function previewCampaignAudienceServer(
     totalMatched: members.length,
     eligibleCount,
     skippedCount,
+    alreadyDeliveredCount,
     skipReasons,
     sample,
+    eligibleUserIds,
   };
+}
+
+export async function previewCampaignAudienceServer(
+  actorUserId: string,
+  input: {
+    campaignId?: string;
+    segmentKey: CampaignAudienceKey;
+    channel: CampaignChannel;
+    isTransactional: boolean;
+    frequencyCapHours: number;
+    quietHoursStart: number;
+    quietHoursEnd: number;
+  },
+  stepUp?: StepUpContext,
+): Promise<{
+  totalMatched: number;
+  eligibleCount: number;
+  skippedCount: number;
+  alreadyDeliveredCount: number;
+  skipReasons: Record<string, number>;
+  sample: Array<{ userId: string; handle: string; eligible: boolean; skipReason: string | null }>;
+}> {
+  await requireAdminStepUp({
+    actorUserId,
+    authSessionId: stepUp?.authSessionId,
+    stepUpToken: stepUp?.stepUpToken,
+    action: "campaigns.preview_audience",
+    resourceType: "admin_campaigns",
+    resourceId: input.campaignId ?? null,
+  });
+
+  const { eligibleUserIds: _omit, ...summary } = await evaluateCampaignAudienceServer(input);
+  return summary;
 }
 
 export async function simulateTestDeliveryServer(

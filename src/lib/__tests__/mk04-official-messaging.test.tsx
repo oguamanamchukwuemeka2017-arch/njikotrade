@@ -22,12 +22,17 @@ import { DmThreadView } from "@/components/DmThreadView";
 import { DmPrivacySettingsCard } from "@/components/DmPrivacySettingsCard";
 import { OFFICIAL_NJIKOTRADE_USER_ID } from "@/lib/dm";
 import {
+  INITIAL_LIVE_BATCH_LIMIT,
   OFFICIAL_BROADCAST_CONFIRMATION_PHRASE,
   dispatchOfficialAnnouncementWithDeps,
   isOfficialLiveBroadcastEnabled,
   type OfficialDispatchDeps,
 } from "@/lib/official-messaging.server";
-import { checkDeliveryEligibility, type AdminCampaignRow } from "@/lib/admin-retention.server";
+import {
+  assertNotReactivationTransactional,
+  checkDeliveryEligibility,
+  type AdminCampaignRow,
+} from "@/lib/admin-retention.server";
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children, to, ...rest }: any) => (
@@ -202,6 +207,7 @@ describe("MK-04: Official NjikoTrade Messaging, Verification Badge, Deduplicatio
       "../../../drizzle/migrations/0036_dm_restricted_pilot.sql",
       "../../../drizzle/migrations/0039_dm_default_everyone_requests.sql",
       "../../../drizzle/migrations/0040_mk04_official_messaging.sql",
+      "../../../drizzle/migrations/0041_mk04_controlled_broadcast_activation.sql",
     ]) {
       await db.exec(readFileSync(new URL(mig, import.meta.url), "utf8"));
     }
@@ -663,5 +669,160 @@ describe("MK-04: Official NjikoTrade Messaging, Verification Badge, Deduplicatio
       />,
     );
     expect(privHtml).toContain("Mute promotional NjikoTrade Official updates");
+  });
+
+  it("enforces immutable test_mode, reactivation classification, emergency kill switch, and 25-customer initial batch cap", async () => {
+    // 1. DB triggers & constraints: test campaign cannot flip to live; reactivation cannot be transactional
+    await expect(
+      db.query(`UPDATE public.admin_campaigns SET test_mode = false WHERE id = $1::uuid`, [promoCampId]),
+    ).rejects.toThrow(/test_campaign_cannot_become_live/);
+
+    await expect(
+      db.query(
+        `INSERT INTO public.admin_campaigns (kind, template_key, name, channel, segment_key, body, is_transactional, test_mode)
+         VALUES ('reactivation', 'welcome_back', 'Bad Classif', 'official_dm', 'inactive_14d', 'Hi', true, false)`,
+      ),
+    ).rejects.toThrow(/admin_campaigns_reactivation_not_transactional/);
+
+    // 2. Application classification guard covers reactivation segments/kinds/templates
+    expect(() =>
+      assertNotReactivationTransactional({
+        kind: "reactivation",
+        segmentKey: "inactive_14d",
+        templateKey: "welcome_back",
+        isTransactional: true,
+      }),
+    ).toThrow(/Customer reactivation messages cannot be classified as essential transactional/);
+    expect(() =>
+      assertNotReactivationTransactional({
+        kind: "engagement",
+        segmentKey: "never_scanned",
+        templateKey: "custom",
+        isTransactional: true,
+      }),
+    ).toThrow(/Customer reactivation messages cannot be classified as essential transactional/);
+
+    // 3. DB Emergency Kill Switch blocks live campaign delivery atomically
+    const liveCampId = "9a9a9a9a-9a9a-4a9a-8a9a-9a9a9a9a9a9a";
+    await db.query(
+      `INSERT INTO public.admin_campaigns (id, kind, template_key, name, channel, segment_key, body, is_transactional, test_mode)
+       VALUES ($1::uuid, 'reactivation', 'welcome_back', 'Live Promo Batch', 'official_dm', 'inactive_14d', 'Controlled live update.', false, false)`,
+      [liveCampId],
+    );
+
+    const pauseRes = await db.query<{ admin_set_official_broadcasts_enabled: { official_broadcasts_enabled: boolean } }>(
+      `SELECT public.admin_set_official_broadcasts_enabled($1::uuid, false, 'Emergency pause verification')`,
+      [adminUser],
+    );
+    expect(pauseRes.rows[0].admin_set_official_broadcasts_enabled.official_broadcasts_enabled).toBe(false);
+
+    await expect(
+      db.query(
+        `SELECT public.admin_deliver_official_message($1::uuid, $2::uuid, 'Hello', 'promotional', 'official:live:1')`,
+        [liveCampId, custA],
+      ),
+    ).rejects.toThrow(/official_broadcasts_kill_switch_active/);
+
+    // Resuming kill switch restores delivery
+    await db.query(`SELECT public.admin_set_official_broadcasts_enabled($1::uuid, true, NULL)`, [adminUser]);
+    const liveDeliv = await db.query<{ admin_deliver_official_message: { status: string } }>(
+      `SELECT public.admin_deliver_official_message($1::uuid, $2::uuid, 'Controlled live update.', 'promotional', 'official:live:1')`,
+      [liveCampId, custA],
+    );
+    expect(liveDeliv.rows[0].admin_deliver_official_message.status).toBe("sent");
+
+    // 4. Server live batch cap (max 25 initial, expandable after stats review; test_mode rejected; kill switch respected)
+    const testCampaign: AdminCampaignRow = {
+      id: promoCampId,
+      kind: "reactivation",
+      template_key: "welcome_back",
+      name: "Test",
+      channel: "official_dm",
+      segment_key: "inactive_14d",
+      subject: "Subj",
+      body: "Body",
+      status: "draft",
+      is_transactional: false,
+      test_mode: true,
+      scheduled_for: null,
+      frequency_cap_hours: 72,
+      quiet_hours_start: 22,
+      quiet_hours_end: 7,
+      estimated_audience: 1,
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    };
+    const liveCampaign: AdminCampaignRow = { ...testCampaign, id: liveCampId, test_mode: false };
+
+    let killOpen = false;
+    let priorSent = 0;
+    const deliveredBatch: string[] = [];
+    const liveDeps: OfficialDispatchDeps = {
+      requireStepUp: vi.fn(async () => ({ verified: true })),
+      audit: vi.fn(async () => undefined),
+      loadCampaign: async (cid) => (cid === liveCampId ? liveCampaign : testCampaign),
+      loadAuthorizedTestIds: async () => new Set([adminUser]),
+      loadLiveEligibleRecipients: async (_c, batchSize) =>
+        Array.from({ length: batchSize }, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`),
+      isDbKillSwitchOpen: async () => killOpen,
+      loadPriorLiveSentCount: async () => priorSent,
+      deliverOfficialMessage: async (args) => {
+        deliveredBatch.push(args._recipient_id);
+        return { status: "sent" };
+      },
+      markCampaignConfirmed: vi.fn(async () => undefined),
+      isLiveEnabled: () => true,
+    };
+
+    // Kill switch blocks live even when env is enabled
+    await expect(
+      dispatchOfficialAnnouncementWithDeps(
+        adminUser,
+        { campaignId: liveCampId, mode: "live", batchSize: 25, confirmationPhrase: OFFICIAL_BROADCAST_CONFIRMATION_PHRASE },
+        { stepUpToken: "ok" },
+        liveDeps,
+      ),
+    ).rejects.toThrow(/paused by the emergency kill switch/);
+
+    killOpen = true;
+    // Test campaign cannot become live even when broadcasts are unlocked
+    await expect(
+      dispatchOfficialAnnouncementWithDeps(
+        adminUser,
+        { campaignId: promoCampId, mode: "live", batchSize: 25, confirmationPhrase: OFFICIAL_BROADCAST_CONFIRMATION_PHRASE },
+        { stepUpToken: "ok" },
+        liveDeps,
+      ),
+    ).rejects.toThrow(/Test-mode campaigns cannot be sent as live broadcasts/);
+
+    // Initial live batch > 25 rejected
+    await expect(
+      dispatchOfficialAnnouncementWithDeps(
+        adminUser,
+        { campaignId: liveCampId, mode: "live", batchSize: 50, confirmationPhrase: OFFICIAL_BROADCAST_CONFIRMATION_PHRASE },
+        { stepUpToken: "ok" },
+        liveDeps,
+      ),
+    ).rejects.toThrow(new RegExp(`capped at ${INITIAL_LIVE_BATCH_LIMIT} eligible customers`));
+
+    // Initial 25 batch succeeds
+    const initialRes = await dispatchOfficialAnnouncementWithDeps(
+      adminUser,
+      { campaignId: liveCampId, mode: "live", batchSize: 25, confirmationPhrase: OFFICIAL_BROADCAST_CONFIRMATION_PHRASE },
+      { stepUpToken: "ok" },
+      liveDeps,
+    );
+    expect(initialRes.sent).toBe(25);
+    expect(deliveredBatch).toHaveLength(25);
+
+    // After reviewing stats (priorSent > 0), batch expansion to 50 succeeds
+    priorSent = 25;
+    const nextRes = await dispatchOfficialAnnouncementWithDeps(
+      adminUser,
+      { campaignId: liveCampId, mode: "live", batchSize: 50, confirmationPhrase: OFFICIAL_BROADCAST_CONFIRMATION_PHRASE },
+      { stepUpToken: "ok" },
+      liveDeps,
+    );
+    expect(nextRes.sent).toBe(50);
   });
 });

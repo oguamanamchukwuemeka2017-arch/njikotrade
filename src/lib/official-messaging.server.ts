@@ -17,14 +17,21 @@ import {
   type AdminAuditOutcome,
 } from "@/lib/admin-security.server";
 import {
+  assertNotReactivationTransactional,
+  evaluateCampaignAudienceServer,
   validateCampaignCopy,
   type AdminCampaignRow,
+  type CampaignAudienceKey,
+  type CampaignKind,
   type StepUpContext,
 } from "@/lib/admin-retention.server";
 import { OFFICIAL_NJIKOTRADE_USER_ID, extractDmPreviewSnippet } from "@/lib/dm";
 
 export const OFFICIAL_BROADCAST_CONFIRMATION_PHRASE = "CONFIRM OFFICIAL BROADCAST";
 export const MAX_TEST_RECIPIENTS = 10;
+export const INITIAL_LIVE_BATCH_LIMIT = 25;
+export const DEFAULT_LIVE_BATCH_SIZE = 25;
+export const MAX_LIVE_BATCH_SIZE = 100;
 
 export function isOfficialLiveBroadcastEnabled(): boolean {
   return (
@@ -41,6 +48,9 @@ export type OfficialCampaignStats = {
   isTransactional: boolean;
   testMode: boolean;
   status: string;
+  frequencyCapHours: number;
+  quietHoursStart: number;
+  quietHoursEnd: number;
   sentCount: number;
   skippedCount: number;
   failedCount: number;
@@ -81,7 +91,9 @@ export type OfficialDispatchDeps = {
   }) => Promise<unknown>;
   loadCampaign: (campaignId: string) => Promise<AdminCampaignRow | null>;
   loadAuthorizedTestIds: (candidateIds: string[]) => Promise<Set<string>>;
-  loadLiveEligibleRecipients: (campaign: AdminCampaignRow) => Promise<string[]>;
+  loadLiveEligibleRecipients: (campaign: AdminCampaignRow, batchSize: number) => Promise<string[]>;
+  isDbKillSwitchOpen?: () => Promise<boolean>;
+  loadPriorLiveSentCount?: (campaignId: string) => Promise<number>;
   deliverOfficialMessage: (args: {
     _campaign_id: string;
     _recipient_id: string;
@@ -134,9 +146,37 @@ export async function createSupabaseOfficialDispatchDeps(): Promise<OfficialDisp
       }
       return allowed;
     },
-    async loadLiveEligibleRecipients(_campaign) {
-      // Live broadcast recipient resolution remains blocked behind OFFICIAL_BROADCASTS_ENABLED
-      return [];
+    async isDbKillSwitchOpen() {
+      const { data, error } = await admin
+        .from("dm_rate_limit_config")
+        .select("official_broadcasts_enabled")
+        .eq("id", true)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      return Boolean(data?.official_broadcasts_enabled);
+    },
+    async loadPriorLiveSentCount(campaignId) {
+      const { count, error } = await admin
+        .from("admin_campaign_deliveries")
+        .select("id", { count: "exact", head: true })
+        .eq("campaign_id", campaignId)
+        .eq("channel", "official_dm")
+        .eq("status", "sent");
+      if (error) throw new Error(error.message);
+      return Number(count ?? 0);
+    },
+    async loadLiveEligibleRecipients(campaign, batchSize) {
+      const safeLimit = Math.min(MAX_LIVE_BATCH_SIZE, Math.max(1, Math.trunc(batchSize || DEFAULT_LIVE_BATCH_SIZE)));
+      const evaluated = await evaluateCampaignAudienceServer({
+        campaignId: campaign.id,
+        segmentKey: campaign.segment_key,
+        channel: "official_dm",
+        isTransactional: Boolean(campaign.is_transactional),
+        frequencyCapHours: Number(campaign.frequency_cap_hours ?? 72),
+        quietHoursStart: Number(campaign.quiet_hours_start ?? 22),
+        quietHoursEnd: Number(campaign.quiet_hours_end ?? 7),
+      });
+      return evaluated.eligibleUserIds.slice(0, safeLimit);
     },
     async deliverOfficialMessage(args) {
       const { data, error } = await admin.rpc("admin_deliver_official_message", args);
@@ -167,6 +207,7 @@ export async function dispatchOfficialAnnouncementWithDeps(
     campaignId: string;
     mode: "live" | "test";
     recipientIds?: string[];
+    batchSize?: number;
     confirmationPhrase: string;
   },
   stepUp: StepUpContext | undefined,
@@ -209,20 +250,42 @@ export async function dispatchOfficialAnnouncementWithDeps(
   if (!copyCheck.ok) {
     throw new Error(`Campaign copy policy violation: ${copyCheck.violations.join(" ")}`);
   }
+  assertNotReactivationTransactional({
+    kind: campaign.kind,
+    segmentKey: campaign.segment_key,
+    templateKey: campaign.template_key,
+    isTransactional: Boolean(campaign.is_transactional),
+  });
 
   const liveEnabled = deps.isLiveEnabled ? deps.isLiveEnabled() : isOfficialLiveBroadcastEnabled();
+  const dbKillSwitchOpen = deps.isDbKillSwitchOpen ? await deps.isDbKillSwitchOpen() : true;
   if (input.mode === "live") {
-    if (!liveEnabled || campaign.test_mode) {
+    if (!liveEnabled || !dbKillSwitchOpen) {
       await deps.audit({
         adminUserId: actorUserId,
         action: "official_messaging.dispatch_live_blocked",
         resourceType: "admin_campaigns",
         resourceId: campaign.id,
         outcome: "denied",
-        metadata: { liveEnabled, testMode: campaign.test_mode },
+        metadata: { liveEnabled, dbKillSwitchOpen, testMode: campaign.test_mode },
       });
       throw new Error(
-        "Live customer-wide official broadcasts are disabled until final owner approval.",
+        !dbKillSwitchOpen
+          ? "Live official broadcasts are paused by the emergency kill switch."
+          : "Live customer-wide official broadcasts are disabled until final owner approval.",
+      );
+    }
+    if (campaign.test_mode) {
+      await deps.audit({
+        adminUserId: actorUserId,
+        action: "official_messaging.dispatch_live_blocked",
+        resourceType: "admin_campaigns",
+        resourceId: campaign.id,
+        outcome: "denied",
+        metadata: { reason: "test_mode_immutable", testMode: true },
+      });
+      throw new Error(
+        "Test-mode campaigns cannot be sent as live broadcasts. Create a dedicated live campaign instead.",
       );
     }
   }
@@ -252,7 +315,24 @@ export async function dispatchOfficialAnnouncementWithDeps(
     }
     targets = requested;
   } else {
-    targets = await deps.loadLiveEligibleRecipients(campaign);
+    const requestedBatchSize = Math.min(
+      MAX_LIVE_BATCH_SIZE,
+      Math.max(1, Math.trunc(input.batchSize ?? DEFAULT_LIVE_BATCH_SIZE)),
+    );
+    const priorSentCount = deps.loadPriorLiveSentCount
+      ? await deps.loadPriorLiveSentCount(campaign.id)
+      : 0;
+    if (priorSentCount === 0 && requestedBatchSize > INITIAL_LIVE_BATCH_LIMIT) {
+      throw new Error(
+        `Initial live batch is capped at ${INITIAL_LIVE_BATCH_LIMIT} eligible customers. Send and review delivery, read, and reply statistics before expanding.`,
+      );
+    }
+    targets = await deps.loadLiveEligibleRecipients(campaign, requestedBatchSize);
+    if (targets.length === 0) {
+      throw new Error(
+        "No remaining eligible customers match this campaign (check dry-run audience preview or skip reasons).",
+      );
+    }
   }
 
   const category: "service" | "promotional" = campaign.is_transactional ? "service" : "promotional";
@@ -296,6 +376,7 @@ export async function dispatchOfficialAnnouncementServer(
     campaignId: string;
     mode: "live" | "test";
     recipientIds?: string[];
+    batchSize?: number;
     confirmationPhrase: string;
   },
   stepUp?: StepUpContext,
@@ -308,12 +389,171 @@ export async function dispatchOfficialAnnouncementServer(
   );
 }
 
+export async function createLiveOfficialCampaignServer(
+  actorUserId: string,
+  input: {
+    kind: CampaignKind;
+    templateKey: string;
+    name: string;
+    segmentKey: CampaignAudienceKey;
+    subject?: string | null;
+    body: string;
+    isTransactional: boolean;
+    frequencyCapHours: number;
+    quietHoursStart: number;
+    quietHoursEnd: number;
+  },
+  stepUp?: StepUpContext,
+): Promise<AdminCampaignRow> {
+  await requireAdminStepUp({
+    actorUserId,
+    authSessionId: stepUp?.authSessionId,
+    stepUpToken: stepUp?.stepUpToken,
+    action: "official_messaging.live_campaign.create",
+    resourceType: "admin_campaigns",
+  });
+
+  const deps = await createSupabaseOfficialDispatchDeps();
+  const liveEnabled = isOfficialLiveBroadcastEnabled();
+  const dbKillSwitchOpen = deps.isDbKillSwitchOpen ? await deps.isDbKillSwitchOpen() : false;
+  if (!liveEnabled || !dbKillSwitchOpen) {
+    throw new Error(
+      !dbKillSwitchOpen
+        ? "Live official broadcasts are currently paused by the emergency kill switch."
+        : "Live official broadcasts are disabled on this server.",
+    );
+  }
+
+  const copyCheck = validateCampaignCopy(input.subject, input.body);
+  if (!copyCheck.ok) {
+    throw new Error(`Campaign copy policy violation: ${copyCheck.violations.join(" ")}`);
+  }
+  assertNotReactivationTransactional({
+    kind: input.kind,
+    segmentKey: input.segmentKey,
+    templateKey: input.templateKey,
+    isTransactional: input.isTransactional,
+  });
+
+  const preview = await evaluateCampaignAudienceServer({
+    segmentKey: input.segmentKey,
+    channel: "official_dm",
+    isTransactional: input.isTransactional,
+    frequencyCapHours: input.frequencyCapHours,
+    quietHoursStart: input.quietHoursStart,
+    quietHoursEnd: input.quietHoursEnd,
+  });
+
+  const nowIso = new Date().toISOString();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const admin = supabaseAdmin as any;
+  const res = await admin
+    .from("admin_campaigns")
+    .insert({
+      kind: input.kind,
+      template_key: input.templateKey,
+      name: input.name.trim(),
+      channel: "official_dm",
+      segment_key: input.segmentKey,
+      subject: input.subject?.trim() || null,
+      body: input.body.trim(),
+      status: "draft",
+      is_transactional: input.isTransactional,
+      test_mode: false,
+      scheduled_for: null,
+      frequency_cap_hours: input.frequencyCapHours,
+      quiet_hours_start: input.quietHoursStart,
+      quiet_hours_end: input.quietHoursEnd,
+      estimated_audience: preview.eligibleCount,
+      approval_status: "approved",
+      approved_by: actorUserId,
+      approved_at: nowIso,
+      batch_size: INITIAL_LIVE_BATCH_LIMIT,
+      created_by: actorUserId,
+      updated_by: actorUserId,
+      updated_at: nowIso,
+    })
+    .select("*")
+    .single();
+  if (res.error) throw new Error(res.error.message);
+
+  await recordAdminAuditServer({
+    adminUserId: actorUserId,
+    action: "official_messaging.live_campaign.create",
+    resourceType: "admin_campaigns",
+    resourceId: res.data.id,
+    outcome: "success",
+    metadata: {
+      kind: input.kind,
+      segmentKey: input.segmentKey,
+      isTransactional: input.isTransactional,
+      eligiblePreviewCount: preview.eligibleCount,
+      initialBatchSize: INITIAL_LIVE_BATCH_LIMIT,
+    },
+  });
+
+  return res.data as AdminCampaignRow;
+}
+
+export async function setOfficialBroadcastKillSwitchServer(
+  actorUserId: string,
+  input: { enabled: boolean; reason?: string },
+  stepUp?: StepUpContext,
+): Promise<{
+  officialBroadcastsEnabled: boolean;
+  reason: string | null;
+  updatedAt: string | null;
+}> {
+  await requireAdminStepUp({
+    actorUserId,
+    authSessionId: stepUp?.authSessionId,
+    stepUpToken: stepUp?.stepUpToken,
+    action: input.enabled
+      ? "official_messaging.kill_switch.resume"
+      : "official_messaging.kill_switch.pause",
+    resourceType: "dm_rate_limit_config",
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { data, error } = await (supabaseAdmin as any).rpc("admin_set_official_broadcasts_enabled", {
+    _admin_id: actorUserId,
+    _enabled: input.enabled,
+    _reason: input.reason ?? null,
+  });
+  if (error) throw new Error(error.message);
+
+  await recordAdminAuditServer({
+    adminUserId: actorUserId,
+    action: input.enabled
+      ? "official_messaging.kill_switch.resume"
+      : "official_messaging.kill_switch.pause",
+    resourceType: "dm_rate_limit_config",
+    outcome: "success",
+    metadata: { enabled: input.enabled, reason: input.reason ?? null },
+  });
+
+  const payload = (data ?? {}) as {
+    official_broadcasts_enabled?: boolean;
+    reason?: string | null;
+    updated_at?: string | null;
+  };
+  return {
+    officialBroadcastsEnabled: Boolean(payload.official_broadcasts_enabled ?? input.enabled),
+    reason: payload.reason ?? null,
+    updatedAt: payload.updated_at ?? null,
+  };
+}
+
 export async function getOfficialInboxOverviewServer(
   actorUserId: string,
   opts?: { limit?: number },
   stepUp?: StepUpContext,
 ): Promise<{
+  liveEnvEnabled: boolean;
+  dbBroadcastsEnabled: boolean;
   liveBroadcastsEnabled: boolean;
+  killSwitchReason: string | null;
+  killSwitchUpdatedAt: string | null;
   officialAccount: {
     id: string;
     handle: string;
@@ -336,10 +576,10 @@ export async function getOfficialInboxOverviewServer(
   const admin = supabaseAdmin as any;
   const limit = Math.min(100, Math.max(10, opts?.limit ?? 40));
 
-  const [campRes, delivRes, threadsRes, officialProfRes] = await Promise.all([
+  const [campRes, delivRes, threadsRes, officialProfRes, cfgRes] = await Promise.all([
     admin
       .from("admin_campaigns")
-      .select("id,name,channel,segment_key,is_transactional,test_mode,status,created_at")
+      .select("id,name,channel,segment_key,is_transactional,test_mode,status,frequency_cap_hours,quiet_hours_start,quiet_hours_end,created_at")
       .eq("channel", "official_dm")
       .order("created_at", { ascending: false })
       .limit(50),
@@ -363,11 +603,17 @@ export async function getOfficialInboxOverviewServer(
       .select("id,handle,display_name,avatar_url,is_official")
       .eq("id", OFFICIAL_NJIKOTRADE_USER_ID)
       .maybeSingle(),
+    admin
+      .from("dm_rate_limit_config")
+      .select("official_broadcasts_enabled,official_broadcasts_paused_reason,official_broadcasts_updated_at")
+      .eq("id", true)
+      .maybeSingle(),
   ]);
 
   if (campRes.error) throw new Error(campRes.error.message);
   if (delivRes.error) throw new Error(delivRes.error.message);
   if (threadsRes.error) throw new Error(threadsRes.error.message);
+  if (cfgRes.error) throw new Error(cfgRes.error.message);
 
   const statsMap = new Map<
     string,
@@ -404,6 +650,9 @@ export async function getOfficialInboxOverviewServer(
       is_transactional: boolean;
       test_mode: boolean;
       status: string;
+      frequency_cap_hours: number;
+      quiet_hours_start: number;
+      quiet_hours_end: number;
       created_at: string;
     }) => {
       const s = statsMap.get(c.id) ?? { sent: 0, skipped: 0, failed: 0, read: 0, reply: 0 };
@@ -415,6 +664,9 @@ export async function getOfficialInboxOverviewServer(
         isTransactional: Boolean(c.is_transactional),
         testMode: Boolean(c.test_mode),
         status: c.status,
+        frequencyCapHours: Number(c.frequency_cap_hours ?? 72),
+        quietHoursStart: Number(c.quiet_hours_start ?? 22),
+        quietHoursEnd: Number(c.quiet_hours_end ?? 7),
         sentCount: s.sent,
         skippedCount: s.skipped,
         failedCount: s.failed,
@@ -514,8 +766,15 @@ export async function getOfficialInboxOverviewServer(
     is_official?: boolean;
   } | null;
 
+  const liveEnvEnabled = isOfficialLiveBroadcastEnabled();
+  const dbBroadcastsEnabled = Boolean(cfgRes.data?.official_broadcasts_enabled ?? false);
+
   return {
-    liveBroadcastsEnabled: isOfficialLiveBroadcastEnabled(),
+    liveEnvEnabled,
+    dbBroadcastsEnabled,
+    liveBroadcastsEnabled: liveEnvEnabled && dbBroadcastsEnabled,
+    killSwitchReason: (cfgRes.data?.official_broadcasts_paused_reason as string | null) ?? null,
+    killSwitchUpdatedAt: (cfgRes.data?.official_broadcasts_updated_at as string | null) ?? null,
     officialAccount: {
       id: officialProf?.id ?? OFFICIAL_NJIKOTRADE_USER_ID,
       handle: officialProf?.handle ?? "njikotrade_official",

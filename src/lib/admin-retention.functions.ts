@@ -321,7 +321,26 @@ const OfficialDispatchSchema = StepUpInputSchema.extend({
   campaignId: z.string().uuid(),
   mode: z.enum(["live", "test"]),
   recipientIds: z.array(z.string().uuid()).max(10).optional(),
+  batchSize: z.number().int().min(1).max(100).optional(),
   confirmationPhrase: z.string().min(1).max(100),
+});
+
+const CreateLiveOfficialCampaignSchema = StepUpInputSchema.extend({
+  kind: z.enum(["reactivation", "engagement"]),
+  templateKey: z.string().min(1).max(80),
+  name: z.string().min(2).max(120),
+  segmentKey: CampaignAudienceKeySchema,
+  subject: z.string().max(160).nullable().optional(),
+  body: z.string().min(1).max(1000),
+  isTransactional: z.boolean(),
+  frequencyCapHours: z.number().int().min(0).max(720),
+  quietHoursStart: z.number().int().min(0).max(23),
+  quietHoursEnd: z.number().int().min(0).max(23),
+});
+
+const SetOfficialKillSwitchSchema = StepUpInputSchema.extend({
+  enabled: z.boolean(),
+  reason: z.string().max(240).optional(),
 });
 
 const OfficialReplySchema = StepUpInputSchema.extend({
@@ -368,8 +387,33 @@ export const dispatchOfficialAnnouncementAdmin = createServerFn({ method: "POST"
         campaignId: data.campaignId,
         mode: data.mode,
         recipientIds: data.recipientIds,
+        batchSize: data.batchSize,
         confirmationPhrase: data.confirmationPhrase,
       },
+      { stepUpToken: data.stepUpToken, authSessionId: getAuthSessionId(context.claims) },
+    );
+  });
+
+export const createLiveOfficialCampaign = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => CreateLiveOfficialCampaignSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { createLiveOfficialCampaignServer } = await import("@/lib/official-messaging.server");
+    const { stepUpToken, ...payload } = data;
+    return createLiveOfficialCampaignServer(context.userId, payload, {
+      stepUpToken,
+      authSessionId: getAuthSessionId(context.claims),
+    });
+  });
+
+export const setOfficialBroadcastKillSwitch = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => SetOfficialKillSwitchSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { setOfficialBroadcastKillSwitchServer } = await import("@/lib/official-messaging.server");
+    return setOfficialBroadcastKillSwitchServer(
+      context.userId,
+      { enabled: data.enabled, reason: data.reason },
       { stepUpToken: data.stepUpToken, authSessionId: getAuthSessionId(context.claims) },
     );
   });

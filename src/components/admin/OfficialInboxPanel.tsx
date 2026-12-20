@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, MessageSquare, Send, ShieldAlert } from "lucide-react";
+import { Loader2, MessageSquare, PauseCircle, PlayCircle, RefreshCw, Send, ShieldAlert, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,10 +8,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { OfficialVerifiedBadge } from "@/components/OfficialVerifiedBadge";
 import { AdminQueryErrorBanner, AdminStatusBadge } from "@/components/admin/AdminUiShared";
 import {
+  cancelCampaignAdmin,
   dispatchOfficialAnnouncementAdmin,
   getOfficialInboxOverview,
   getOfficialThreadMessagesAdmin,
+  previewCampaignAudience,
   replyOfficialInboxThread,
+  setOfficialBroadcastKillSwitch,
+  type CampaignAudienceKey,
 } from "@/lib/admin-retention.functions";
 import { useAdminStepUp } from "@/lib/admin-stepup";
 
@@ -23,6 +27,9 @@ export function OfficialInboxPanel() {
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [dispatchCampaignId, setDispatchCampaignId] = useState<string | null>(null);
+  const [dispatchMode, setDispatchMode] = useState<"test" | "live">("test");
+  const [liveBatchSize, setLiveBatchSize] = useState<number>(25);
+  const [killReasonDraft, setKillReasonDraft] = useState("");
   const [testRecipientIdsText, setTestRecipientIdsText] = useState("");
   const [confirmationPhrase, setConfirmationPhrase] = useState("");
 
@@ -54,20 +61,26 @@ export function OfficialInboxPanel() {
   });
 
   const dispatchM = useMutation({
-    mutationFn: async (input: { campaignId: string; recipientIds: string[]; confirmationPhrase: string }) => {
+    mutationFn: async (input: {
+      campaignId: string;
+      mode: "test" | "live";
+      recipientIds?: string[];
+      batchSize?: number;
+      confirmationPhrase: string;
+    }) => {
       return dispatchOfficialAnnouncementAdmin({
         data: {
           stepUpToken: token ?? undefined,
           campaignId: input.campaignId,
-          mode: "test",
-          recipientIds: input.recipientIds,
+          mode: input.mode,
+          ...(input.mode === "test" ? { recipientIds: input.recipientIds ?? [] } : { batchSize: input.batchSize ?? 25 }),
           confirmationPhrase: input.confirmationPhrase,
         },
       });
     },
     onSuccess: (res) => {
       toast.success(
-        `Official test dispatch complete: ${res.sent} sent, ${res.skipped} skipped, ${res.duplicates} deduped`,
+        `Official ${res.mode} dispatch complete: ${res.sent} sent, ${res.skipped} skipped, ${res.duplicates} deduped`,
       );
       setDispatchCampaignId(null);
       setConfirmationPhrase("");
@@ -76,7 +89,77 @@ export function OfficialInboxPanel() {
     },
     onError: (e: unknown) => {
       if (handleStepUpError(e)) return;
-      toast.error(e instanceof Error ? e.message : "Failed to dispatch official test message");
+      toast.error(e instanceof Error ? e.message : "Failed to dispatch official announcement");
+    },
+  });
+
+  const killSwitchM = useMutation({
+    mutationFn: async (input: { enabled: boolean; reason?: string }) => {
+      return setOfficialBroadcastKillSwitch({
+        data: {
+          stepUpToken: token ?? undefined,
+          enabled: input.enabled,
+          reason: input.reason,
+        },
+      });
+    },
+    onSuccess: (res) => {
+      toast.success(
+        res.officialBroadcastsEnabled
+          ? "Live official broadcasts resumed"
+          : "Emergency kill switch activated — live official broadcasts paused",
+      );
+      setKillReasonDraft("");
+      qc.invalidateQueries({ queryKey: ["admin", "official-inbox"] });
+    },
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Failed to update broadcast kill switch");
+    },
+  });
+
+  const cancelLiveM = useMutation({
+    mutationFn: async (campaignId: string) => {
+      return cancelCampaignAdmin({
+        data: { stepUpToken: token ?? undefined, campaignId },
+      });
+    },
+    onSuccess: () => {
+      toast.success("Campaign stopped and marked cancelled");
+      setDispatchCampaignId(null);
+      qc.invalidateQueries({ queryKey: ["admin", "official-inbox"] });
+      qc.invalidateQueries({ queryKey: ["admin", "campaigns"] });
+    },
+    onError: (e: unknown) => {
+      if (handleStepUpError(e)) return;
+      toast.error(e instanceof Error ? e.message : "Failed to cancel campaign");
+    },
+  });
+
+  const selectedCampaign =
+    overviewQ.data?.campaignStats.find((c) => c.campaignId === dispatchCampaignId) ?? null;
+
+  const livePreviewQ = useQuery({
+    queryKey: ["admin", "official-live-preview", selectedCampaign?.campaignId, selectedCampaign?.sentCount, token],
+    enabled: Boolean(selectedCampaign && dispatchMode === "live" && !selectedCampaign.testMode),
+    queryFn: async () => {
+      try {
+        return await previewCampaignAudience({
+          data: {
+            stepUpToken: token ?? undefined,
+            campaignId: selectedCampaign!.campaignId,
+            segmentKey: selectedCampaign!.segmentKey as CampaignAudienceKey,
+            channel: "official_dm",
+            isTransactional: selectedCampaign!.isTransactional,
+            frequencyCapHours: selectedCampaign!.frequencyCapHours,
+            quietHoursStart: selectedCampaign!.quietHoursStart,
+            quietHoursEnd: selectedCampaign!.quietHoursEnd,
+          },
+        });
+      } catch (e) {
+        handleStepUpError(e);
+        throw e;
+      }
     },
   });
 
@@ -115,30 +198,81 @@ export function OfficialInboxPanel() {
         />
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5">
-        <div className="flex items-center gap-3">
-          <img
-            src={data?.officialAccount.avatarUrl || "/icon-192.png"}
-            alt=""
-            className="h-10 w-10 rounded-xl border border-amber-400/40 object-cover"
-          />
-          <div>
-            <div className="flex items-center gap-1.5 text-sm font-bold">
-              <span>{data?.officialAccount.displayName ?? "NjikoTrade Official"}</span>
-              <OfficialVerifiedBadge showLabel />
-            </div>
-            <div className="text-[11px] text-muted-foreground">
-              @{data?.officialAccount.handle ?? "njikotrade_official"} · Live all-customer broadcasts{" "}
-              <span className="font-mono font-semibold text-amber-300">
-                {data?.liveBroadcastsEnabled ? "ENABLED" : "LOCKED (Test/Admin Recipients Only)"}
-              </span>
+      <div className="space-y-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <img
+              src={data?.officialAccount.avatarUrl || "/icon-192.png"}
+              alt=""
+              className="h-10 w-10 rounded-xl border border-amber-400/40 object-cover"
+            />
+            <div>
+              <div className="flex items-center gap-1.5 text-sm font-bold">
+                <span>{data?.officialAccount.displayName ?? "NjikoTrade Official"}</span>
+                <OfficialVerifiedBadge showLabel />
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                @{data?.officialAccount.handle ?? "njikotrade_official"} · Live broadcasts{" "}
+                <span className="font-mono font-semibold text-amber-300">
+                  {data?.liveBroadcastsEnabled
+                    ? "ENABLED (Manual Batch-Gated)"
+                    : !data?.dbBroadcastsEnabled
+                      ? "PAUSED BY KILL SWITCH"
+                      : "LOCKED BY SERVER ENV"}
+                </span>
+              </div>
             </div>
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <AdminStatusBadge
+              status={data?.liveBroadcastsEnabled ? "success" : "warning"}
+              label={
+                data?.liveBroadcastsEnabled
+                  ? "Live Broadcasts Ready"
+                  : !data?.dbBroadcastsEnabled
+                    ? "Kill Switch Active"
+                    : "Live Broadcasts Locked"
+              }
+            />
+            {data?.liveEnvEnabled && (
+              data?.dbBroadcastsEnabled ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  disabled={killSwitchM.isPending}
+                  onClick={() =>
+                    killSwitchM.mutate({
+                      enabled: false,
+                      reason: killReasonDraft.trim() || "Emergency pause from Official Inbox",
+                    })
+                  }
+                  className="h-7 gap-1 text-[11px]"
+                >
+                  <PauseCircle className="h-3.5 w-3.5" />
+                  Emergency Pause
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={killSwitchM.isPending}
+                  onClick={() => killSwitchM.mutate({ enabled: true })}
+                  className="h-7 gap-1 text-[11px]"
+                >
+                  <PlayCircle className="h-3.5 w-3.5" />
+                  Resume Live Broadcasts
+                </Button>
+              )
+            )}
+          </div>
         </div>
-        <AdminStatusBadge
-          status={data?.liveBroadcastsEnabled ? "success" : "warning"}
-          label={data?.liveBroadcastsEnabled ? "Live Broadcasts Unlocked" : "Live Broadcasts Locked"}
-        />
+        {!data?.dbBroadcastsEnabled && data?.killSwitchReason && (
+          <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
+            Kill switch reason: {data.killSwitchReason}
+          </div>
+        )}
       </div>
 
       {/* Aggregate Official Broadcast Delivery, Read & Reply Stats */}
@@ -149,6 +283,7 @@ export function OfficialInboxPanel() {
             <thead className="border-b border-border/60 text-[11px] text-muted-foreground">
               <tr>
                 <th className="py-2 pr-3">Announcement</th>
+                <th className="py-2 pr-3">Mode</th>
                 <th className="py-2 pr-3">Type</th>
                 <th className="py-2 pr-3">Segment</th>
                 <th className="py-2 pr-3">Sent</th>
@@ -164,6 +299,12 @@ export function OfficialInboxPanel() {
                   <td className="py-2 pr-3 font-semibold">{c.name}</td>
                   <td className="py-2 pr-3">
                     <AdminStatusBadge
+                      status={c.testMode ? "neutral" : "warning"}
+                      label={c.testMode ? "Test Only" : "Live Batch"}
+                    />
+                  </td>
+                  <td className="py-2 pr-3">
+                    <AdminStatusBadge
                       status={c.isTransactional ? "info" : "neutral"}
                       label={c.isTransactional ? "Service Notice" : "Promotional"}
                     />
@@ -174,26 +315,62 @@ export function OfficialInboxPanel() {
                   <td className="py-2 pr-3 tabular-nums text-primary">{c.readCount}</td>
                   <td className="py-2 pr-3 tabular-nums text-amber-300">{c.replyCount}</td>
                   <td className="py-2 text-right">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={c.status === "cancelled"}
-                      onClick={() => {
-                        setDispatchCampaignId(c.campaignId);
-                        setConfirmationPhrase("");
-                      }}
-                      className="h-7 text-[11px]"
-                    >
-                      Send Test (PIN + Confirm)
-                    </Button>
+                    <div className="flex flex-wrap justify-end gap-1.5">
+                      {c.testMode ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={c.status === "cancelled"}
+                          onClick={() => {
+                            setDispatchCampaignId(c.campaignId);
+                            setDispatchMode("test");
+                            setConfirmationPhrase("");
+                          }}
+                          className="h-7 text-[11px]"
+                        >
+                          Send Test (PIN + Confirm)
+                        </Button>
+                      ) : (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={c.status === "cancelled"}
+                            onClick={() => {
+                              setDispatchCampaignId(c.campaignId);
+                              setDispatchMode("live");
+                              setLiveBatchSize(25);
+                              setConfirmationPhrase("");
+                            }}
+                            className="h-7 text-[11px]"
+                          >
+                            {c.sentCount === 0 ? "Preview & Send Initial 25" : "Review & Next Batch"}
+                          </Button>
+                          {c.status !== "cancelled" && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={cancelLiveM.isPending}
+                              onClick={() => cancelLiveM.mutate(c.campaignId)}
+                              className="h-7 gap-1 text-[11px] text-destructive"
+                            >
+                              <XCircle className="h-3 w-3" />
+                              Stop
+                            </Button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
               {(data?.campaignStats.length ?? 0) === 0 && (
                 <tr>
-                  <td colSpan={8} className="py-4 text-center text-muted-foreground">
-                    Save an official announcement using Channel: &quot;Official Messages Inbox&quot; in Templates &amp; Draft Builder first.
+                  <td colSpan={9} className="py-4 text-center text-muted-foreground">
+                    Create an official announcement using Channel: &quot;Official Messages Inbox&quot; in Templates &amp; Draft Builder first.
                   </td>
                 </tr>
               )}
@@ -201,14 +378,14 @@ export function OfficialInboxPanel() {
           </table>
         </div>
 
-        {dispatchCampaignId && (
+        {dispatchCampaignId && dispatchMode === "test" && (
           <div className="mt-3 space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
             <div className="flex items-center gap-1.5 font-bold text-amber-300">
               <ShieldAlert className="h-4 w-4 shrink-0" />
               Explicit Confirmation — Test / Admin / Synthetic Recipients Only
             </div>
             <p className="text-[11px] text-muted-foreground">
-              Enter comma-separated authorized admin or synthetic test UUIDs (max 10). Live customer broadcasts remain locked until final release approval.
+              Enter comma-separated authorized admin or synthetic test UUIDs (max 10). Test campaigns cannot become live broadcasts.
             </p>
             <Input
               value={testRecipientIdsText}
@@ -234,6 +411,7 @@ export function OfficialInboxPanel() {
                     .filter(Boolean);
                   dispatchM.mutate({
                     campaignId: dispatchCampaignId,
+                    mode: "test",
                     recipientIds: ids,
                     confirmationPhrase,
                   });
@@ -241,6 +419,130 @@ export function OfficialInboxPanel() {
                 className="h-8 text-xs"
               >
                 {dispatchM.isPending ? "Sending…" : "Confirm & Send Test"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setDispatchCampaignId(null)}
+                className="h-8 text-xs"
+              >
+                Close
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {selectedCampaign && dispatchMode === "live" && !selectedCampaign.testMode && (
+          <div className="mt-3 space-y-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-bold text-amber-300">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                Controlled Live In-App Broadcast — {selectedCampaign.name}
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => livePreviewQ.refetch()}
+                disabled={livePreviewQ.isFetching}
+                className="h-7 gap-1 text-[11px]"
+              >
+                <RefreshCw className={`h-3 w-3 ${livePreviewQ.isFetching ? "animate-spin" : ""}`} />
+                Refresh Eligible Preview
+              </Button>
+            </div>
+
+            <div className="grid gap-2 rounded-lg border border-border/60 bg-background/50 p-2.5 sm:grid-cols-4">
+              <div>
+                <div className="text-[10px] text-muted-foreground">Already Sent</div>
+                <div className="font-bold tabular-nums">{selectedCampaign.sentCount}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground">Read / Replies</div>
+                <div className="font-bold tabular-nums text-primary">
+                  {selectedCampaign.readCount} read · {selectedCampaign.replyCount} replies
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground">Remaining Eligible Now</div>
+                <div className="font-bold tabular-nums">
+                  {livePreviewQ.isLoading ? "Checking…" : (livePreviewQ.data?.eligibleCount ?? "—")}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground">Skipped / Excluded</div>
+                <div className="font-bold tabular-nums text-muted-foreground">
+                  {livePreviewQ.isLoading ? "—" : (livePreviewQ.data?.skippedCount ?? "—")}
+                </div>
+              </div>
+            </div>
+
+            {livePreviewQ.data && Object.keys(livePreviewQ.data.skipReasons).length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {Object.entries(livePreviewQ.data.skipReasons).map(([reason, cnt]) => (
+                  <AdminStatusBadge key={reason} status="warning" label={`${reason}: ${cnt}`} />
+                ))}
+              </div>
+            )}
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div>
+                <label className="text-[11px] font-semibold text-muted-foreground">
+                  {selectedCampaign.sentCount === 0
+                    ? "Initial Batch Size (Locked max 25)"
+                    : "Next Batch Size (After Stats Review)"}
+                </label>
+                <select
+                  value={selectedCampaign.sentCount === 0 ? Math.min(25, liveBatchSize) : liveBatchSize}
+                  onChange={(e) => setLiveBatchSize(Number(e.target.value) || 25)}
+                  className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                >
+                  <option value={25}>25 eligible customers</option>
+                  {selectedCampaign.sentCount > 0 && <option value={50}>50 eligible customers</option>}
+                  {selectedCampaign.sentCount > 0 && <option value={100}>100 eligible customers</option>}
+                </select>
+              </div>
+              <div>
+                <label className="text-[11px] font-semibold text-muted-foreground">
+                  Type Confirmation Phrase
+                </label>
+                <Input
+                  value={confirmationPhrase}
+                  onChange={(e) => setConfirmationPhrase(e.target.value)}
+                  placeholder={`Type ${CONFIRM_PHRASE}`}
+                  className="mt-1 h-8 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <p className="text-[11px] text-muted-foreground">
+              Respects blocks, muted channels, promotional opt-outs, frequency cap, quiet hours, and database deduplication. Sends in-app official messages only (no unconsented push or email).
+            </p>
+
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                disabled={
+                  dispatchM.isPending ||
+                  !data?.liveBroadcastsEnabled ||
+                  selectedCampaign.status === "cancelled" ||
+                  (livePreviewQ.data?.eligibleCount ?? 0) === 0
+                }
+                onClick={() =>
+                  dispatchM.mutate({
+                    campaignId: selectedCampaign.campaignId,
+                    mode: "live",
+                    batchSize: selectedCampaign.sentCount === 0 ? Math.min(25, liveBatchSize) : liveBatchSize,
+                    confirmationPhrase,
+                  })
+                }
+                className="h-8 text-xs"
+              >
+                {dispatchM.isPending
+                  ? "Dispatching Batch…"
+                  : `Confirm & Send Batch (${selectedCampaign.sentCount === 0 ? Math.min(25, liveBatchSize) : liveBatchSize})`}
               </Button>
               <Button
                 type="button"
