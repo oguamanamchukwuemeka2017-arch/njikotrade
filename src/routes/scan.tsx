@@ -100,7 +100,7 @@ import { DynamicScanFields } from "@/components/DynamicScanFields";
 import {
   TRADE_TYPE_COSTS,
   isActionableBias,
-  REVIEW_FEE_NOTE,
+  formatPartialWaitRefundBanner,
   MANAGEMENT_SCAN_FEE,
   BINARY_MAX_INVEST_PCT,
   BINARY_RISK_NOTE,
@@ -1946,7 +1946,7 @@ export function ScanResultView({
     typeof data?.entry === "number" &&
     typeof data?.stop_loss === "number" &&
     typeof data?.take_profit === "number";
-  const refunded = Number(data?.refunded_credits ?? 0);
+  const refundBanner = formatPartialWaitRefundBanner(data as any);
   const isWait = !isActionableBias(data?.trade_bias);
   const openPosAdvisory = !sample && isOpenPositionAdvisoryResult(data as any);
   const detectedPos =
@@ -2314,16 +2314,16 @@ export function ScanResultView({
         </div>
       )}
 
-      {refunded > 0 && (
-        (data as any)?.low_clarity_refund ? (
-        <div className="rounded-2xl border border-warning/40 bg-warning/10 p-3 text-xs font-semibold text-warning">
-          Your chart was unclear — {REVIEW_FEE_NOTE} Try uploading a cleaner screenshot.
+      {refundBanner.show && (
+        <div
+          className={
+            refundBanner.tone === "warning"
+              ? "rounded-2xl border border-warning/40 bg-warning/10 p-3 text-xs font-semibold text-warning"
+              : "rounded-2xl border border-primary/40 bg-primary/5 p-3 text-xs font-semibold text-primary"
+          }
+        >
+          {refundBanner.message}
         </div>
-        ) : (
-        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-3 text-xs font-semibold text-primary">
-          {REVIEW_FEE_NOTE}
-        </div>
-        )
       )}
 
       <FreeScanResultSection
@@ -3241,7 +3241,7 @@ function BinaryResultView({
     Math.max(0.5, Number(data?.binary_invest_pct) || 1),
   );
   const stake = balance && balance > 0 ? (balance * investPct) / 100 : null;
-  const refunded = Number(data?.refunded_credits ?? 0);
+  const binaryRefundBanner = formatPartialWaitRefundBanner(data as any);
   // Code-computed binary clock: next candle open after the scan, per-timeframe expiry.
   const clock = scannedAt
     ? binaryClock({ scannedAt, timeframe: data?.detected_timeframe ?? timeframe })
@@ -3303,11 +3303,9 @@ function BinaryResultView({
         </div>
       </div>
 
-      {refunded > 0 && (
+      {binaryRefundBanner.show && (
         <div className="rounded-2xl border border-warning/40 bg-warning/10 p-3 text-xs font-semibold text-warning">
-          {data?.low_clarity_refund
-            ? `Your chart was unclear — ${REVIEW_FEE_NOTE} Try uploading a cleaner screenshot.`
-            : `No directional edge on this chart. ${REVIEW_FEE_NOTE}`}
+          {binaryRefundBanner.message}
         </div>
       )}
 

@@ -52,9 +52,10 @@ describe("scan safety", () => {
     expect(out.consistency).toBeNull();
     expect(out.confidence.verdict).toBe("WAIT");
   });
-  it("does not refund safety downgrades", () => {
-    expect(safetyKeepsFullCharge(true, false)).toBe(true);
+  it("refunds safety downgrades without deliverable levels down to review fee", () => {
+    expect(safetyKeepsFullCharge(true, false)).toBe(false);
     expect(safetyKeepsFullCharge(false, false)).toBe(false);
+    expect(safetyKeepsFullCharge(false, true)).toBe(true);
   });
 
   it("classifies missing-prices-only holds separately to preserve safe Check Back schedules while keeping execution blocked", () => {

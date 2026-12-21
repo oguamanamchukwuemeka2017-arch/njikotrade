@@ -192,8 +192,42 @@ export function cleanSafetyDowngrade<T extends Record<string, any>>(
   return result as T;
 }
 
-export function safetyKeepsFullCharge(safetyDowngraded: boolean, deliverable: boolean): boolean {
-  return safetyDowngraded || deliverable;
+/**
+ * Full-fee retention requires a valid deliverable setup; safety-downgraded
+ * non-actionable WAIT results must fall back to the 15 CR review fee.
+ */
+export function safetyKeepsFullCharge(_safetyDowngraded: boolean, deliverable: boolean): boolean {
+  return Boolean(deliverable);
+}
+
+/**
+ * Returns true when execution has been explicitly blocked by safety, confirmation,
+ * invalidation, hard block, or open-position restrictions so stale/stray numeric
+ * levels on the JSON cannot falsely trigger full-fee billing.
+ */
+export function isExecutionExplicitlyBlockedForBilling(
+  parsed: Record<string, any> | null | undefined,
+  opts?: {
+    safetyDowngraded?: boolean;
+    blockedForConfirmation?: boolean;
+    openPositionAdvisory?: boolean;
+  },
+): boolean {
+  if (!parsed || typeof parsed !== "object") return true;
+  if (opts?.safetyDowngraded || opts?.blockedForConfirmation || opts?.openPositionAdvisory) {
+    return true;
+  }
+  if (parsed.execution_authorized === false) return true;
+  if (parsed.hard_block_triggered === true || parsed.invalidation_triggered === true) return true;
+  if (
+    parsed.execution_status === "existing_position_hold" ||
+    parsed.execution_status === "clarification_required" ||
+    parsed.execution_status === "reused_position_levels_blocked" ||
+    parsed.execution_status === "additional_entry_unverified_exposure"
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Exactly one repair; failed, malformed or unavailable repairs keep the original analysis. */

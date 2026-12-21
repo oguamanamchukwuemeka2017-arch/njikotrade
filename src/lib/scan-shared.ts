@@ -118,6 +118,75 @@ export const WAIT_REVIEW_FEE = 15;
 export const REVIEW_FEE_NOTE = `${WAIT_REVIEW_FEE} CR charged for analysis — remaining credits refunded.`;
 
 /**
+ * Formats an honest customer-facing banner for partial review-fee settlements,
+ * reflecting the exact restored credit count and any non-restorable subscription
+ * portion (daily cap or expired/rolled-over allowance).
+ */
+export function formatPartialWaitRefundBanner(data: Record<string, any> | null | undefined): {
+  show: boolean;
+  tone: "primary" | "warning";
+  message: string;
+} {
+  if (!data || typeof data !== "object") {
+    return { show: false, tone: "primary", message: "" };
+  }
+  const refunded = Math.max(0, Number(data.refunded_credits ?? 0) || 0);
+  const charged = Math.max(0, Number(data.charged_credits ?? WAIT_REVIEW_FEE) || 0);
+  const nonRestorable = Math.max(0, Number((data as any).refund_non_restorable_credits ?? 0) || 0);
+  const status = typeof (data as any).partial_refund_status === "string" ? (data as any).partial_refund_status : "";
+  const isLowClarity = Boolean((data as any).low_clarity_refund);
+  const isBinary = data.mode === "binary";
+
+  if (refunded <= 0 && nonRestorable <= 0) {
+    return { show: false, tone: "primary", message: "" };
+  }
+
+  const reasonSuffix =
+    status === "partial_sub_capped"
+      ? "your daily subscription allowance is already at its cap"
+      : "your subscription period expired or rolled over";
+
+  if (refunded <= 0 && nonRestorable > 0) {
+    return {
+      show: true,
+      tone: "warning",
+      message: `${WAIT_REVIEW_FEE} CR review fee applies, and ${nonRestorable} CR from the subscription portion could not be restored because ${reasonSuffix}.`,
+    };
+  }
+
+  if (nonRestorable > 0) {
+    return {
+      show: true,
+      tone: "warning",
+      message: `${refunded} CR refunded to your balance (${nonRestorable} CR from subscription could not be restored because ${reasonSuffix}; ${charged} CR net charged).`,
+    };
+  }
+
+  const prefix = isLowClarity
+    ? "Your chart was unclear — "
+    : isBinary
+      ? "No directional edge on this chart. "
+      : "";
+  const suffix = isLowClarity ? " Try uploading a cleaner screenshot." : "";
+  const walletPart = Number((data as any).partial_refund_wallet_credits ?? 0);
+  const subPart = Number((data as any).partial_refund_subscription_credits ?? 0);
+  const splitNote =
+    walletPart > 0 && subPart > 0
+      ? ` (${walletPart} CR wallet, ${subPart} CR subscription)`
+      : "";
+  const note =
+    charged === WAIT_REVIEW_FEE && !splitNote
+      ? `${WAIT_REVIEW_FEE} CR charged for analysis — ${refunded} CR refunded.`
+      : `${charged} CR charged for analysis — ${refunded} CR refunded${splitNote}.`;
+
+  return {
+    show: true,
+    tone: isLowClarity || isBinary ? "warning" : "primary",
+    message: `${prefix}${note}${suffix}`,
+  };
+}
+
+/**
  * Flat fee for a "I'm already in a trade" management check. Entry scans run the
  * full 5-gate engine (60–200 CR); a management check is a lighter pass on an
  * existing position, so it is priced as a flat 40 CR regardless of trade type.

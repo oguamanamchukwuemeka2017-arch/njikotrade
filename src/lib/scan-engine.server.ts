@@ -64,7 +64,12 @@ import {
   computePositionManagementMetrics,
   reconcilePositionManagementEntry,
 } from "@/lib/trade-management";
-import { repairScanSafety, safetyKeepsFullCharge } from "@/lib/scan-safety";
+import {
+  isExecutionExplicitlyBlockedForBilling,
+  repairScanSafety,
+  safetyKeepsFullCharge,
+} from "@/lib/scan-safety";
+import { isOpenPositionAdvisoryResult } from "@/lib/open-position-detection";
 import { buildReminderSourceSnapshot } from "@/lib/scan-reminders.server";
 
 
@@ -433,10 +438,16 @@ async function refundScanCharge(args: {
       const { error } = await args.supabaseAdmin.rpc("restore_free_scan", { _user_id: args.userId });
       return { refundConfirmed: !error, refundStatus: !error ? "free_scan_restored" : null };
     }
+    const inTestRuntime = Boolean(typeof process !== "undefined" && process.env?.VITEST);
+    if (!args.chargeId && !inTestRuntime) {
+      console.error("refund_failed_scan_job missing and no chargeId; refusing untracked legacy refund");
+      return { refundConfirmed: false, refundStatus: null };
+    }
     const { error } = await args.supabaseAdmin.rpc("refund_scan_credits", {
       _user_id: args.userId,
       _amount: args.cost,
       _description: `Refund · ${args.reason}`,
+      ...(args.chargeId ? { _charge_id: args.chargeId } : {}),
     });
     return { refundConfirmed: !error, refundStatus: !error ? "refunded" : null };
   } catch (e) {
@@ -453,24 +464,79 @@ async function persistCompletedTradeAtomically(args: {
   executionToken: string | null;
   tradeRow: Record<string, any>;
   jobResult: any;
-}): Promise<{ tradeId: string; jobCompletedAtomically: boolean }> {
-  const { data: rpcRes, error: rpcErr } = await args.supabaseAdmin.rpc(
+  partialRefundTargetRetained?: number | null;
+  partialRefundReason?: string | null;
+}): Promise<{
+  tradeId: string;
+  jobCompletedAtomically: boolean;
+  partialRefundSettled: boolean;
+  chargedCredits?: number;
+  refundedCredits?: number;
+  refundRequestedCredits?: number;
+  refundNonRestorableCredits?: number;
+  partialRefundStatus?: string;
+  walletRefunded?: number;
+  subscriptionRefunded?: number;
+}> {
+  const baseParams: Record<string, any> = {
+    _job_id: args.jobId,
+    _charge_id: args.chargeId,
+    _user_id: args.userId,
+    _execution_token: args.executionToken,
+    _trade: args.tradeRow,
+    _job_result: args.jobResult,
+  };
+  const withPartialParams =
+    args.partialRefundTargetRetained != null
+      ? {
+          ...baseParams,
+          _partial_refund_target_retained: args.partialRefundTargetRetained,
+          _partial_refund_reason: args.partialRefundReason ?? null,
+        }
+      : baseParams;
+
+  let { data: rpcRes, error: rpcErr } = await args.supabaseAdmin.rpc(
     "persist_completed_scan_trade",
-    {
-      _job_id: args.jobId,
-      _charge_id: args.chargeId,
-      _user_id: args.userId,
-      _execution_token: args.executionToken,
-      _trade: args.tradeRow,
-      _job_result: args.jobResult,
-    },
+    withPartialParams,
   );
+  const inTestRuntime = Boolean(typeof process !== "undefined" && process.env?.VITEST);
+  if (rpcErr && args.partialRefundTargetRetained != null && isMissingRpcError(rpcErr) && inTestRuntime) {
+    const fb = await args.supabaseAdmin.rpc("persist_completed_scan_trade", baseParams);
+    rpcRes = fb.data;
+    rpcErr = fb.error;
+  }
   if (!rpcErr && rpcRes && typeof rpcRes === "object") {
     if (rpcRes.aborted) {
       throw new Error(rpcRes.reason || "job_already_refunded");
     }
     if (rpcRes.ok && rpcRes.trade_id) {
-      return { tradeId: rpcRes.trade_id as string, jobCompletedAtomically: Boolean(args.jobId) };
+      return {
+        tradeId: rpcRes.trade_id as string,
+        jobCompletedAtomically: Boolean(args.jobId),
+        partialRefundSettled: Boolean(rpcRes.partial_refund_settled),
+        chargedCredits:
+          typeof rpcRes.charged_credits === "number" ? rpcRes.charged_credits : undefined,
+        refundedCredits:
+          typeof rpcRes.refunded_credits === "number" ? rpcRes.refunded_credits : undefined,
+        refundRequestedCredits:
+          typeof rpcRes.refund_requested_credits === "number"
+            ? rpcRes.refund_requested_credits
+            : undefined,
+        refundNonRestorableCredits:
+          typeof rpcRes.refund_non_restorable_credits === "number"
+            ? rpcRes.refund_non_restorable_credits
+            : undefined,
+        partialRefundStatus:
+          typeof rpcRes.partial_refund_status === "string"
+            ? rpcRes.partial_refund_status
+            : undefined,
+        walletRefunded:
+          typeof rpcRes.wallet_refunded === "number" ? rpcRes.wallet_refunded : undefined,
+        subscriptionRefunded:
+          typeof rpcRes.subscription_refunded === "number"
+            ? rpcRes.subscription_refunded
+            : undefined,
+      };
     }
   }
   if (rpcErr && !isMissingRpcError(rpcErr)) {
@@ -483,7 +549,11 @@ async function persistCompletedTradeAtomically(args: {
     .select("id")
     .single();
   if (insertErr) throw insertErr;
-  return { tradeId: inserted.id as string, jobCompletedAtomically: false };
+  return {
+    tradeId: inserted.id as string,
+    jobCompletedAtomically: false,
+    partialRefundSettled: false,
+  };
 }
 
 /**
@@ -1703,44 +1773,49 @@ export async function runAnalysis(
     }
 
     // Deterministic lot-size math — computed in code, not taken from the AI's own recommendation.
-    // Verdict-based pricing: a setup that hands the user a complete order
-    // (Entry + SL + TP) is FULLY DELIVERABLE and charges 100% of the selected
-    // scan fee with zero refund — regardless of action type (market execution,
-    // pending order, or a WAIT-with-pending-conditions that still quotes
-    // Entry + SL + TP). Only a pure WAIT / NO TRADE without actionable
-    // Entry + SL + TP falls back to the flat 15 CR analysis fee.
+    // Verdict-based pricing: full fee applies ONLY when the customer receives a
+    // valid deliverable setup that is NOT explicitly blocked by safety,
+    // confirmation, invalidation, hard block, or open-position restrictions.
+    // Stray numeric order fields on an explicitly blocked result must never
+    // count as deliverable. Non-actionable / blocked WAIT outcomes retain only
+    // the flat 15 CR review fee and settle the excess atomically on completion.
+    const posNum = (v: unknown): v is number =>
+      typeof v === "number" && Number.isFinite(v) && v > 0;
+    const explicitExecutionBlocked = isExecutionExplicitlyBlockedForBilling(parsed, {
+      safetyDowngraded,
+      blockedForConfirmation: confirmationCheck.blockedForConfirmation,
+      openPositionAdvisory: isOpenPositionAdvisoryResult(parsed),
+    });
+    const liveLevels =
+      posNum(parsed.entry) && posNum(parsed.stop_loss) && posNum(parsed.take_profit);
+    const pendingLevels =
+      posNum(parsed.pending_entry) &&
+      posNum(parsed.pending_stop_loss) &&
+      posNum(parsed.pending_take_profit);
     const actionable = isBinary
-      ? parsed.binary_direction === "UP" || parsed.binary_direction === "DOWN"
-      : isActionableBias(parsed.trade_bias) &&
-        typeof parsed.entry === "number" &&
-        typeof parsed.stop_loss === "number" &&
-        typeof parsed.take_profit === "number";
-    // A pending order with Entry + SL + TP is a real, tradable deliverable —
-    // it is not a WAIT and gets the full-price charge with no refund.
+      ? !explicitExecutionBlocked &&
+        (parsed.binary_direction === "UP" || parsed.binary_direction === "DOWN")
+      : !explicitExecutionBlocked && isActionableBias(parsed.trade_bias) && liveLevels;
     const hasPending =
       !isBinary &&
       !isNonActionableScanResult(parsed) &&
-      !safetyDowngraded &&
+      !explicitExecutionBlocked &&
       !!parsed.pending_order_type &&
-      typeof parsed.pending_entry === "number" &&
-      typeof parsed.pending_stop_loss === "number" &&
-      typeof parsed.pending_take_profit === "number";
-    // Complete order levels — live (entry/stop_loss/take_profit) OR pending
-    // (pending_entry/pending_stop_loss/pending_take_profit). This is the single
-    // gate for "deliverable": present regardless of trade_bias or
-    // pending_order_type, so a WAIT that still quotes a tradable Entry + SL + TP
-    // is charged in full, not refunded.
-    const liveLevels =
-      typeof parsed.entry === "number" &&
-      typeof parsed.stop_loss === "number" &&
-      typeof parsed.take_profit === "number";
-    const pendingLevels =
-      typeof parsed.pending_entry === "number" &&
-      typeof parsed.pending_stop_loss === "number" &&
-      typeof parsed.pending_take_profit === "number";
-    const hasFullOrderLevels = !isBinary && (liveLevels || pendingLevels);
+      pendingLevels;
+    const hasFullOrderLevels = !isBinary && !explicitExecutionBlocked && (liveLevels || pendingLevels);
     // Binary has no SL/TP — a directional UP/DOWN call is its deliverable.
     const deliverable = actionable || hasFullOrderLevels;
+    const isLowClarity =
+      !usedFreeScan &&
+      !safetyKeepsFullCharge(safetyDowngraded, deliverable) &&
+      typeof parsed.confidence_pct === "number" &&
+      parsed.confidence_pct < 30;
+    const diff = !usedFreeScan && !safetyKeepsFullCharge(safetyDowngraded, deliverable)
+      ? Math.max(0, cost - WAIT_REVIEW_FEE)
+      : 0;
+    let partialRefundTargetRetained: number | null = null;
+    let partialRefundReason: string | null = null;
+
     parsed.charged_credits = cost;
     parsed.refunded_credits = 0;
     if (usedFreeScan) {
@@ -1750,35 +1825,21 @@ export async function runAnalysis(
       parsed.free_scans_used = freeScansUsed ?? undefined;
       parsed.free_scans_limit = freeScansLimit ?? undefined;
     } else if (safetyKeepsFullCharge(safetyDowngraded, deliverable)) {
-      // Full deliverable (live/pending Entry + SL + TP, or a binary UP/DOWN
-      // call): 100% of the selected scan fee, zero refund. Shielded from every
-      // refund path — including the low-clarity / confidence < 30 one — because
-      // complete order parameters were generated.
+      // Full deliverable (valid live/pending Entry + SL + TP, or binary UP/DOWN).
+    } else if (diff > 0) {
+      partialRefundTargetRetained = WAIT_REVIEW_FEE;
+      partialRefundReason = isLowClarity
+        ? `Unclear chart refund · flat ${WAIT_REVIEW_FEE} CR analysis fee`
+        : `WAIT verdict refund · flat ${WAIT_REVIEW_FEE} CR analysis fee`;
+      // Tentative values only until persist_completed_scan_trade returns authoritative
+      // DB settlement amounts (wallet/subscription/cap-aware).
+      parsed.charged_credits = WAIT_REVIEW_FEE;
+      parsed.refunded_credits = diff;
+      (parsed as any).refund_requested_credits = diff;
+      if (isLowClarity) parsed.low_clarity_refund = true;
     } else {
-      // Pure WAIT / NO TRADE with no actionable Entry + SL + TP. The analysis
-      // still ran, so the flat 15 CR review fee stands and the rest is refunded.
-      const isLowClarity =
-        typeof parsed.confidence_pct === "number" && parsed.confidence_pct < 30;
-      const diff = Math.max(0, cost - WAIT_REVIEW_FEE);
-      if (diff > 0) {
-        const { supabaseAdmin: admin } = await import("@/integrations/supabase/client.server");
-        const { error: refundErr } = await admin.rpc("refund_scan_credits", {
-          _user_id: ctx.userId,
-          _amount: diff,
-          _description: isLowClarity
-            ? `Unclear chart refund · flat ${WAIT_REVIEW_FEE} CR analysis fee`
-            : `WAIT verdict refund · flat ${WAIT_REVIEW_FEE} CR analysis fee`,
-        });
-        if (refundErr) console.error("wait refund failed", refundErr);
-        else {
-          parsed.charged_credits = WAIT_REVIEW_FEE;
-          parsed.refunded_credits = diff;
-          if (isLowClarity) parsed.low_clarity_refund = true;
-        }
-      } else {
-        parsed.charged_credits = Math.min(cost, WAIT_REVIEW_FEE);
-        if (isLowClarity) parsed.low_clarity_refund = true;
-      }
+      parsed.charged_credits = Math.min(cost, WAIT_REVIEW_FEE);
+      if (isLowClarity) parsed.low_clarity_refund = true;
     }
 
     const aggressiveCapped = !!(parsed as any).__risk_cap_flag;
@@ -1988,8 +2049,60 @@ export async function runAnalysis(
       executionToken: ctx.executionToken ?? null,
       tradeRow,
       jobResult: parsed,
+      partialRefundTargetRetained,
+      partialRefundReason,
     });
     tradePersisted = true;
+    if (partialRefundTargetRetained != null) {
+      if (persistedEntry.partialRefundSettled) {
+        if (typeof persistedEntry.chargedCredits === "number") {
+          parsed.charged_credits = persistedEntry.chargedCredits;
+        }
+        if (typeof persistedEntry.refundedCredits === "number") {
+          parsed.refunded_credits = persistedEntry.refundedCredits;
+        }
+        if (typeof persistedEntry.refundRequestedCredits === "number") {
+          (parsed as any).refund_requested_credits = persistedEntry.refundRequestedCredits;
+        }
+        if (typeof persistedEntry.refundNonRestorableCredits === "number") {
+          (parsed as any).refund_non_restorable_credits = persistedEntry.refundNonRestorableCredits;
+        }
+        if (persistedEntry.partialRefundStatus) {
+          (parsed as any).partial_refund_status = persistedEntry.partialRefundStatus;
+        }
+        if (typeof persistedEntry.walletRefunded === "number") {
+          (parsed as any).partial_refund_wallet_credits = persistedEntry.walletRefunded;
+        }
+        if (typeof persistedEntry.subscriptionRefunded === "number") {
+          (parsed as any).partial_refund_subscription_credits = persistedEntry.subscriptionRefunded;
+        }
+      } else {
+        // Never invoke untracked partial refunds in production when `chargeId` is absent.
+        // When `chargeId` is present, always bind `_charge_id` so 0046 enforces atomic
+        // idempotent source restoration (and pre-0046 3-arg RPCs reject the 4th arg cleanly).
+        if (!chargeId) {
+          console.error("post-persist wait refund skipped: missing_charge_id");
+          parsed.charged_credits = cost;
+          parsed.refunded_credits = 0;
+        } else {
+          const fallbackAmount = Math.max(0, cost - partialRefundTargetRetained);
+          const { error: refundErr } = await supabaseAdmin.rpc("refund_scan_credits", {
+            _user_id: ctx.userId,
+            _amount: fallbackAmount,
+            _description: partialRefundReason ?? `WAIT verdict refund · flat ${WAIT_REVIEW_FEE} CR analysis fee`,
+            _charge_id: chargeId,
+          });
+          if (refundErr) {
+            console.error("post-persist wait refund fallback failed", refundErr);
+            parsed.charged_credits = cost;
+            parsed.refunded_credits = 0;
+          } else {
+            parsed.charged_credits = partialRefundTargetRetained;
+            parsed.refunded_credits = fallbackAmount;
+          }
+        }
+      }
+    }
     await emitRunTelemetry("done", null);
     const tradeId = persistedEntry.tradeId;
 

@@ -2452,14 +2452,20 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
 
   // Case 3: Explicit Additional Entry
   if (ctx.requestContext === "additional_entry") {
+    const alreadyReusedBlocked =
+      out.execution_status === "reused_position_levels_blocked" ||
+      /\bexisting_position_levels_reused\b/i.test(extractFlagStrings(out.flags).join(" | "));
     const reusedLevels = detectReusedExistingPositionLevels({
       parsed: out,
       pair: ctx.pair,
       userPositions: ctx.userPositions,
       chartPositions: positions,
     });
-    if (reusedLevels.reused) {
-      const blockMsg = `Prospective entry and stop-loss levels replicated the existing open position (${reusedLevels.matchedDescription}) rather than identifying an independent setup. Execution is withheld until a distinct prospective entry is verified.`;
+    if (alreadyReusedBlocked || reusedLevels.reused) {
+      const blockMsg =
+        typeof out.no_entry_reason === "string" && out.no_entry_reason.trim() && alreadyReusedBlocked
+          ? out.no_entry_reason
+          : `Prospective entry and stop-loss levels replicated the existing open position (${reusedLevels.matchedDescription ?? "existing levels"}) rather than identifying an independent setup. Execution is withheld until a distinct prospective entry is verified.`;
       clearOrderFieldsOnAdvisory(out);
       out.trade_bias = "WAIT";
       out.execution_authorization = "wait";
