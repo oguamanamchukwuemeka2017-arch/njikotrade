@@ -47,8 +47,11 @@ import {
 import {
   applyOpenPositionAwarenessContract,
   buildAdditionalEntryExposureContext,
+  resolveVerifiedInstrumentSpec,
+  reverifyChartPositionDetection,
   type RequestContext,
 } from "@/lib/open-position-detection";
+import { resolveVerifiedChartPositionDetection } from "@/lib/position-extraction.server";
 import {
   buildManagementCoachAndExposureSummary,
   buildManagementInstruction,
@@ -149,11 +152,17 @@ export type AnalyzeResult = {
     sl?: number | null;
     tp?: number | null;
     lot_size?: number | null;
+    floating_pnl?: string | null;
     source?: string | null;
     label?: string | null;
     reason?: string | null;
     advisory_message?: string | null;
   } | null;
+  detected_positions?: Record<string, any>[];
+  chart_detection_status?: "confirmed" | "suspected" | "none" | "unknown";
+  market_opportunity?: Record<string, any> | null;
+  execution_authorized?: boolean;
+  execution_status?: string | null;
   open_position?: any;
   open_positions?: any[];
   positions?: {
@@ -608,22 +617,90 @@ export async function runAnalysis(
     const { chargeId, usedFreeScan, freeScansLeft, freeScansUsed, freeScansLimit } = debit;
 
 
+    const rawChartPos = isBinary
+      ? null
+      : await resolveVerifiedChartPositionDetection({
+          userId: ctx.userId,
+          imageBase64: data.image_base64,
+          imageMime: data.image_mime,
+          pair: normalizePair(data.pair) || data.pair.trim().toUpperCase(),
+          geminiKeys,
+          clientDetection: (data as any).chart_position_detection,
+          clientToken: (data as any).chart_position_detection_token,
+        });
+    let verifiedChartPos = rawChartPos;
+    if (verifiedChartPos && verifiedChartPos.detection.positions.length > 0) {
+      const fxNeeded = new Map<string, { quote: string; pnlCcy: string }>();
+      for (const pos of verifiedChartPos.detection.positions) {
+        const spec = resolveVerifiedInstrumentSpec(pos.instrument, data.market);
+        const pnlCcy = pos.floating_pnl_currency?.trim().toUpperCase() || spec.quote;
+        if (
+          spec.contractSize != null &&
+          spec.quote &&
+          pnlCcy &&
+          pnlCcy !== spec.quote &&
+          pnlCcy !== spec.base
+        ) {
+          fxNeeded.set(`${spec.quote}:${pnlCcy}`, { quote: spec.quote, pnlCcy });
+        }
+      }
+      const fxRateByPair: Record<string, number> = {};
+      if (fxNeeded.size > 0) {
+        const { getFxRate } = await import("@/lib/fx-rate.server");
+        await Promise.all(
+          Array.from(fxNeeded.entries()).map(async ([k, pairInfo]) => {
+            const r = await getFxRate(pairInfo.quote, pairInfo.pnlCcy).catch(() => null);
+            if (typeof r === "number" && Number.isFinite(r) && r > 0) {
+              fxRateByPair[k] = r;
+            }
+          }),
+        );
+      }
+      verifiedChartPos = {
+        ...verifiedChartPos,
+        detection: reverifyChartPositionDetection(verifiedChartPos.detection, {
+          market: data.market,
+          fxRateByPair,
+        }),
+      };
+    }
+
     // Multiple simultaneous open positions are supported; a single legacy
-    // open_position is normalised into a one-item list.
-    const inputPositions: any[] =
+    // open_position is normalised into a one-item list. In Trade Management mode,
+    // fall back automatically to server-verified chart-extracted positions when
+    // no manual form positions were supplied.
+    const manualInputPositions: any[] =
       (Array.isArray(data.open_positions) && data.open_positions.length
         ? data.open_positions
         : data.open_position
           ? [data.open_position]
           : []) as any[];
+    const autoExtractedMgmtPositions: any[] =
+      isManagement &&
+      manualInputPositions.length === 0 &&
+      verifiedChartPos?.detection.status === "confirmed"
+        ? verifiedChartPos.detection.positions.map((p) => ({
+            direction: p.direction ?? null,
+            entry: typeof p.entry === "number" ? p.entry : null,
+            sl: p.sl ?? null,
+            tp: p.tp ?? null,
+            lot_size: p.lot_size ?? null,
+            ticket: null,
+            label: p.label ?? null,
+          }))
+        : [];
+    const inputPositions: any[] =
+      manualInputPositions.length > 0 ? manualInputPositions : autoExtractedMgmtPositions;
     const primaryInput = inputPositions[0] ?? null;
 
     // Live price at scan time — the guardrail input. Prefer the value the user
-    // supplied; the model is asked to read it off the chart when absent.
+    // supplied; otherwise use the focused chart extraction price when available.
     const suppliedCurrentPrice =
       typeof (data as any).current_price === "number" && Number.isFinite((data as any).current_price)
         ? ((data as any).current_price as number)
-        : null;
+        : !isBinary && typeof verifiedChartPos?.detection.current_price === "number"
+          ? verifiedChartPos.detection.current_price
+          : null;
 
     // Direction-aware profit/loss verdict computed here, not by the model.
     const inputFloating = inputPositions.map((p) =>
@@ -795,14 +872,33 @@ export async function runAnalysis(
       throttle_reason: throttleReason,
       scan_mode: isManagement ? "trade_management" : "entry",
       request_context: requestContext,
-      open_positions_state: inputPositions.length > 0 ? "user_supplied" : "unknown_no_broker_connection",
-      open_positions: isManagement || inputPositions.length > 0 ? inputPositions : "not provided",
-      open_position: primaryInput,
+      chart_position_detection_status:
+        verifiedChartPos?.detection.status ?? (isBinary ? "none" : "unknown"),
+      chart_detected_positions: verifiedChartPos?.detection.positions ?? [],
+      chart_position_ignored_markers: [
+        ...(verifiedChartPos?.detection.ignored_pending_orders ?? []),
+        ...(verifiedChartPos?.detection.ignored_historical_markers ?? []),
+      ],
+      open_positions_state:
+        manualInputPositions.length > 0
+          ? "user_supplied"
+          : verifiedChartPos?.detection.status === "confirmed"
+            ? "chart_detected_confirmed"
+            : "unknown_no_broker_connection",
+      open_positions:
+        isManagement || manualInputPositions.length > 0
+          ? inputPositions
+          : verifiedChartPos?.detection.status === "confirmed" &&
+              verifiedChartPos.detection.positions.length > 0
+            ? verifiedChartPos.detection.positions
+            : "not provided",
+      open_position: primaryInput ?? verifiedChartPos?.detection.positions[0] ?? null,
       ...(requestContext === "additional_entry"
         ? {
             existing_position_exposure: buildAdditionalEntryExposureContext({
               pair: normalizedPair || data.pair,
-              userPositions: inputPositions,
+              userPositions: manualInputPositions,
+              chartPositions: verifiedChartPos?.detection.positions ?? [],
             }),
           }
         : {}),
@@ -849,14 +945,15 @@ export async function runAnalysis(
 
     // Consistency context: prior management verdicts ONLY for the exact position
     // identity — never grouped loosely by symbol across unrelated historical trades.
-    const providedKey = primaryInput
-      ? buildPositionKey(
-          data.pair,
-          primaryInput.direction,
-          primaryInput.entry,
-          primaryInput.lot_size ?? null,
-        )
-      : null;
+    const providedKey =
+      primaryInput && primaryInput.direction && typeof primaryInput.entry === "number"
+        ? buildPositionKey(
+            data.pair,
+            primaryInput.direction,
+            primaryInput.entry,
+            primaryInput.lot_size ?? null,
+          )
+        : null;
     let priorScans: { action: string; at: string; new_sl: number | null }[] = [];
     const providedTicket = extractBrokerPositionTicket({
       ticket: primaryInput?.ticket,
@@ -928,12 +1025,12 @@ export async function runAnalysis(
                     ? binaryInstruction(data.timeframe, binaryTimerLabel, binaryReadTimeframe) +
                       JSON.stringify(structuredInput, null, 2)
                     :
-                    "Analyze the attached chart against the master prompt above. Respond with STRICT JSON only, no markdown fences and no prose, using exactly the OUTPUT FORMAT defined in the master prompt (detected_pair, detected_timeframe, score, gates{trend_ema_sync,liquidity_sweep,candle_displacement,premium_discount,correlation_sync each {passed,detail}}, gates_passed, hard_block_triggered, hard_block_reason, confidence_pct, trade_bias, active_model, entry, stop_loss, take_profit, conditional_entry, no_entry_reason, risk_reward_ratio, risk_assessment, lot_size_recommendation, prop_firm_notes, key_levels_watch, what_would_flip_it, overall_rationale, youtube_hook, alert_text, flags). Additionally include these two numeric fields so the app can size positions: stop_loss_pips = distance from entry to stop in pips (null when entry/stop are null), and pip_value_per_lot = USD value per pip per 1.0 standard lot for this pair (e.g. 10 for most USD-quoted FX pairs; omit if unknown). Also include next_scan_suggestion = one short, specific recommendation for when to re-check this setup. key_levels_watch must always be populated and should be an array of 1-3 short price-zone strings (e.g. [\"4052-4055\",\"4071\"]). entry/stop_loss/take_profit must be numeric price levels or null — never a not-yet-reached level (use conditional_entry for that).\n" +
+                    "Analyze the attached chart against the master prompt above. Respond with STRICT JSON only, no markdown fences and no prose, using exactly the OUTPUT FORMAT defined in the master prompt (detected_pair, detected_timeframe, score, gates{trend_ema_sync,liquidity_sweep,candle_displacement,premium_discount,correlation_sync each {passed,detail}}, gates_passed, hard_block_triggered, hard_block_reason, confidence_pct, trade_bias, active_model, entry, stop_loss, take_profit, conditional_entry, no_entry_reason, risk_reward_ratio, risk_assessment, lot_size_recommendation, prop_firm_notes, key_levels_watch, what_would_flip_it, overall_rationale, youtube_hook, alert_text, flags, detected_position, detected_positions). Additionally include these two numeric fields so the app can size positions: stop_loss_pips = distance from entry to stop in pips (null when entry/stop are null), and pip_value_per_lot = USD value per pip per 1.0 standard lot for this pair (e.g. 10 for most USD-quoted FX pairs; omit if unknown). Also include next_scan_suggestion = one short, specific recommendation for when to re-check this setup. key_levels_watch must always be populated and should be an array of 1-3 short price-zone strings (e.g. [\"4052-4055\",\"4071\"]). entry/stop_loss/take_profit must be numeric price levels or null — never a not-yet-reached level (use conditional_entry for that).\n" +
                     'PENDING ORDERS: when the setup is valid but price has not reached the entry zone yet, do NOT return a plain WAIT. Instead return these extra keys so the user can place a resting order: pending_order_type (one of "BUY LIMIT","SELL LIMIT","BUY STOP","SELL STOP"), pending_entry (number), pending_stop_loss (number), pending_take_profit (number), pending_lot_size (number|null) and pending_note (string). Leave entry/stop_loss/take_profit null in that case. Use them only for a genuinely tradable resting order; otherwise set all pending_* keys to null.\n' +
                     'MINIMUM R:R FOR PENDING ORDERS: pending_take_profit must be chosen so the reward:risk ratio is at least 1:1.3 — reward (pending_entry to pending_take_profit) >= 1.3x the risk distance (pending_entry to pending_stop_loss) — and it must sit on the next genuine structural target beyond entry: the next real swing high/low, range boundary, or untested liquidity level. Never pick an arbitrary round number just to hit the ratio. State the calculated R:R explicitly in pending_note, e.g. "R:R 1:1.6 — target is the prior swing high at 4328.40". If no structural target beyond entry offers at least 1:1.3, pending_order_type MUST be null and the result reverts to a plain WAIT — do not force a pending order with weak reward:risk math just to give the user something actionable. A pending setup with bad R:R is worse than no setup at all.\n' +
                     (requestContext === "additional_entry"
-                      ? 'ADDITIONAL ENTRY CONTEXT: request_context is "additional_entry" — the trader explicitly requested evaluating an additional setup alongside their existing position(s) in open_positions (or visible on the chart). Preserve full 5-gate grading and incorporate combined exposure, same-direction stacking, or opposite-direction conflict into risk_assessment without inventing missing open-position fields.\n'
-                      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines). When request_context is not "additional_entry": (1) if a confirmed filled live position is visible, follow POSITION MARKER PRIORITY strictly: verdict WAIT, entry/stop_loss/take_profit/pending_* all null, flag "open_position_detected", set detected_position {"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"label":string|null}, and never copy platform SL/TP lines as plan levels or open an opposite/second trade; (2) if platform order/SL/TP lines appear ambiguous without clear confirmation of a filled trade, set detected_position {"status":"suspected","direction":null,"lot_size":null,"entry":null,"sl":null,"tp":null,"label":string|null,"reason":string}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify rather than inventing a position; (3) resting pending orders (BUY LIMIT/SELL LIMIT/BUY STOP/SELL STOP), historical closed-trade arrows/markers, and clean charts with no position lines are NOT open positions — grade those normally with detected_position: null.\n') +
+                      ? 'ADDITIONAL ENTRY CONTEXT: request_context is "additional_entry" — the trader explicitly requested evaluating an additional setup alongside their existing position(s) in open_positions or chart_detected_positions. Preserve full 5-gate grading, return detected_position / detected_positions for all visible open positions, and incorporate combined exposure, same-direction stacking, or opposite-direction conflict into risk_assessment without inventing missing open-position fields.\n'
+                      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines) and reconcile against chart_detected_positions. Preserve full 5-gate market assessment (score, gates, direction assessment, overall_rationale). When request_context is not "additional_entry": (1) if a confirmed filled live position is visible, follow POSITION MARKER PRIORITY strictly: verdict WAIT, entry/stop_loss/take_profit/pending_* all null, flag "open_position_detected", populate detected_position and detected_positions [{"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"floating_pnl":string|null,"label":string|null}], and never copy platform SL/TP lines as plan levels or open an opposite/second trade; (2) if platform order/SL/TP lines appear ambiguous without clear confirmation of a filled trade, set detected_position {"status":"suspected","direction":null,"lot_size":null,"entry":null,"sl":null,"tp":null,"label":string|null,"reason":string}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify rather than inventing a position; (3) resting pending orders (BUY LIMIT/SELL LIMIT/BUY STOP/SELL STOP), historical closed-trade arrows/markers, and clean charts with no position lines are NOT open positions — grade those normally with detected_position: null and detected_positions: [].\n') +
                     "CONTEXT AWARENESS: the context includes prior_trade_outcome (how the user's last call on this pair actually resolved, or null), throttle_active with throttle_reason (true only when 3+ of the user's last 5 closed trades are losses or their drawdown has reached the account's max overall drawdown; otherwise false with reason null) and upcoming_news_events (null when no calendar data is available — handle that gracefully). Use prior_trade_outcome to adjust tone and risk, and when throttle_active is true add one short pacing note inside risk_assessment about stepping back after repeated losses or breached drawdown.\n\nContext:\n" +
                     JSON.stringify(structuredInput, null, 2),
                 },
@@ -1082,13 +1179,16 @@ export async function runAnalysis(
       isManagement,
       requestContext,
       pair: normalizedPair || data.pair,
-      userPositions: inputPositions,
+      userPositions: manualInputPositions,
+      verifiedChartDetection: verifiedChartPos?.detection ?? null,
     });
     if (openPosContract.enforcedOpenPositionWait && !safetyReason) {
       safetyReason =
-        openPosContract.detectedPosition.status === "suspected"
-          ? "Possible open position marker requires clarification before entry"
-          : "Existing open position detected on chart (POSITION MARKER PRIORITY)";
+        openPosContract.detectionStatus === "unknown"
+          ? "Chart open position detection could not verify whether a position is open"
+          : openPosContract.detectedPosition.status === "suspected"
+            ? "Possible open position marker requires clarification before entry"
+            : "Existing open position detected on chart (POSITION MARKER PRIORITY)";
     }
 
     // One semantic repair attempt, separate from transport retries and billing.
@@ -1288,7 +1388,7 @@ export async function runAnalysis(
           currentPrice,
           quoteToAccountRate,
         });
-        return reconcilePositionManagementEntry({
+        const reconciled = reconcilePositionManagementEntry({
           rawDet: det,
           userInput: user,
           index: i,
@@ -1301,6 +1401,20 @@ export async function runAnalysis(
           floating,
           quoteCcy: quoteCcy ?? null,
         });
+        const chartDet = !user ? verifiedChartPos?.detection.positions[i] : undefined;
+        const chartNv = chartDet?.numeric_verification;
+        if (chartNv && chartNv.status === "inconsistent" && chartNv.message) {
+          const mv = Array.isArray(reconciled.missing_verifications)
+            ? [...reconciled.missing_verifications]
+            : [];
+          if (!mv.includes(chartNv.message)) mv.push(chartNv.message);
+          return {
+            ...reconciled,
+            numeric_verification: chartNv,
+            missing_verifications: mv,
+          };
+        }
+        return chartNv ? { ...reconciled, numeric_verification: chartNv } : reconciled;
       });
       const position = positions[0];
       const summary = buildManagementCoachAndExposureSummary({
@@ -1367,6 +1481,8 @@ export async function runAnalysis(
       }
       parsed.previous_actions = resolvedPriorScans.map((p) => ({ action: p.action, at: p.at }));
 
+      parsed.detected_positions = verifiedChartPos?.detection.positions ?? [];
+      parsed.chart_detection_status = verifiedChartPos?.detection.status ?? "unknown";
       const mgmtTradeRow = {
         user_id: ctx.userId,
         market: data.market,
@@ -1394,6 +1510,10 @@ export async function runAnalysis(
           safety_original_reason: null,
           prompt_version: promptVersion,
           prompt_hash: promptHash,
+          chart_detection_status: verifiedChartPos?.detection.status ?? null,
+          chart_detection_source: verifiedChartPos?.detection.source ?? null,
+          chart_detection_fallback_used: Boolean(verifiedChartPos?.fallbackCalled),
+          detected_positions: parsed.detected_positions,
           scan_job_id: ctx.scanJobId ?? null,
           ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
           reminder_sources: buildReminderSourceSnapshot(parsed, "trade_management"),
@@ -1401,7 +1521,12 @@ export async function runAnalysis(
         position_key: positionKey,
         open_position: { ...position, positions } as any,
         detected_position: positions as any,
-        direction: position.direction === "Sell" ? "short" : "long",
+        direction:
+          position.direction === "Sell"
+            ? "short"
+            : position.direction === "Buy"
+              ? "long"
+              : null,
         entry: typeof position.entry === "number" ? position.entry : null,
         sl: typeof position.sl === "number" ? position.sl : null,
         tp: typeof position.tp === "number" ? position.tp : null,
@@ -1593,10 +1718,12 @@ export async function runAnalysis(
       closedLossesToday,
       throttleActive,
       dailyRealizedLossStatus: dailyLossSummary.status,
-      openPositionsProvided: inputPositions.length > 0,
+      openPositionsProvided:
+        manualInputPositions.length > 0 || verifiedChartPos?.detection.status === "confirmed",
       requestContext,
       pair: normalizedPair || data.pair,
-      userPositions: inputPositions,
+      userPositions: manualInputPositions,
+      verifiedChartDetection: verifiedChartPos?.detection ?? null,
     });
 
     // Section 5B reporting: what was ACTUALLY used for sizing this scan.
@@ -1658,6 +1785,17 @@ export async function runAnalysis(
         reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
         request_context: requestContext,
         open_position_detected: Boolean((parsed as any).open_position_detected),
+        chart_detection_status: (parsed as any).chart_detection_status ?? verifiedChartPos?.detection.status ?? null,
+        chart_detection_source: verifiedChartPos?.detection.source ?? null,
+        chart_detection_fallback_used: Boolean(verifiedChartPos?.fallbackCalled),
+        execution_authorized: (parsed as any).execution_authorized ?? null,
+        execution_status: (parsed as any).execution_status ?? null,
+        market_opportunity: (parsed as any).market_opportunity ?? null,
+        detected_positions: (parsed as any).detected_positions ?? null,
+        additional_entry_exposure_verified:
+          requestContext === "additional_entry"
+            ? Boolean((parsed as any).additional_entry_context?.has_verified_position_context)
+            : null,
         scan_job_id: ctx.scanJobId ?? null,
         ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
         reminder_sources: buildReminderSourceSnapshot(parsed, isBinary ? "binary" : "entry"),

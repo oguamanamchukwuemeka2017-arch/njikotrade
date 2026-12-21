@@ -328,6 +328,14 @@ export function buildReminderSourceSnapshot(
     request_context: (parsed as any).request_context ?? null,
     open_position_detected: Boolean((parsed as any).open_position_detected),
     detected_position: (parsed as any).detected_position ?? null,
+    detected_positions: (parsed as any).detected_positions ?? null,
+    chart_detection_status: (parsed as any).chart_detection_status ?? null,
+    market_opportunity: (parsed as any).market_opportunity ?? null,
+    execution_authorized:
+      typeof (parsed as any).execution_authorized === "boolean"
+        ? (parsed as any).execution_authorized
+        : null,
+    execution_status: (parsed as any).execution_status ?? null,
     additional_entry_context: (parsed as any).additional_entry_context ?? null,
   };
 }

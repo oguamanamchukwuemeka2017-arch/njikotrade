@@ -3,6 +3,7 @@ import {
   applyOpenPositionAwarenessContract,
   isOpenPositionAdvisoryResult,
   sanitizeUnknownBrokerPositionsContext,
+  type ChartPositionDetectionResult,
   type RequestContext,
 } from "@/lib/open-position-detection";
 import { isNonActionableScanResult } from "@/lib/result-display";
@@ -676,6 +677,7 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
     requestContext?: RequestContext;
     pair?: string;
     userPositions?: readonly OpenPosition[] | null;
+    verifiedChartDetection?: ChartPositionDetectionResult | null;
   },
 ): T {
   const out: Record<string, any> = parsed;
@@ -719,6 +721,7 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
     requestContext: effectiveRequestContext,
     pair: ctx.pair ?? String(out.detected_pair ?? ""),
     userPositions: ctx.userPositions,
+    verifiedChartDetection: ctx.verifiedChartDetection ?? null,
   });
 
   enforceMandatoryConfirmationAndVerdictRules(out, {
@@ -897,6 +900,12 @@ export function canAutoPostScanResult(args: {
     return { live: false, pending: false };
   }
   if (isOpenPositionAdvisoryResult(args.parsed)) {
+    return { live: false, pending: false };
+  }
+  if (
+    args.parsed.request_context === "additional_entry" &&
+    args.parsed.additional_entry_context?.has_verified_position_context !== true
+  ) {
     return { live: false, pending: false };
   }
   if (isNonActionableScanResult(args.parsed)) {

@@ -1,6 +1,6 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tanstack/react-router", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tanstack/react-router")>();
@@ -79,6 +79,7 @@ vi.mock("@/lib/gemini-key.server", () => ({
 
 vi.mock("@/lib/gemini-fetch.server", () => ({
   GRADING_MODELS: ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
+  DETECTION_MODELS: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
   geminiChat: (...args: any[]) => geminiChatMock(...args),
 }));
 
@@ -158,8 +159,31 @@ import { checkScanSafety } from "@/lib/scan-safety";
 import { normalizeV24 } from "@/lib/scan-v24";
 import { computeLotSize } from "@/lib/lot-size";
 import { localDayStart, summarizeDailyRealizedLoss } from "@/lib/scan-prompt-input";
+import { parseChartPositionExtraction } from "@/lib/open-position-detection";
+import { computeImageSha256, signChartPositionDetection } from "@/lib/position-extraction.server";
 import { runAnalysis } from "@/lib/scan-engine.server";
 import { ScanResultView } from "@/routes/scan";
+
+async function runCleanChartAnalysis(input: any, ctx: any) {
+  const imageSha256 = await computeImageSha256(String(input.image_base64 ?? ""));
+  const cleanDetection = parseChartPositionExtraction(
+    { position_status: "none", positions: [] },
+    { fallbackPair: input.pair, source: "chart_meta", imageSha256, verified: true },
+  );
+  const token = await signChartPositionDetection({
+    userId: ctx.userId,
+    imageSha256,
+    detection: cleanDetection,
+  });
+  return runAnalysis(
+    {
+      chart_position_detection: cleanDetection,
+      chart_position_detection_token: token,
+      ...input,
+    },
+    ctx,
+  );
+}
 
 function makeUserSupabase(opts: {
   profile: Record<string, any>;
@@ -230,10 +254,14 @@ function makeUserSupabase(opts: {
   };
 }
 
-describe("INT-1 Trading Profile & Intelligence Integrity", () => {
+  describe("INT-1 Trading Profile & Intelligence Integrity", () => {
   beforeEach(() => {
+    vi.stubEnv("POSITION_DETECTION_HMAC_SECRET", "int1-test-attestation-secret-only");
     geminiChatMock.mockReset();
     adminState.insertedTrades = [];
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("isolates Personal, Prop Firm (Phase 1 / Phase 2 / Funded Master), and Binary profiles without hardcoded 0.5%", () => {
@@ -835,7 +863,7 @@ describe("INT-1 Trading Profile & Intelligence Integrity", () => {
       },
     }));
 
-    await runAnalysis(
+    await runCleanChartAnalysis(
       {
         image_base64: "abc",
         image_mime: "image/jpeg",
@@ -872,7 +900,7 @@ describe("INT-1 Trading Profile & Intelligence Integrity", () => {
       auto_post_enabled: true,
     };
 
-    await runAnalysis(
+    await runCleanChartAnalysis(
       {
         image_base64: "abc",
         image_mime: "image/jpeg",
@@ -937,7 +965,7 @@ describe("INT-1 Trading Profile & Intelligence Integrity", () => {
         { position_key: "XAUUSD|buy|3771.74|0.10", management_action: "HOLD", created_at: "2026-12-07T10:53:00Z" },
       ],
     });
-    const mgmtOut = await runAnalysis(
+    const mgmtOut = await runCleanChartAnalysis(
       {
         image_base64: "abc",
         image_mime: "image/jpeg",
@@ -1040,7 +1068,7 @@ describe("INT-1 Trading Profile & Intelligence Integrity", () => {
     const entrySb = makeUserSupabase({
       profile: { account_type: "personal", account_size: 10000, current_balance: 10000, timezone: "WAT" },
     });
-    const lowConfOut = await runAnalysis(
+    const lowConfOut = await runCleanChartAnalysis(
       {
         image_base64: "abc",
         image_mime: "image/jpeg",
@@ -1455,7 +1483,7 @@ describe("INT-1 Trading Profile & Intelligence Integrity", () => {
         fallbackUsed: false,
         body: { choices: [{ message: { content: JSON.stringify(f.raw) } }] },
       });
-      const out = await runAnalysis(
+      const out = await runCleanChartAnalysis(
         {
           image_base64: "abc",
           image_mime: "image/jpeg",
@@ -1567,7 +1595,7 @@ describe("INT-1 Trading Profile & Intelligence Integrity", () => {
         },
       });
 
-    await runAnalysis(
+    await runCleanChartAnalysis(
       {
         image_base64: "abc",
         image_mime: "image/jpeg",

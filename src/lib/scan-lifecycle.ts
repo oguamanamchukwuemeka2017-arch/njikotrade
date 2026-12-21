@@ -312,6 +312,16 @@ export function buildSavedScanResultFromTradeRow(trade: Record<string, any>): Re
     tp3: audit.tp3 ?? trade.tp3 ?? null,
     direction: trade.direction ?? sources.direction ?? undefined,
     detected_position: trade.detected_position ?? sources.detected_position ?? undefined,
+    detected_positions: audit.detected_positions ?? sources.detected_positions ?? undefined,
+    chart_detection_status: audit.chart_detection_status ?? sources.chart_detection_status ?? undefined,
+    market_opportunity: audit.market_opportunity ?? sources.market_opportunity ?? undefined,
+    execution_authorized:
+      typeof audit.execution_authorized === "boolean"
+        ? audit.execution_authorized
+        : typeof sources.execution_authorized === "boolean"
+          ? sources.execution_authorized
+          : undefined,
+    execution_status: audit.execution_status ?? sources.execution_status ?? undefined,
     request_context: audit.request_context ?? sources.request_context ?? undefined,
     open_position_detected: Boolean(audit.open_position_detected ?? sources.open_position_detected),
     additional_entry_context: sources.additional_entry_context ?? undefined,

@@ -33,6 +33,9 @@ export const AnalyzeInput = z.object({
   scan_mode: z.enum(["entry", "management"]).optional().default("entry"),
   /** Prompt contract context per Master Prompt v39.0 ("new_entry" default for fresh entry scans). */
   request_context: z.enum(["new_entry", "manage_positions", "additional_entry"]).optional(),
+  /** Client-stashed server-signed chart open-position detection from pre-scan metadata check. */
+  chart_position_detection: z.record(z.string(), z.any()).nullable().optional(),
+  chart_position_detection_token: z.string().max(4000).nullable().optional(),
   open_position: OpenPositionInput.nullable().optional(),
   /** Multiple simultaneous open positions (trade-management mode). */
   open_positions: z.array(OpenPositionInput).max(10).nullable().optional(),

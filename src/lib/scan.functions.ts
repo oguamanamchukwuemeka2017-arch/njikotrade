@@ -4,7 +4,12 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { AnalyzeInput } from "@/lib/scan-schemas";
 import { isActionableBias, MANAGEMENT_SCAN_FEE, normalizePair, TRADE_TYPE_COSTS } from "@/lib/scan-shared";
 import { evaluateScanEntitlement } from "@/lib/scan-entitlement";
-import { isOpenPositionAdvisoryResult } from "@/lib/open-position-detection";
+import {
+  isOpenPositionAdvisoryResult,
+  parseChartPositionExtraction,
+  reverifyChartPositionDetection,
+  type ChartPositionDetectionResult,
+} from "@/lib/open-position-detection";
 import { tryParseJson } from "@/lib/json-utils";
 import { matchesIdempotentScanInput, selectReusableRecentJob } from "@/lib/scan-lifecycle";
 
@@ -299,20 +304,56 @@ const DetectInput = z.object({
   image_mime: z.string().regex(/^image\/(png|jpe?g|webp)$/i),
 });
 
-/** Cheap vision pass that reads the pair + timeframe labels printed on the chart. */
+/** Cheap vision pass that reads the pair + timeframe + visible open position labels on the chart. */
 export const detectChartMeta = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((data: unknown) => DetectInput.parse(data))
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
+    const {
+      computeImageSha256,
+      FOCUSED_POSITION_EXTRACTION_PROMPT,
+      signChartPositionDetection,
+    } = await import("@/lib/position-extraction.server");
+    const imageSha256 = await computeImageSha256(data.image_base64);
+    const unavailableDetection: ChartPositionDetectionResult = {
+      status: "unknown",
+      source: "unavailable",
+      positions: [],
+      current_price: null,
+      ignored_pending_orders: [],
+      ignored_historical_markers: [],
+      reason: "position_detection_unavailable",
+      clarification_needed: true,
+      verified: false,
+      image_sha256: imageSha256,
+    };
+
     const { resolveGeminiKey } = await import("@/lib/gemini-key.server");
     const { keys: geminiKeys } = await resolveGeminiKey();
-    if (geminiKeys.length === 0) return { pair: null, timeframe: null, market: null, platform: null, is_binary_platform: false, binary_timer: null, confidence: 0 };
+    if (geminiKeys.length === 0) {
+      return {
+        pair: null,
+        timeframe: null,
+        market: null,
+        platform: null,
+        is_binary_platform: false,
+        binary_timer: null,
+        confidence: 0,
+        image_sha256: imageSha256,
+        position_detection: unavailableDetection,
+        position_detection_token: null,
+      };
+    }
     try {
       const dataUrl = `data:${data.image_mime};base64,${data.image_base64}`;
       const { geminiChat, DETECTION_MODELS } = await import("@/lib/gemini-fetch.server");
+      const models =
+        Array.isArray(DETECTION_MODELS) && DETECTION_MODELS.length > 0
+          ? DETECTION_MODELS
+          : ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
       const call = await geminiChat(
         {
-          max_tokens: 200,
+          max_tokens: 750,
           messages: [
             {
               role: "user",
@@ -320,15 +361,16 @@ export const detectChartMeta = createServerFn({ method: "POST" })
                 {
                   type: "text",
                   text:
-                    'Read ONLY the on-screen labels of this trading chart screenshot. Return STRICT JSON: {"pair":string|null,"timeframe":string|null,"market":"Forex"|"Crypto"|"Stocks"|"Indices"|null,"platform":string|null,"is_binary_platform":boolean,"binary_timer":string|null,"confidence":0-1}.\n' +
+                    'Read ONLY the on-screen labels and any live open position markers of this trading chart screenshot. Return STRICT JSON: {"pair":string|null,"timeframe":string|null,"market":"Forex"|"Crypto"|"Stocks"|"Indices"|null,"platform":string|null,"is_binary_platform":boolean,"binary_timer":string|null,"confidence":0-1,"position_status":"confirmed"|"suspected"|"none"|"unknown","positions":[...],"current_price":number|null,"position_reason":string|null,"ignored_pending_orders":[string],"ignored_historical_markers":[string]}.\n' +
                     'pair = the instrument symbol in uppercase with no separators (e.g. XAUUSD, EURUSD, BTCUSD, USDPHP — "USD/PHP" becomes USDPHP; drop any "OTC" suffix but keep the currencies). timeframe = normalised to one of M1,M5,M15,M30,H1,H4,D1,W1 ("5m"->M5, "1H"->H1, "Daily"->D1).\n' +
-                    'FIRST decide which platform this is. MetaTrader 4/5, TradingView, cTrader: the symbol and timeframe sit in the TOP-LEFT of the chart or in the window/tab title, with a timeframe toolbar (M1 M5 M15 H1 H4 D1). Set is_binary_platform=false and binary_timer=null for these.\n' +
+                    'FIRST decide which platform this is. MetaTrader 4/5, TradingView, cTrader: the symbol and timeframe sit in the TOP-LEFT of the chart or in the window/tab title, with a timeframe toolbar (M1 M5 M15 H1 H4 D1), OR MetaTrader mobile/web with BUY/SELL lot badges and dashed entry/SL/TP lines — do NOT label MetaTrader/cTrader screenshots as TradingView. Set is_binary_platform=false and binary_timer=null for these.\n' +
                     'BINARY PLATFORMS — Quotex, IQ Option, Expert Option, Pocket Option — look completely different: dark UI, a large coloured candle chart, big green "UP"/"Higher" and red "DOWN"/"Lower" buttons on the RIGHT side, an investment/amount field, and a purchase time / expiration field.\n' +
                     '• Quotex: the asset name is at the BOTTOM-LEFT of the screen (e.g. "USD/PHP", "EUR/USD OTC", often with a payout percentage next to it), and the expiry TIMER is in the bottom-left/left timer field shown as a clock value like "00:01:00" or "M1"/"S30". Read the pair from that bottom-left label and the timer from that timer field.\n' +
                     '• IQ Option / Expert Option: asset name is in the TOP-LEFT selector pill; the expiry/purchase time is on the right panel above the amount and Higher/Lower buttons.\n' +
                     '• Pocket Option: asset name top-left or on the asset tab; the time field sits on the right trade panel with +/- steppers.\n' +
                     'For any binary platform set is_binary_platform=true, platform to the platform name, and binary_timer to the EXACT expiry duration shown (copy it verbatim, e.g. "00:01:00", "1 min", "00:05:00", "1:00:00", "2 hours"). If the field shows an end-of-candle clock counting down, still report the duration string you can see. Also set timeframe to the chart timeframe that matches that timer (1 min -> M1, 5 min -> M5, 15 min -> M15, 1 hour -> H1, 2 hours -> H1).\n' +
-                    'If a value is not clearly legible, set it to null and lower confidence. Never guess from candle shapes — only read printed text.',
+                    'If a value is not clearly legible, set it to null and lower confidence. Never guess from candle shapes — only read printed text.\n\n' +
+                    FOCUSED_POSITION_EXTRACTION_PROMPT,
                 },
                 { type: "image_url", image_url: { url: dataUrl } },
               ],
@@ -340,32 +382,102 @@ export const detectChartMeta = createServerFn({ method: "POST" })
         // doesn't make the app claim it "couldn't read pair/timeframe".
         // Backoff retries + model chain + admin→env key fallback so detection
         // survives 503 bursts and a stale custom key.
-        { apiKey: geminiKeys, models: DETECTION_MODELS, timeoutMs: 20_000, attemptsPerModel: 3 },
+        { apiKey: geminiKeys, models, timeoutMs: 20_000, attemptsPerModel: 3 },
       );
       if (!call.ok) {
         console.error("detectChartMeta gemini call failed", call.status, call.detail);
-        return { pair: null, timeframe: null, market: null, platform: null, is_binary_platform: false, binary_timer: null, confidence: 0 };
+        return {
+          pair: null,
+          timeframe: null,
+          market: null,
+          platform: null,
+          is_binary_platform: false,
+          binary_timer: null,
+          confidence: 0,
+          image_sha256: imageSha256,
+          position_detection: { ...unavailableDetection, reason: `detection_http_${call.status || "failed"}` },
+          position_detection_token: null,
+        };
       }
       const body = call.body as any;
       const content = body?.choices?.[0]?.message?.content ?? "";
       const parsed = tryParseJson(typeof content === "string" ? content : JSON.stringify(content)) as any;
-      if (!parsed) return { pair: null, timeframe: null, market: null, platform: null, is_binary_platform: false, binary_timer: null, confidence: 0 };
+      if (!parsed) {
+        return {
+          pair: null,
+          timeframe: null,
+          market: null,
+          platform: null,
+          is_binary_platform: false,
+          binary_timer: null,
+          confidence: 0,
+          image_sha256: imageSha256,
+          position_detection: { ...unavailableDetection, reason: "detection_invalid_json" },
+          position_detection_token: null,
+        };
+      }
       const tfRaw = typeof parsed.timeframe === "string" ? parsed.timeframe.toUpperCase().trim() : "";
       const allowedTf = ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1"];
+      const cleanedPair =
+        typeof parsed.pair === "string" && parsed.pair.trim()
+          ? parsed.pair.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 20)
+          : null;
+      const isBinaryPlatform = parsed.is_binary_platform === true;
+      const cleanedMarket = ["Forex", "Crypto", "Stocks", "Indices"].includes(parsed.market)
+        ? (parsed.market as string)
+        : null;
+      const positionDetectionRaw: ChartPositionDetectionResult = isBinaryPlatform
+        ? {
+            status: "none",
+            source: "chart_meta",
+            positions: [],
+            current_price: null,
+            ignored_pending_orders: [],
+            ignored_historical_markers: [],
+            reason: "binary_platform",
+            clarification_needed: false,
+            image_sha256: imageSha256,
+            verified: true,
+          }
+        : parseChartPositionExtraction(parsed, {
+            fallbackPair: cleanedPair,
+            source: "chart_meta",
+            imageSha256,
+            verified: true,
+          });
+      const positionDetection = isBinaryPlatform
+        ? positionDetectionRaw
+        : reverifyChartPositionDetection(positionDetectionRaw, { market: cleanedMarket });
+      let positionDetectionToken: string | null = null;
+      let attestedDetection = positionDetection;
+      try {
+        positionDetectionToken = await signChartPositionDetection({
+          userId: context.userId,
+          imageSha256,
+          detection: positionDetection,
+        });
+      } catch (signErr: any) {
+        console.error("detectChartMeta signing failed closed:", signErr?.message ?? signErr);
+        attestedDetection = {
+          ...unavailableDetection,
+          reason: "position_attestation_secret_unavailable",
+        };
+      }
+
       return {
-        pair:
-          typeof parsed.pair === "string" && parsed.pair.trim()
-            ? parsed.pair.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 20)
-            : null,
+        pair: cleanedPair,
         timeframe: allowedTf.includes(tfRaw) ? tfRaw : null,
-        market: ["Forex", "Crypto", "Stocks", "Indices"].includes(parsed.market) ? parsed.market : null,
+        market: cleanedMarket,
         platform: typeof parsed.platform === "string" ? parsed.platform.trim().slice(0, 40) || null : null,
-        is_binary_platform: parsed.is_binary_platform === true,
+        is_binary_platform: isBinaryPlatform,
         binary_timer:
           typeof parsed.binary_timer === "string" && parsed.binary_timer.trim()
             ? parsed.binary_timer.trim().slice(0, 30)
             : null,
         confidence: typeof parsed.confidence === "number" ? parsed.confidence : 0,
+        image_sha256: imageSha256,
+        position_detection: attestedDetection,
+        position_detection_token: positionDetectionToken,
       };
     } catch (e) {
       console.error("detectChartMeta failed", e);
@@ -377,6 +489,9 @@ export const detectChartMeta = createServerFn({ method: "POST" })
         is_binary_platform: false,
         binary_timer: null,
         confidence: 0,
+        image_sha256: imageSha256,
+        position_detection: unavailableDetection,
+        position_detection_token: null,
       };
     }
   });
@@ -398,8 +513,13 @@ export const shareTradeToFeed = createServerFn({ method: "POST" })
       .maybeSingle();
     if (readErr) throw readErr;
     if (!trade) throw new Error("trade_not_found");
+    const audit = (trade.scan_audit ?? {}) as Record<string, any>;
     if (
-      isOpenPositionAdvisoryResult(trade as Record<string, any>) ||
+      isOpenPositionAdvisoryResult({ ...trade, ...audit }) ||
+      audit.execution_authorized === false ||
+      audit.chart_detection_status === "suspected" ||
+      audit.chart_detection_status === "unknown" ||
+      (audit.request_context === "additional_entry" && audit.additional_entry_exposure_verified !== true) ||
       !isActionableBias(trade.trade_bias) ||
       trade.entry == null ||
       trade.sl == null ||

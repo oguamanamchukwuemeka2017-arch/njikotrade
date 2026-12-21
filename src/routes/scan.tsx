@@ -111,6 +111,7 @@ import {
 import {
   isOpenPositionAdvisoryResult,
   toPrefilledPositionDraft,
+  type ChartPositionDetectionResult,
 } from "@/lib/open-position-detection";
 
 export const Route = createFileRoute("/scan")({
@@ -211,6 +212,15 @@ function Scan() {
   const [detected, setDetected] = useState(false);
   const [binaryTimer, setBinaryTimer] = useState<string | null>(null);
   const [platform, setPlatform] = useState<string | null>(null);
+  const [chartPositionDetection, setChartPositionDetection] = useState<ChartPositionDetectionResult | null>(null);
+  const [chartPositionDetectionToken, setChartPositionDetectionToken] = useState<string | null>(null);
+  const latestDetectionRef = useRef<{
+    detection: ChartPositionDetectionResult | null;
+    token: string | null;
+  }>({ detection: null, token: null });
+  const detectSeqRef = useRef(0);
+  const detectPromiseRef = useRef<Promise<void> | null>(null);
+  const [manualPosExpanded, setManualPosExpanded] = useState(false);
   const [showManual, setShowManual] = useState(false);
   const [lotInput, setLotInput] = useState<string>("");
   const [fileData, setFileData] = useState<{ base64: string; mime: string; name: string; size: number } | null>(null);
@@ -327,6 +337,17 @@ function Scan() {
           setType(saved.trade_type);
         }
         setScanMode(saved.scan_mode === "management" ? "management" : "entry");
+        setRequestContext(
+          (saved.result as any)?.request_context === "additional_entry"
+            ? "additional_entry"
+            : "new_entry",
+        );
+        setChartPositionDetection(null);
+        setChartPositionDetectionToken(null);
+        latestDetectionRef.current = { detection: null, token: null };
+        setPositions([emptyPos()]);
+        setCurrentPrice("");
+        setManualPosExpanded(false);
         setResult({
           id: saved.trade_id,
           scanJobId: saved.scan_job_id ?? null,
@@ -372,6 +393,14 @@ function Scan() {
     mutationFn: async () => {
       if (!fileData) throw new Error("Please choose a chart screenshot first");
       if (!pair.trim()) throw new Error("Enter the pair (e.g. EURUSD)");
+      // Wait briefly if chart position detection is nearly done so the server
+      // immediately receives the signed pre-scan detection without blocking long.
+      if (detectPromiseRef.current && !latestDetectionRef.current.token) {
+        await Promise.race([
+          detectPromiseRef.current.catch(() => undefined),
+          new Promise<void>((r) => setTimeout(r, 1500)),
+        ]);
+      }
       const userLot = lotMode === "manual" && lotInput ? Number(lotInput) : undefined;
       const openPositions =
         isManagement || isAdditionalEntry
@@ -401,6 +430,8 @@ function Scan() {
         trade_type: type,
         scan_mode: scanMode,
         request_context: effectiveRequestContext,
+        chart_position_detection: latestDetectionRef.current.detection,
+        chart_position_detection_token: latestDetectionRef.current.token,
         binary_timer: type === "Binary" ? binaryTimer : null,
         platform,
         session_context: sessionCtx,
@@ -720,9 +751,17 @@ function Scan() {
     clearActiveScanJob();
     clearPendingScanRequest();
     pendingClientRequestIdRef.current = null;
+    detectSeqRef.current += 1;
+    detectPromiseRef.current = null;
     setRecoveredNotice(false);
     setScanMode("entry");
     setRequestContext("new_entry");
+    setChartPositionDetection(null);
+    setChartPositionDetectionToken(null);
+    latestDetectionRef.current = { detection: null, token: null };
+    setPositions([emptyPos()]);
+    setCurrentPrice("");
+    setManualPosExpanded(false);
     dismissedUrlTradeRef.current = urlTradeId ?? result?.id ?? null;
     setResult(null);
     void navigate({ replace: true, search: {} });
@@ -744,22 +783,28 @@ function Scan() {
     setRecoveredNotice(false);
     setError(null);
     dismissedUrlTradeRef.current = urlTradeId ?? result?.id ?? null;
+    const rawList = Array.isArray((result?.data as any)?.detected_positions) &&
+      (result?.data as any).detected_positions.length > 0
+        ? ((result?.data as any).detected_positions as any[])
+        : detectedPos && typeof detectedPos === "object"
+          ? [detectedPos]
+          : [];
     setResult(null);
     void navigate({ replace: true, search: {} });
-    if (detectedPos && typeof detectedPos === "object") {
-      const draft = toPrefilledPositionDraft(detectedPos);
-      if (draft.entry || draft.sl || draft.tp || draft.lot) {
-        setPositions([
-          {
-            ...emptyPos(),
-            dir: draft.direction,
-            entry: draft.entry,
-            sl: draft.sl,
-            tp: draft.tp,
-            lot: draft.lot,
-          },
-        ]);
-      }
+    const drafts = rawList
+      .map((item) => toPrefilledPositionDraft(item))
+      .filter((d) => Boolean(d.entry || d.sl || d.tp || d.lot));
+    if (drafts.length > 0) {
+      setPositions(
+        drafts.map((draft) => ({
+          ...emptyPos(),
+          dir: draft.direction,
+          entry: draft.entry,
+          sl: draft.sl,
+          tp: draft.tp,
+          lot: draft.lot,
+        })),
+      );
     }
     if (target === "management") {
       setScanMode("management");
@@ -1008,7 +1053,7 @@ function Scan() {
               key={m.k}
               onClick={() => {
                 setScanMode(m.k);
-                if (m.k === "management") setRequestContext("new_entry");
+                setRequestContext("new_entry");
               }}
               className={cn(
                 "rounded-xl border p-3 text-left",
@@ -1042,13 +1087,91 @@ function Scan() {
       {(isManagement || isAdditionalEntry) && (
         <div className="mt-4 rounded-2xl border border-border/60 bg-card p-4">
           <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
-            {isAdditionalEntry ? "Existing open position context (Additional Entry)" : "Your open positions"}
+            {isAdditionalEntry
+              ? "Existing open position context (Additional Entry)"
+              : chartPositionDetection?.status === "confirmed"
+                ? "Auto-detected open positions"
+                : "Your open positions"}
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
             {isAdditionalEntry
-              ? `Add your live position details below so ${AI_NAME} checks combined stacking and drawdown exposure alongside the new setup.`
-              : `Optional — if your screenshot shows several position lines and SL/TP markers (MT4/MT5 multi-position view), ${AI_NAME} will read them all off the chart. Add them manually below for a precise call on each one.`}
+              ? chartPositionDetection?.status === "confirmed"
+                ? `Chart positions were detected automatically (${chartPositionDetection.positions.length}). Review or refine them below so ${AI_NAME} checks combined stacking and drawdown exposure.`
+                : `Add or confirm your live position details below so ${AI_NAME} checks combined stacking and drawdown exposure alongside the new setup.`
+              : chartPositionDetection?.status === "confirmed"
+                ? `${AI_NAME} extracted ${chartPositionDetection.positions.length} open position(s) from your screenshot automatically. Expand below only if you need to adjust a number.`
+                : `${AI_NAME} reads visible open positions off your chart automatically. You can also type or edit fields below if any label is cropped or obscured.`}
           </p>
+          {isManagement && chartPositionDetection?.status === "confirmed" && chartPositionDetection.positions.length > 0 && (
+            <div className="mt-2.5 space-y-1.5 rounded-xl border border-primary/35 bg-primary/5 p-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-widest text-primary">
+                  Detected from screenshot
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setManualPosExpanded((v) => !v)}
+                  className="text-[11px] font-semibold text-primary underline underline-offset-2"
+                >
+                  {manualPosExpanded ? "Hide editor" : "Edit manually"}
+                </button>
+              </div>
+              {chartPositionDetection.positions.map((dp, idx) => (
+                <div key={idx} className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="rounded-full border border-primary/40 bg-background px-2 py-0.5 font-semibold">
+                      {dp.direction ?? "Position"}
+                    </span>
+                    {dp.lot_size != null && (
+                      <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 font-semibold">
+                        {dp.lot_size} lots
+                      </span>
+                    )}
+                    {dp.entry != null && (
+                      <span
+                        className={cn(
+                          "rounded-full border bg-background px-2 py-0.5",
+                          dp.numeric_verification?.uncertain_fields?.includes("entry")
+                            ? "border-warning font-semibold text-warning"
+                            : "border-border/60",
+                        )}
+                      >
+                        Entry {dp.entry}
+                        {dp.numeric_verification?.uncertain_fields?.includes("entry") ? " (?)" : ""}
+                      </span>
+                    )}
+                    {dp.sl != null && (
+                      <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                        SL {dp.sl}
+                      </span>
+                    )}
+                    {dp.tp != null && (
+                      <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                        TP {dp.tp}
+                      </span>
+                    )}
+                    {dp.floating_pnl != null && (
+                      <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                        {dp.floating_pnl >= 0 ? "+" : ""}{dp.floating_pnl} {dp.floating_pnl_currency ?? "USD"}
+                      </span>
+                    )}
+                  </div>
+                  {dp.numeric_verification && dp.numeric_verification.status !== "verified" && dp.numeric_verification.message && (
+                    <div
+                      className={cn(
+                        "rounded-lg border px-2.5 py-1.5 text-[11px] leading-snug",
+                        dp.numeric_verification.status === "inconsistent"
+                          ? "border-warning/50 bg-warning/10 text-warning"
+                          : "border-border/60 bg-background text-muted-foreground",
+                      )}
+                    >
+                      {dp.numeric_verification.message}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           {isManagement && (
           <div className="mt-3 rounded-xl border border-primary/40 bg-primary/5 p-3">
             <label className="text-[10px] font-bold uppercase tracking-widest text-primary">
@@ -1070,6 +1193,8 @@ function Scan() {
             </p>
           </div>
           )}
+          {(!isManagement || manualPosExpanded || chartPositionDetection?.status !== "confirmed") && (
+          <>
           <div className="mt-3 space-y-3">
             {positions.map((p, idx) => {
               const set = (patch: Partial<PosForm>) =>
@@ -1107,15 +1232,23 @@ function Scan() {
                       ))}
                     </div>
                     {([
-                      { label: "Entry price", k: "entry" as const, ph: "1.0850" },
-                      { label: "Current SL", k: "sl" as const, ph: "1.0820" },
-                      { label: "Original SL (if moved)", k: "originalSl" as const, ph: "1.0800 (optional)" },
-                      { label: "Current TP", k: "tp" as const, ph: "1.0920" },
-                      { label: "Lot size", k: "lot" as const, ph: "0.10" },
-                    ]).map((f) => (
+                      { label: "Entry price", k: "entry" as const, ph: "1.0850", fieldKey: "entry" as const },
+                      { label: "Current SL", k: "sl" as const, ph: "1.0820", fieldKey: null },
+                      { label: "Original SL (if moved)", k: "originalSl" as const, ph: "1.0800 (optional)", fieldKey: null },
+                      { label: "Current TP", k: "tp" as const, ph: "1.0920", fieldKey: null },
+                      { label: "Lot size", k: "lot" as const, ph: "0.10", fieldKey: "lot_size" as const },
+                    ]).map((f) => {
+                      const flaggedFields = chartPositionDetection?.positions?.[idx]?.numeric_verification?.uncertain_fields ?? [];
+                      const isFlagged = Boolean(f.fieldKey && flaggedFields.includes(f.fieldKey));
+                      return (
                       <div key={f.k}>
-                        <label className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
-                          {f.label}
+                        <label
+                          className={cn(
+                            "text-[10px] font-bold uppercase tracking-widest",
+                            isFlagged ? "text-warning" : "text-muted-foreground",
+                          )}
+                        >
+                          {f.label}{isFlagged ? " (Confirm)" : ""}
                         </label>
                         <input
                           type="number"
@@ -1124,10 +1257,14 @@ function Scan() {
                           value={p[f.k]}
                           onChange={(e) => set({ [f.k]: e.target.value } as Partial<PosForm>)}
                           placeholder={f.ph}
-                          className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                          className={cn(
+                            "mt-1 w-full rounded-xl border bg-background px-3 py-2 text-sm outline-none focus:border-primary",
+                            isFlagged ? "border-warning/70" : "border-border/60",
+                          )}
                         />
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -1140,6 +1277,8 @@ function Scan() {
             >
               + Add another position
             </button>
+          )}
+          </>
           )}
         </div>
       )}
@@ -1314,33 +1453,81 @@ function Scan() {
               // (possibly stale) File blob URL.
               setPreview(`data:${mime};base64,${base64}`);
               setReading(false);
-              // Try to read pair + timeframe straight off the chart's labels.
+              // Try to read pair + timeframe + open positions straight off the chart.
+              const seq = ++detectSeqRef.current;
               setDetected(false);
               setShowManual(false);
+              setChartPositionDetection(null);
+              setChartPositionDetectionToken(null);
+              latestDetectionRef.current = { detection: null, token: null };
+              setRequestContext("new_entry");
+              setPositions([emptyPos()]);
+              setCurrentPrice("");
+              setManualPosExpanded(false);
               setDetecting(true);
               // Detection runs in the background so the rest of the form is
               // usable (and Analyze can fire) without waiting on the vision pass.
-              void (async () => {
+              detectPromiseRef.current = (async () => {
                 try {
                   const meta = await detectFn({ data: { image_base64: base64, image_mime: mime } });
-                setBinaryTimer(meta?.binary_timer ?? null);
-                setPlatform(meta?.platform ?? null);
-                // Binary platform screenshots always grade as a Binary contract.
-                if (meta?.is_binary_platform) setType("Binary");
-                if (meta?.pair && meta?.timeframe && (meta.confidence ?? 0) >= 0.7) {
-                  setPair(meta.pair);
-                  setTimeframe(meta.timeframe);
-                  setDetected(true);
-                  if (meta.market && market === "Auto-Detect") setMarket(meta.market);
-                } else {
-                  if (meta?.pair) setPair(meta.pair);
-                  if (meta?.timeframe) setTimeframe(meta.timeframe);
-                  setShowManual(true);
-                }
+                  if (detectSeqRef.current !== seq) return;
+                  setBinaryTimer(meta?.binary_timer ?? null);
+                  setPlatform(meta?.platform ?? null);
+                  // Binary platform screenshots always grade as a Binary contract.
+                  if (meta?.is_binary_platform) setType("Binary");
+                  if (meta?.pair && meta?.timeframe && (meta.confidence ?? 0) >= 0.7) {
+                    setPair(meta.pair);
+                    setTimeframe(meta.timeframe);
+                    setDetected(true);
+                    if (meta.market && market === "Auto-Detect") setMarket(meta.market);
+                  } else {
+                    if (meta?.pair) setPair(meta.pair);
+                    if (meta?.timeframe) setTimeframe(meta.timeframe);
+                    setShowManual(true);
+                  }
+                  const posDet = (meta as any)?.position_detection as ChartPositionDetectionResult | undefined;
+                  const posTok = typeof (meta as any)?.position_detection_token === "string"
+                    ? ((meta as any).position_detection_token as string)
+                    : null;
+                  if (posDet) {
+                    setChartPositionDetection(posDet);
+                    setChartPositionDetectionToken(posTok);
+                    latestDetectionRef.current = { detection: posDet, token: posTok };
+                    if (posDet.status === "confirmed" && posDet.positions.length > 0) {
+                      const drafts = posDet.positions.map((item) => toPrefilledPositionDraft(item));
+                      setPositions(
+                        drafts.map((draft) => ({
+                          ...emptyPos(),
+                          dir: draft.direction,
+                          entry: draft.entry,
+                          sl: draft.sl,
+                          tp: draft.tp,
+                          lot: draft.lot,
+                        })),
+                      );
+                      const hasNumericIssue = posDet.positions.some(
+                        (item) =>
+                          item.numeric_verification?.status === "inconsistent" ||
+                          item.numeric_verification?.status === "unverified_missing_fields",
+                      );
+                      if (hasNumericIssue) {
+                        setManualPosExpanded(true);
+                      }
+                    }
+                    if (
+                      typeof posDet.current_price === "number" &&
+                      Number.isFinite(posDet.current_price)
+                    ) {
+                      setCurrentPrice(String(posDet.current_price));
+                    }
+                  }
                 } catch {
+                  if (detectSeqRef.current !== seq) return;
                   setShowManual(true);
                 } finally {
-                  setDetecting(false);
+                  if (detectSeqRef.current === seq) {
+                    setDetecting(false);
+                  }
                 }
               })();
             } catch (err: any) {
@@ -1365,6 +1552,15 @@ function Scan() {
             <button
               onClick={(e) => {
                 e.stopPropagation();
+                detectSeqRef.current += 1;
+                detectPromiseRef.current = null;
+                setChartPositionDetection(null);
+                setChartPositionDetectionToken(null);
+                latestDetectionRef.current = { detection: null, token: null };
+                setRequestContext("new_entry");
+                setPositions([emptyPos()]);
+                setCurrentPrice("");
+                setManualPosExpanded(false);
                 setFileData(null);
                 setPreview(null);
               }}
@@ -1392,6 +1588,43 @@ function Scan() {
         <div className="mt-3 flex items-center gap-2 rounded-xl border border-border/60 bg-card px-3 py-2 text-xs text-muted-foreground">
           <Loader2 className="h-3.5 w-3.5 animate-spin" /> Reading pair &amp; timeframe from the chart…
         </div>
+      )}
+
+      {!detecting && fileData && !isManagement && type !== "Binary" &&
+        (chartPositionDetection?.status === "confirmed" || chartPositionDetection?.status === "suspected") && (
+          <div className="mt-3 rounded-xl border border-warning/50 bg-warning/10 px-3 py-2.5 text-xs">
+            <div className="flex items-center gap-1.5 font-bold text-warning">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              {chartPositionDetection.status === "confirmed"
+                ? `Open position detected on chart (${chartPositionDetection.positions.length})`
+                : "Possible open position markers spotted on chart"}
+            </div>
+            {chartPositionDetection.positions.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+                {chartPositionDetection.positions.map((dp, idx) => (
+                  <div key={idx} className="space-y-1">
+                    <span className="inline-block rounded-full border border-warning/40 bg-background px-2 py-0.5 font-semibold">
+                      {[
+                        dp.direction ?? "Position",
+                        dp.lot_size != null ? `${dp.lot_size} lots` : null,
+                        dp.entry != null ? `@ ${dp.entry}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                    {dp.numeric_verification && dp.numeric_verification.status !== "verified" && dp.numeric_verification.message && (
+                      <div className="text-[11px] leading-snug text-warning">
+                        {dp.numeric_verification.message}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+              &quot;New setup&quot; grades the market but withholds conflicting live/pending orders while a position is open. Switch to &quot;I&apos;m already in a trade&quot; to manage it, or enable &quot;Additional entry&quot; above.
+            </p>
+          </div>
       )}
 
       {!detecting && fileData && detected && !showManual && (
@@ -1711,6 +1944,23 @@ export function ScanResultView({
     (data as any)?.detected_position && typeof (data as any).detected_position === "object"
       ? ((data as any).detected_position as Record<string, any>)
       : null;
+  const detectedPositionsList: Record<string, any>[] =
+    Array.isArray((data as any)?.detected_positions) && (data as any).detected_positions.length > 0
+      ? ((data as any).detected_positions as Record<string, any>[])
+      : detectedPos && (detectedPos.status === "confirmed" || detectedPos.status === "suspected")
+        ? [detectedPos]
+        : [];
+  const marketOpp =
+    (data as any)?.market_opportunity && typeof (data as any).market_opportunity === "object"
+      ? ((data as any).market_opportunity as Record<string, any>)
+      : null;
+  const chartDetectionStatus = (data as any)?.chart_detection_status as
+    | "confirmed"
+    | "suspected"
+    | "none"
+    | "unknown"
+    | undefined;
+  const executionStatus = String((data as any)?.execution_status ?? "");
   const additionalEntryContext =
     (data as any)?.request_context === "additional_entry" &&
     (data as any)?.additional_entry_context &&
@@ -1932,68 +2182,148 @@ export function ScanResultView({
       />
 
       {openPosAdvisory && (
-        <div className="rounded-2xl border border-warning/50 bg-warning/10 p-4">
-          <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-warning">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            {detectedPos?.status === "suspected"
-              ? "Possible open trade requires clarification"
-              : "Existing open position detected on chart"}
-          </div>
-          {detectedPos && (detectedPos.direction || detectedPos.entry != null || detectedPos.sl != null || detectedPos.tp != null || detectedPos.lot_size != null) && (
-            <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
-              {detectedPos.direction && (
-                <span className="rounded-full border border-warning/40 bg-background px-2 py-0.5 font-semibold">
-                  {String(detectedPos.direction)}
-                </span>
-              )}
-              {detectedPos.lot_size != null && (
-                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 font-semibold">
-                  {String(detectedPos.lot_size)} lots
-                </span>
-              )}
-              {detectedPos.entry != null && (
-                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
-                  Entry {String(detectedPos.entry)}
-                </span>
-              )}
-              {detectedPos.sl != null && (
-                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
-                  SL {String(detectedPos.sl)}
-                </span>
-              )}
-              {detectedPos.tp != null && (
-                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
-                  TP {String(detectedPos.tp)}
-                </span>
-              )}
+        <div className="space-y-3">
+          <div className="rounded-2xl border border-warning/50 bg-warning/10 p-4">
+            <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-warning">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              {chartDetectionStatus === "unknown"
+                ? "Could not verify open broker exposure"
+                : executionStatus === "additional_entry_unverified_exposure"
+                  ? "Existing position details needed for additional entry"
+                  : detectedPos?.status === "suspected"
+                    ? "Possible open trade requires clarification"
+                    : detectedPositionsList.length > 1
+                      ? `${detectedPositionsList.length} existing open positions detected on chart`
+                      : "Existing open position detected on chart"}
             </div>
-          )}
-          <p className="mt-2 text-xs leading-relaxed text-foreground">
-            {noEntryReason ||
-              detectedPos?.advisory_message ||
-              "An active trade was spotted on this chart, so no duplicate or conflicting entry was graded."}
-          </p>
-          {(onReviewInManagement || onCheckAdditionalEntry) && (
-            <div className="mt-3 flex flex-wrap gap-2">
-              {onReviewInManagement && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="hero"
-                  onClick={() => onReviewInManagement(detectedPos)}
-                >
-                  Review in &quot;I&apos;m already in a trade&quot;
-                </Button>
-              )}
-              {onCheckAdditionalEntry && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onCheckAdditionalEntry(detectedPos)}
-                >
-                  Check explicit additional entry
-                </Button>
+            {detectedPositionsList.length > 0 && (
+              <div className="mt-2 space-y-2">
+                {detectedPositionsList.map((posItem, idx) => {
+                  const nv =
+                    posItem.numeric_verification && typeof posItem.numeric_verification === "object"
+                      ? (posItem.numeric_verification as Record<string, any>)
+                      : null;
+                  const entryUncertain = Boolean(
+                    Array.isArray(nv?.uncertain_fields) && nv.uncertain_fields.includes("entry"),
+                  );
+                  return (
+                  <div key={idx} className="space-y-1">
+                    <div className="flex flex-wrap gap-1.5 text-[11px]">
+                      {posItem.direction && (
+                        <span className="rounded-full border border-warning/40 bg-background px-2 py-0.5 font-semibold">
+                          {String(posItem.direction)}
+                        </span>
+                      )}
+                      {posItem.lot_size != null && (
+                        <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 font-semibold">
+                          {String(posItem.lot_size)} lots
+                        </span>
+                      )}
+                      {posItem.entry != null && (
+                        <span
+                          className={cn(
+                            "rounded-full border bg-background px-2 py-0.5",
+                            entryUncertain ? "border-warning font-semibold text-warning" : "border-border/60",
+                          )}
+                        >
+                          Entry {String(posItem.entry)}
+                          {entryUncertain ? " (needs confirmation)" : ""}
+                        </span>
+                      )}
+                      {posItem.sl != null && (
+                        <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                          SL {String(posItem.sl)}
+                        </span>
+                      )}
+                      {posItem.tp != null && (
+                        <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                          TP {String(posItem.tp)}
+                        </span>
+                      )}
+                      {posItem.floating_pnl != null && (
+                        <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                          {Number(posItem.floating_pnl) >= 0 ? "+" : ""}
+                          {String(posItem.floating_pnl)} {String(posItem.floating_pnl_currency ?? "USD")}
+                        </span>
+                      )}
+                    </div>
+                    {nv && nv.status !== "verified" && typeof nv.message === "string" && (
+                      <div className="rounded-lg border border-warning/40 bg-background/80 px-2.5 py-1.5 text-[11px] leading-snug text-warning">
+                        {nv.message}
+                      </div>
+                    )}
+                  </div>
+                  );
+                })}
+              </div>
+            )}
+            <p className="mt-2 text-xs leading-relaxed text-foreground">
+              {noEntryReason ||
+                detectedPos?.advisory_message ||
+                "Execution instructions are withheld until position exposure is verified."}
+            </p>
+            {(onReviewInManagement || onCheckAdditionalEntry) && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {onReviewInManagement && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="hero"
+                    onClick={() => onReviewInManagement(detectedPos ?? detectedPositionsList[0])}
+                  >
+                    Review in &quot;I&apos;m already in a trade&quot;
+                  </Button>
+                )}
+                {onCheckAdditionalEntry && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onCheckAdditionalEntry(detectedPos ?? detectedPositionsList[0])}
+                  >
+                    Check explicit additional entry
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {marketOpp && (marketOpp.bias || marketOpp.alignment_explanation) && (
+            <div className="rounded-2xl border border-border/60 bg-card p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+                  Market opportunity assessment
+                </span>
+                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Execution withheld
+                </span>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                {marketOpp.bias && (
+                  <span className="rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 font-bold text-primary">
+                    {String(marketOpp.bias)}
+                  </span>
+                )}
+                {marketOpp.order_type && (
+                  <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 font-semibold">
+                    {String(marketOpp.order_type)}
+                  </span>
+                )}
+                {marketOpp.alignment && (
+                  <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 capitalize">
+                    {String(marketOpp.alignment)}
+                  </span>
+                )}
+                {marketOpp.gates_passed != null && marketOpp.gates_total != null && (
+                  <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                    {String(marketOpp.gates_passed)}/{String(marketOpp.gates_total)} gates
+                  </span>
+                )}
+              </div>
+              {marketOpp.alignment_explanation && (
+                <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+                  {String(marketOpp.alignment_explanation)}
+                </p>
               )}
             </div>
           )}
