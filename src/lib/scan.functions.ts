@@ -2,7 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { AnalyzeInput } from "@/lib/scan-schemas";
-import { isActionableBias, MANAGEMENT_SCAN_FEE, normalizePair, TRADE_TYPE_COSTS } from "@/lib/scan-shared";
+import { isActionableBias, MANAGEMENT_CONTINUATION_FEE, MANAGEMENT_SCAN_FEE, normalizePair, TRADE_TYPE_COSTS } from "@/lib/scan-shared";
 import { evaluateScanEntitlement } from "@/lib/scan-entitlement";
 import {
   isOpenPositionAdvisoryResult,
@@ -59,13 +59,16 @@ export const recordPriorOutcome = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+const ClientRequestFields = {
+  client_request_id: z.string().min(8).max(100).optional(),
+  expected_cost: z.number().int().min(1).max(500).optional(),
+};
+
 /** Synchronous grading path (used when the chart could not be persisted to storage). */
 export const analyzeChart = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((data: unknown) =>
-    AnalyzeInput.extend({
-      client_request_id: z.string().min(8).max(100).optional(),
-    }).parse(data),
+    AnalyzeInput.extend(ClientRequestFields).parse(data),
   )
   .handler(async ({ data, context }) => {
     const { runAnalysis } = await import("@/lib/scan-engine.server");
@@ -77,6 +80,114 @@ export const analyzeChart = createServerFn({ method: "POST" })
     });
   });
 
+export type ManagementContinuationEligibility = {
+  eligible: boolean;
+  fee: number;
+  standard_fee: number;
+  credit_applied: number;
+  combined_total_fee: number;
+  source_charge_id: string | null;
+  source_trade_id: string | null;
+  expires_at: string | null;
+};
+
+const DEFAULT_CONTINUATION_ELIGIBILITY: ManagementContinuationEligibility = {
+  eligible: false,
+  fee: MANAGEMENT_SCAN_FEE,
+  standard_fee: MANAGEMENT_SCAN_FEE,
+  credit_applied: 0,
+  combined_total_fee: MANAGEMENT_SCAN_FEE,
+  source_charge_id: null,
+  source_trade_id: null,
+  expires_at: null,
+};
+
+async function sha256HexFromBytes(bytes: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function resolveManagementContinuationEligibilityForInput(args: {
+  userId: string;
+  pair: string;
+  timeframe: string;
+  imagePath?: string | null;
+  imageBase64?: string | null;
+}): Promise<ManagementContinuationEligibility> {
+  const normPair = normalizePair(args.pair) || args.pair.trim().toUpperCase();
+  const normTf = args.timeframe.trim().toUpperCase();
+  if (!normPair || !normTf) return DEFAULT_CONTINUATION_ELIGIBILITY;
+
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  let imageSha256: string | null = null;
+
+  if (args.imagePath) {
+    const cleanPath = args.imagePath.trim();
+    if (!cleanPath.startsWith(`${args.userId}/`)) {
+      throw new Error("forbidden_image_path");
+    }
+    const { data: file, error: dlErr } = await supabaseAdmin.storage
+      .from("chart-uploads")
+      .download(cleanPath);
+    if (dlErr || !file) return DEFAULT_CONTINUATION_ELIGIBILITY;
+    imageSha256 = await sha256HexFromBytes(await file.arrayBuffer());
+  } else if (args.imageBase64) {
+    const { computeImageSha256 } = await import("@/lib/position-extraction.server");
+    imageSha256 = await computeImageSha256(args.imageBase64);
+  }
+
+  if (!imageSha256) return DEFAULT_CONTINUATION_ELIGIBILITY;
+
+  const { data: rpcRes, error: rpcErr } = await (supabaseAdmin as any).rpc(
+    "check_management_continuation_eligibility",
+    {
+      _user_id: args.userId,
+      _pair: normPair,
+      _timeframe: normTf,
+      _image_sha256: imageSha256,
+    },
+  );
+  if (rpcErr || !rpcRes || typeof rpcRes !== "object") {
+    return DEFAULT_CONTINUATION_ELIGIBILITY;
+  }
+
+  const eligible = Boolean((rpcRes as any).eligible);
+  return {
+    eligible,
+    fee: eligible ? Number((rpcRes as any).fee ?? MANAGEMENT_CONTINUATION_FEE) : MANAGEMENT_SCAN_FEE,
+    standard_fee: Number((rpcRes as any).standard_fee ?? MANAGEMENT_SCAN_FEE),
+    credit_applied: eligible ? Number((rpcRes as any).credit_applied ?? MANAGEMENT_SCAN_FEE - MANAGEMENT_CONTINUATION_FEE) : 0,
+    combined_total_fee: Number((rpcRes as any).combined_total_fee ?? MANAGEMENT_SCAN_FEE),
+    source_charge_id: ((rpcRes as any).source_charge_id as string | null) ?? null,
+    source_trade_id: ((rpcRes as any).source_trade_id as string | null) ?? null,
+    expires_at: ((rpcRes as any).expires_at as string | null) ?? null,
+  };
+}
+
+export const checkManagementContinuationEligibility = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) =>
+    z
+      .object({
+        pair: z.string().min(1).max(40),
+        timeframe: z.string().min(1).max(16),
+        image_path: z.string().min(1).max(300).optional().nullable(),
+        image_base64: z.string().min(1).optional().nullable(),
+      })
+      .parse(data),
+  )
+  .handler(async ({ data, context }) =>
+    resolveManagementContinuationEligibilityForInput({
+      userId: context.userId,
+      pair: data.pair,
+      timeframe: data.timeframe,
+      imagePath: data.image_path ?? null,
+      imageBase64: data.image_base64 ?? null,
+    }),
+  );
+
 /** Queue a scan. Returns immediately so a slow grading call never blocks the request. */
 export const enqueueScan = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -84,7 +195,7 @@ export const enqueueScan = createServerFn({ method: "POST" })
     AnalyzeInput.omit({ image_base64: true })
       .extend({
         image_path: z.string().min(1).max(300),
-        client_request_id: z.string().min(8).max(100).optional(),
+        ...ClientRequestFields,
       })
       .parse(data),
   )
@@ -151,8 +262,22 @@ export const enqueueScan = createServerFn({ method: "POST" })
     const { data: profRows, error: profErr } = await context.supabase.rpc("get_my_profile");
     if (profErr) throw profErr;
     const profile = (profRows as any[])?.[0] ?? null;
-    const cost = data.scan_mode === "management" ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[data.trade_type];
+    let cost = data.scan_mode === "management" ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[data.trade_type];
+    if (data.scan_mode === "management" && data.image_path) {
+      const eligibility = await resolveManagementContinuationEligibilityForInput({
+        userId: context.userId,
+        pair: data.pair,
+        timeframe: data.timeframe,
+        imagePath: data.image_path,
+      }).catch(() => null);
+      if (eligibility?.eligible) {
+        cost = eligibility.fee;
+      }
+    }
     const entitlement = evaluateScanEntitlement(profile, cost);
+    if (!entitlement.freeActive && typeof data.expected_cost === "number" && cost > data.expected_cost) {
+      throw new Error("continuation_price_changed");
+    }
     if (!entitlement.canScan) {
       throw new Error("subscription_required");
     }

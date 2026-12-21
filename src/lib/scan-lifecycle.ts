@@ -122,7 +122,8 @@ export function matchesIdempotentScanInput(
     exReqCtx === nxReqCtx &&
     normStr(ex.market) === normStr(nx.market) &&
     normStr(ex.image_path) === normStr(nx.image_path) &&
-    normStr(ex.binary_timer) === normStr(nx.binary_timer)
+    normStr(ex.binary_timer) === normStr(nx.binary_timer) &&
+    (ex.expected_cost ?? null) === (nx.expected_cost ?? null)
   );
 }
 
@@ -201,6 +202,9 @@ export function formatScanErrorMessage(
   meta?: ScanErrorMeta,
 ): string {
   const msg = String(codeOrMessage || "");
+  if (msg.includes("continuation_price_changed")) {
+    return "Your 25 CR continuation window expired or was already claimed. Tap again to confirm a standard 40 CR management check.";
+  }
   if (msg.includes("subscription_required")) {
     return "All 3 free onboarding scans used — subscribe or fund your wallet to continue";
   }
@@ -325,6 +329,36 @@ export function buildSavedScanResultFromTradeRow(trade: Record<string, any>): Re
     request_context: audit.request_context ?? sources.request_context ?? undefined,
     open_position_detected: Boolean(audit.open_position_detected ?? sources.open_position_detected),
     additional_entry_context: sources.additional_entry_context ?? undefined,
+    charged_credits:
+      typeof sources.charged_credits === "number" ? sources.charged_credits : undefined,
+    refunded_credits:
+      typeof sources.refunded_credits === "number" ? sources.refunded_credits : undefined,
+    refund_requested_credits:
+      typeof sources.refund_requested_credits === "number"
+        ? sources.refund_requested_credits
+        : undefined,
+    refund_non_restorable_credits:
+      typeof sources.refund_non_restorable_credits === "number"
+        ? sources.refund_non_restorable_credits
+        : undefined,
+    partial_refund_status:
+      typeof sources.partial_refund_status === "string" ? sources.partial_refund_status : undefined,
+    partial_refund_wallet_credits:
+      typeof sources.partial_refund_wallet_credits === "number"
+        ? sources.partial_refund_wallet_credits
+        : undefined,
+    partial_refund_subscription_credits:
+      typeof sources.partial_refund_subscription_credits === "number"
+        ? sources.partial_refund_subscription_credits
+        : undefined,
+    continuation_credit_applied:
+      typeof audit.continuation_credit_applied === "number"
+        ? audit.continuation_credit_applied
+        : typeof sources.continuation_credit_applied === "number"
+          ? sources.continuation_credit_applied
+          : undefined,
+    continuation_source_charge_id:
+      audit.continuation_source_charge_id ?? sources.continuation_source_charge_id ?? undefined,
     pending_order_type: trade.pending_order_type,
     pending_entry: trade.pending_entry,
     pending_stop_loss: trade.pending_sl,

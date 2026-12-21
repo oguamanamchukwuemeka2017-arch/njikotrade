@@ -56,6 +56,7 @@ vi.mock("@/lib/scan-field-map.server", () => ({
 }));
 
 vi.mock("@/lib/position-extraction.server", () => ({
+  computeImageSha256: async () => "sha-int05a",
   resolveVerifiedChartPositionDetection: async () => ({
     detection: {
       status: engineState.chartDetectionStatus,

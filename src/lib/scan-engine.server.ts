@@ -57,7 +57,7 @@ import {
   reverifyChartPositionDetection,
   type RequestContext,
 } from "@/lib/open-position-detection";
-import { resolveVerifiedChartPositionDetection } from "@/lib/position-extraction.server";
+import { computeImageSha256, resolveVerifiedChartPositionDetection } from "@/lib/position-extraction.server";
 import {
   buildManagementCoachAndExposureSummary,
   buildManagementInstruction,
@@ -136,6 +136,10 @@ export type AnalyzeResult = {
   lot_sizing_mode?: string;
   charged_credits?: number;
   refunded_credits?: number;
+  continuation_credit_applied?: number;
+  continuation_source_charge_id?: string | null;
+  management_continuation_eligible?: boolean;
+  management_continuation_expires_at?: string | null;
   low_clarity_refund?: boolean;
   free_scan?: boolean;
   free_scans_remaining?: number;
@@ -288,12 +292,21 @@ async function authorizeScanDebit(args: {
   description: string;
   executionToken: string | null;
   clientRequestId?: string | null;
+  scanMode?: "entry" | "management";
+  pair?: string | null;
+  timeframe?: string | null;
+  imageSha256?: string | null;
+  expectedCost?: number | null;
   profile: any;
 }): Promise<{
   alreadyCompleted?: boolean;
   completedTradeId?: string | null;
   chargeId: string | null;
   usedFreeScan: boolean;
+  effectiveCost: number | null;
+  continuationCreditApplied: number;
+  continuationSourceChargeId: string | null;
+  continuationExpiresAt: string | null;
   freeScansLeft: number | null;
   freeScansUsed: number | null;
   freeScansLimit: number | null;
@@ -307,6 +320,11 @@ async function authorizeScanDebit(args: {
       _description: args.description,
       _execution_token: args.executionToken,
       _idempotency_key: args.jobId ? null : (args.clientRequestId ?? null),
+      ...(args.scanMode ? { _scan_mode: args.scanMode } : {}),
+      ...(args.pair ? { _pair: args.pair } : {}),
+      ...(args.timeframe ? { _timeframe: args.timeframe } : {}),
+      ...(args.imageSha256 ? { _image_sha256: args.imageSha256 } : {}),
+      ...(typeof args.expectedCost === "number" ? { _expected_cost: args.expectedCost } : {}),
     },
   );
 
@@ -317,6 +335,10 @@ async function authorizeScanDebit(args: {
         completedTradeId: String(authRes.trade_id),
         chargeId: (authRes.charge_id as string | null) ?? null,
         usedFreeScan: false,
+        effectiveCost: null,
+        continuationCreditApplied: 0,
+        continuationSourceChargeId: null,
+        continuationExpiresAt: null,
         freeScansLeft: null,
         freeScansUsed: null,
         freeScansLimit: null,
@@ -329,6 +351,10 @@ async function authorizeScanDebit(args: {
           completedTradeId: String(authRes.trade_id),
           chargeId: (authRes.charge_id as string | null) ?? null,
           usedFreeScan: false,
+          effectiveCost: null,
+          continuationCreditApplied: 0,
+          continuationSourceChargeId: null,
+          continuationExpiresAt: null,
           freeScansLeft: null,
           freeScansUsed: null,
           freeScansLimit: null,
@@ -340,6 +366,15 @@ async function authorizeScanDebit(args: {
       return {
         chargeId: (authRes.charge_id as string | null) ?? null,
         usedFreeScan: Boolean(authRes.used_free_scan),
+        effectiveCost:
+          typeof authRes.effective_cost === "number" ? Number(authRes.effective_cost) : null,
+        continuationCreditApplied:
+          typeof authRes.continuation_credit_applied === "number"
+            ? Number(authRes.continuation_credit_applied)
+            : 0,
+        continuationSourceChargeId:
+          (authRes.continuation_source_charge_id as string | null) ?? null,
+        continuationExpiresAt: (authRes.continuation_expires_at as string | null) ?? null,
         freeScansLeft: authRes.remaining != null ? Number(authRes.remaining) : null,
         freeScansUsed: authRes.used != null ? Number(authRes.used) : null,
         freeScansLimit: authRes.limit != null ? Number(authRes.limit) : null,
@@ -374,6 +409,9 @@ async function authorizeScanDebit(args: {
   }
 
   if (!usedFreeScan) {
+    if (typeof args.expectedCost === "number" && args.cost > args.expectedCost) {
+      throw new Error("continuation_price_changed");
+    }
     if ((args.profile as any)?.subscription_plan || (args.profile as any)?.subscription_expires_at) {
       const { error: syncErr } = await args.supabaseAdmin.rpc("sync_subscription_refill", {
         _user_id: args.userId,
@@ -399,7 +437,17 @@ async function authorizeScanDebit(args: {
     }
   }
 
-  return { chargeId: null, usedFreeScan, freeScansLeft, freeScansUsed, freeScansLimit };
+  return {
+    chargeId: null,
+    usedFreeScan,
+    effectiveCost: usedFreeScan ? 0 : args.cost,
+    continuationCreditApplied: 0,
+    continuationSourceChargeId: null,
+    continuationExpiresAt: null,
+    freeScansLeft,
+    freeScansUsed,
+    freeScansLimit,
+  };
 }
 
 async function refundScanCharge(args: {
@@ -466,6 +514,7 @@ async function persistCompletedTradeAtomically(args: {
   jobResult: any;
   partialRefundTargetRetained?: number | null;
   partialRefundReason?: string | null;
+  imageSha256?: string | null;
 }): Promise<{
   tradeId: string;
   jobCompletedAtomically: boolean;
@@ -477,6 +526,10 @@ async function persistCompletedTradeAtomically(args: {
   partialRefundStatus?: string;
   walletRefunded?: number;
   subscriptionRefunded?: number;
+  continuationCreditApplied?: number;
+  continuationSourceChargeId?: string | null;
+  managementContinuationEligible?: boolean;
+  managementContinuationExpiresAt?: string | null;
 }> {
   const baseParams: Record<string, any> = {
     _job_id: args.jobId,
@@ -486,21 +539,23 @@ async function persistCompletedTradeAtomically(args: {
     _trade: args.tradeRow,
     _job_result: args.jobResult,
   };
-  const withPartialParams =
-    args.partialRefundTargetRetained != null
+  const withPartialParams: Record<string, any> = {
+    ...baseParams,
+    ...(args.partialRefundTargetRetained != null
       ? {
-          ...baseParams,
           _partial_refund_target_retained: args.partialRefundTargetRetained,
           _partial_refund_reason: args.partialRefundReason ?? null,
         }
-      : baseParams;
+      : {}),
+    ...(args.imageSha256 ? { _image_sha256: args.imageSha256 } : {}),
+  };
 
   let { data: rpcRes, error: rpcErr } = await args.supabaseAdmin.rpc(
     "persist_completed_scan_trade",
     withPartialParams,
   );
   const inTestRuntime = Boolean(typeof process !== "undefined" && process.env?.VITEST);
-  if (rpcErr && args.partialRefundTargetRetained != null && isMissingRpcError(rpcErr) && inTestRuntime) {
+  if (rpcErr && (args.partialRefundTargetRetained != null || args.imageSha256) && isMissingRpcError(rpcErr) && inTestRuntime) {
     const fb = await args.supabaseAdmin.rpc("persist_completed_scan_trade", baseParams);
     rpcRes = fb.data;
     rpcErr = fb.error;
@@ -536,6 +591,18 @@ async function persistCompletedTradeAtomically(args: {
           typeof rpcRes.subscription_refunded === "number"
             ? rpcRes.subscription_refunded
             : undefined,
+        continuationCreditApplied:
+          typeof rpcRes.continuation_credit_applied === "number"
+            ? rpcRes.continuation_credit_applied
+            : undefined,
+        continuationSourceChargeId:
+          (rpcRes.continuation_source_charge_id as string | null) ?? undefined,
+        managementContinuationEligible:
+          typeof rpcRes.management_continuation_eligible === "boolean"
+            ? rpcRes.management_continuation_eligible
+            : undefined,
+        managementContinuationExpiresAt:
+          (rpcRes.management_continuation_expires_at as string | null) ?? undefined,
       };
     }
   }
@@ -683,6 +750,9 @@ export async function runAnalysis(
       binaryTimerMinutes != null ? timeframeForBinaryTimer(binaryTimerMinutes) : null;
     const user_timezone = profile.timezone || "WAT";
 
+    const normalizedPair = normalizePair(data.pair) || data.pair.trim().toUpperCase();
+    const serverImageSha256 = await computeImageSha256(data.image_base64);
+
     // Phase 2 + 8D-2 onboarding/paid authorization: atomically consume 1 eligible
     // onboarding free scan or deduct subscription/wallet credits under job lock.
     const debit = await authorizeScanDebit({
@@ -694,6 +764,14 @@ export async function runAnalysis(
       description: `AI ${data.trade_type} scan · ${data.pair} ${data.timeframe}`,
       executionToken: ctx.executionToken ?? null,
       clientRequestId: ctx.clientRequestId ?? null,
+      scanMode: isManagement ? "management" : "entry",
+      pair: normalizedPair,
+      timeframe: data.timeframe.trim().toUpperCase(),
+      imageSha256: serverImageSha256,
+      expectedCost:
+        typeof (data as any).expected_cost === "number" && Number.isFinite((data as any).expected_cost)
+          ? Math.trunc((data as any).expected_cost)
+          : null,
       profile,
     });
     if (debit.alreadyCompleted && debit.completedTradeId) {
@@ -715,6 +793,14 @@ export async function runAnalysis(
       throw new Error("job_already_done");
     }
     const { chargeId, usedFreeScan, freeScansLeft, freeScansUsed, freeScansLimit } = debit;
+    const effectiveCost =
+      usedFreeScan
+        ? 0
+        : typeof debit.effectiveCost === "number" && debit.effectiveCost > 0
+          ? debit.effectiveCost
+          : cost;
+    const continuationCreditApplied = usedFreeScan ? 0 : debit.continuationCreditApplied;
+    const continuationSourceChargeId = usedFreeScan ? null : debit.continuationSourceChargeId;
 
 
     const rawChartPos = isBinary
@@ -824,7 +910,6 @@ export async function runAnalysis(
     // frequency are never counted anywhere in the throttle.
     const promptNow = new Date();
     const dayStart = localDayStart(promptNow, user_timezone);
-    const normalizedPair = normalizePair(data.pair) || data.pair.trim().toUpperCase();
     const [{ data: lastClosedRows }, { data: lastOutcomeRows }] = await Promise.all([
       ctx.supabase
         .from("trades")
@@ -1112,7 +1197,7 @@ export async function runAnalysis(
         jobId: ctx.scanJobId ?? null,
         chargeId,
         userId: ctx.userId,
-        cost,
+        cost: effectiveCost,
         usedFreeScan,
         reason,
         errorCode,
@@ -1611,8 +1696,12 @@ export async function runAnalysis(
       if (typeof parsed.confidence_pct !== "number" && typeof position.confidence_pct === "number") {
         parsed.confidence_pct = position.confidence_pct;
       }
-      parsed.charged_credits = cost;
+      parsed.charged_credits = effectiveCost;
       parsed.refunded_credits = 0;
+      if (continuationCreditApplied > 0) {
+        parsed.continuation_credit_applied = continuationCreditApplied;
+        parsed.continuation_source_charge_id = continuationSourceChargeId;
+      }
       if (usedFreeScan) {
         parsed.charged_credits = 0;
         parsed.free_scan = true;
@@ -1684,6 +1773,13 @@ export async function runAnalysis(
           detected_positions: parsed.detected_positions,
           scan_job_id: ctx.scanJobId ?? null,
           ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
+          image_sha256: serverImageSha256,
+          ...(continuationCreditApplied > 0
+            ? {
+                continuation_credit_applied: continuationCreditApplied,
+                continuation_source_charge_id: continuationSourceChargeId,
+              }
+            : {}),
           reminder_sources: buildReminderSourceSnapshot(parsed, "trade_management"),
         },
         position_key: positionKey,
@@ -1731,7 +1827,15 @@ export async function runAnalysis(
         executionToken: ctx.executionToken ?? null,
         tradeRow: mgmtTradeRow,
         jobResult: parsed,
+        imageSha256: serverImageSha256,
       });
+      if (typeof persistedMgmt.chargedCredits === "number") {
+        parsed.charged_credits = persistedMgmt.chargedCredits;
+      }
+      if (typeof persistedMgmt.continuationCreditApplied === "number" && persistedMgmt.continuationCreditApplied > 0) {
+        parsed.continuation_credit_applied = persistedMgmt.continuationCreditApplied;
+        parsed.continuation_source_charge_id = persistedMgmt.continuationSourceChargeId ?? null;
+      }
       tradePersisted = true;
       await emitRunTelemetry("done", null);
       if (ctx.onAnalysisPersisted) {
@@ -1925,10 +2029,11 @@ export async function runAnalysis(
     const tradeRow = {
       user_id: ctx.userId,
       market: data.market,
-      pair: normalizePair(data.pair) || data.pair.trim().toUpperCase(),
+      pair: normalizedPair,
       timeframe: data.timeframe,
       trade_type: data.trade_type,
       status: "graded",
+      scan_mode: "entry",
       scanned_at: scannedAt,
       scan_duration_ms: Date.now() - scanStarted,
       scan_audit: {
@@ -1974,6 +2079,7 @@ export async function runAnalysis(
             : null,
         scan_job_id: ctx.scanJobId ?? null,
         ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
+        image_sha256: serverImageSha256,
         reminder_sources: buildReminderSourceSnapshot(parsed, isBinary ? "binary" : "entry"),
       },
       shared: false,
@@ -2051,7 +2157,13 @@ export async function runAnalysis(
       jobResult: parsed,
       partialRefundTargetRetained,
       partialRefundReason,
+      imageSha256: serverImageSha256,
     });
+    if (persistedEntry.managementContinuationEligible) {
+      parsed.management_continuation_eligible = true;
+      parsed.management_continuation_expires_at =
+        persistedEntry.managementContinuationExpiresAt ?? null;
+    }
     tradePersisted = true;
     if (partialRefundTargetRetained != null) {
       if (persistedEntry.partialRefundSettled) {

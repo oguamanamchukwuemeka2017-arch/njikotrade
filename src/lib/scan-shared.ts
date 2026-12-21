@@ -193,6 +193,16 @@ export function formatPartialWaitRefundBanner(data: Record<string, any> | null |
  */
 export const MANAGEMENT_SCAN_FEE = 40;
 
+/**
+ * Discounted continuation fee when following up in Trade Management within
+ * 30 minutes of a paid 15 CR existing-position advisory for the same chart.
+ * 15 CR review fee + 25 CR continuation = 40 CR combined.
+ */
+export const MANAGEMENT_CONTINUATION_FEE = 25;
+
+/** Eligibility window (30 minutes) for a paid 25 CR Trade Management continuation. */
+export const MANAGEMENT_CONTINUATION_WINDOW_MS = 30 * 60_000;
+
 export type OpenPosition = {
   direction: "Buy" | "Sell";
   entry: number;

@@ -44,6 +44,7 @@ import { SAMPLE_SCAN } from "@/lib/demo-scan";
 import sampleChart from "@/assets/sample-chart.jpg";
 import {
   analyzeChart,
+  checkManagementContinuationEligibility,
   detectChartMeta,
   shareTradeToFeed,
   enqueueScan,
@@ -101,6 +102,7 @@ import {
   TRADE_TYPE_COSTS,
   isActionableBias,
   formatPartialWaitRefundBanner,
+  MANAGEMENT_CONTINUATION_FEE,
   MANAGEMENT_SCAN_FEE,
   BINARY_MAX_INVEST_PCT,
   BINARY_RISK_NOTE,
@@ -252,6 +254,14 @@ function Scan() {
   const runJobFn = useServerFn(runScanJob);
   const jobStatusFn = useServerFn(getScanJob);
   const savedScanFn = useServerFn(getSavedScanForView);
+  const contCheckFn = useServerFn(checkManagementContinuationEligibility);
+  const [continuationOffer, setContinuationOffer] = useState<{
+    eligible: boolean;
+    fee: number;
+    creditApplied: number;
+    combinedTotalFee: number;
+    expiresAt: string | null;
+  } | null>(null);
   const dismissedUrlTradeRef = useRef<string | null>(null);
   const [queued, setQueued] = useState(false);
   const [scanPhase, setScanPhase] = useState<ScanPhase>("analyzing");
@@ -267,12 +277,16 @@ function Scan() {
 
   const isManagement = scanMode === "management";
   const isAdditionalEntry = !isManagement && type !== "Binary" && requestContext === "additional_entry";
-  const cost = isManagement ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[type];
-  const subActive = !!(profile as any)?.subscription_expires_at && new Date((profile as any).subscription_expires_at) > new Date();
-  const credits = (profile?.credits ?? 0) + (subActive ? Number((profile as any)?.subscription_credits ?? 0) : 0);
   const trial = useFreeTrial();
   const freeScans = trial.remaining;
   const isFreeScan = trial.active;
+  const cost = isManagement
+    ? continuationOffer?.eligible
+      ? continuationOffer.fee
+      : MANAGEMENT_SCAN_FEE
+    : TRADE_TYPE_COSTS[type];
+  const subActive = !!(profile as any)?.subscription_expires_at && new Date((profile as any).subscription_expires_at) > new Date();
+  const credits = (profile?.credits ?? 0) + (subActive ? Number((profile as any)?.subscription_credits ?? 0) : 0);
   const entitlement = evaluateScanEntitlement(profile, cost);
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [onboardingCheckError, setOnboardingCheckError] = useState(false);
@@ -308,6 +322,55 @@ function Scan() {
       setRetryingEligibility(false);
     }
   };
+
+  useEffect(() => {
+    setContinuationOffer(null);
+    if (!isManagement || isFreeScan || !session || !fileData || !pair.trim() || !timeframe) {
+      return;
+    }
+    let cancelled = false;
+    const timerIds: number[] = [];
+    void (async () => {
+      try {
+        const imagePath = uploadRef.current ? ((await uploadRef.current.catch(() => null)) ?? null) : null;
+        if (cancelled) return;
+        const res = await contCheckFn({
+          data: {
+            pair: pair.trim().toUpperCase(),
+            timeframe,
+            ...(imagePath ? { image_path: imagePath } : { image_base64: fileData.base64 }),
+          },
+        });
+        if (cancelled) return;
+        if (res?.eligible) {
+          setContinuationOffer({
+            eligible: true,
+            fee: Number(res.fee ?? MANAGEMENT_CONTINUATION_FEE),
+            creditApplied: Number(res.credit_applied ?? MANAGEMENT_SCAN_FEE - MANAGEMENT_CONTINUATION_FEE),
+            combinedTotalFee: Number(res.combined_total_fee ?? MANAGEMENT_SCAN_FEE),
+            expiresAt: res.expires_at ?? null,
+          });
+          if (res.expires_at) {
+            const msRemaining = new Date(res.expires_at).getTime() - Date.now();
+            if (msRemaining > 0 && msRemaining < 31 * 60_000) {
+              const id = window.setTimeout(() => {
+                if (!cancelled) setContinuationOffer(null);
+              }, msRemaining + 500);
+              timerIds.push(id);
+            }
+          }
+        } else {
+          setContinuationOffer(null);
+        }
+      } catch {
+        if (!cancelled) setContinuationOffer(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      for (const id of timerIds) window.clearTimeout(id);
+    };
+  }, [isManagement, isFreeScan, session?.user?.id, fileData, pair, timeframe, contCheckFn]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -453,6 +516,7 @@ function Scan() {
           isManagement && currentPrice && Number(currentPrice) > 0 ? Number(currentPrice) : null,
         prior_trade_outcome: priorOutcomeRef.current,
         pay_with: "credits" as const,
+        ...(isFreeScan ? {} : { expected_cost: cost }),
         ...(userLot && userLot > 0 ? { user_lot_size: userLot } : {}),
       };
       const inputSignature = [
@@ -463,6 +527,7 @@ function Scan() {
         common.scan_mode,
         common.request_context,
         common.binary_timer ?? "",
+        isFreeScan ? "free" : String(cost),
         imagePath ?? "",
         fileData.base64.slice(0, 64),
         String(fileData.base64.length),
@@ -612,6 +677,9 @@ function Scan() {
           clearPendingScanRequest();
           pendingClientRequestIdRef.current = null;
         }
+        if (msg.includes("continuation_price_changed")) {
+          setContinuationOffer(null);
+        }
         setError(
           formatScanErrorMessage(msg, cost, {
             refundConfirmed: e?.refundConfirmed,
@@ -649,13 +717,22 @@ function Scan() {
       qc.invalidateQueries({ queryKey: activeWatchesQueryKey });
     } catch (e: any) {
       const msg = String(e?.message || "");
-      if (msg.includes("subscription_required")) {
+      if (msg.includes("continuation_price_changed")) {
+        setContinuationOffer(null);
+        clearActiveScanJob();
+        clearPendingScanRequest();
+        pendingClientRequestIdRef.current = null;
+        setError(formatScanErrorMessage(msg, cost));
+      } else if (msg.includes("subscription_required")) {
         setError(formatScanErrorMessage(msg, cost));
         setPaywallOpen(true);
       } else if (msg.includes("insufficient_credits")) {
         setError(formatScanErrorMessage(msg, cost));
         openTopUpSheet({ needed: cost, reason: `This scan costs ${cost} CR.` });
       } else {
+        if (msg.includes("continuation_price_changed")) {
+          setContinuationOffer(null);
+        }
         setError(
           formatScanErrorMessage(msg, cost, {
             refundConfirmed: e?.refundConfirmed,
@@ -915,6 +992,13 @@ function Scan() {
           hasPaidEntitlement={entitlement.hasPaidEntitlement}
           onUpgrade={() => setPaywallOpen(true)}
           onReviewInManagement={(dp) => redirectToModeWithDetectedPosition("management", dp)}
+          canShowContinuationHint={Boolean(
+            !isFreeScan &&
+              fileData &&
+              (result?.data as any)?.management_continuation_eligible &&
+              (!(result?.data as any)?.management_continuation_expires_at ||
+                Date.now() < new Date((result?.data as any).management_continuation_expires_at).getTime()),
+          )}
           onCheckAdditionalEntry={(dp) => redirectToModeWithDetectedPosition("additional_entry", dp)}
         />
         )}
@@ -1056,7 +1140,14 @@ function Scan() {
         <div className="mt-2 grid grid-cols-2 gap-2">
           {[
             { k: "entry" as const, label: "New setup", sub: "Full 5-gate grade" },
-            { k: "management" as const, label: "I'm already in a trade", sub: `Flat ${MANAGEMENT_SCAN_FEE} CR` },
+            {
+              k: "management" as const,
+              label: "I'm already in a trade",
+              sub:
+                continuationOffer?.eligible && !isFreeScan
+                  ? `${continuationOffer.fee} CR continuation`
+                  : `Flat ${MANAGEMENT_SCAN_FEE} CR`,
+            },
           ].map((m) => (
             <button
               key={m.k}
@@ -1800,6 +1891,13 @@ function Scan() {
         )}
       </Button>
       )}
+      {isManagement && !isFreeScan && continuationOffer?.eligible && (
+        <div className="mt-2 rounded-xl border border-primary/35 bg-primary/10 px-3 py-2 text-[11px] font-medium text-primary">
+          {continuationOffer.creditApplied} CR review fee from this chart&apos;s existing-position
+          advisory applied — {continuationOffer.fee} CR continuation ({continuationOffer.combinedTotalFee} CR
+          combined, valid within 30 minutes).
+        </div>
+      )}
       <SubscriptionPaywallSheet
         open={paywallOpen}
         onOpenChange={setPaywallOpen}
@@ -1866,6 +1964,7 @@ export function ScanResultView({
   hasPaidEntitlement = false,
   onUpgrade,
   onReviewInManagement,
+  canShowContinuationHint = false,
   onCheckAdditionalEntry,
 }: {
   tradeId: string;
@@ -1881,6 +1980,7 @@ export function ScanResultView({
   hasPaidEntitlement?: boolean;
   onUpgrade?: () => void;
   onReviewInManagement?: (detected?: any) => void;
+  canShowContinuationHint?: boolean;
   onCheckAdditionalEntry?: (detected?: any) => void;
 }) {
   const [gatesOpen, setGatesOpen] = useState(false);
@@ -2423,6 +2523,7 @@ export function ScanResultView({
                     onClick={() => onReviewInManagement(detectedPos ?? detectedPositionsList[0])}
                   >
                     Review in &quot;I&apos;m already in a trade&quot;
+                    {canShowContinuationHint ? ` · ${MANAGEMENT_CONTINUATION_FEE} CR continuation` : ""}
                   </Button>
                 )}
                 {onCheckAdditionalEntry && (
@@ -3791,7 +3892,9 @@ export function ManagementResultView({
 
       {Number(data?.charged_credits ?? 0) > 0 && (
         <div className="rounded-2xl border border-border/60 bg-card/60 p-3 text-[11px] text-muted-foreground">
-          Management check charged {data.charged_credits} CR — lighter than a full entry scan.
+          {Number((data as any)?.continuation_credit_applied ?? 0) > 0
+            ? `Management continuation charged ${data.charged_credits} CR (${(data as any).continuation_credit_applied} CR prior review fee applied — ${Number(data.charged_credits) + Number((data as any).continuation_credit_applied)} CR combined).`
+            : `Management check charged ${data.charged_credits} CR — lighter than a full entry scan.`}
         </div>
       )}
 
