@@ -75,6 +75,17 @@ export const PENDING_VALID_STOP_MIN: Record<string, number> = {
   M1: 10, M5: 20, M15: 60, M30: 120, H1: 120, H4: 240,
 };
 
+/** Authoritative pending-order validity duration in minutes, or null when timeframe is unknown. */
+export function pendingValidMinutes(args: {
+  timeframe?: string | null;
+  orderType?: string | null;
+}): number | null {
+  const key = normalizedTfKey(args.timeframe);
+  if (!key) return null;
+  const isLimit = /limit/i.test(args.orderType ?? "");
+  return (isLimit ? PENDING_VALID_LIMIT_MIN : PENDING_VALID_STOP_MIN)[key] ?? null;
+}
+
 /** Cancel-by time for a pending order; null when the timeframe is unknown. */
 export function pendingValidUntil(args: {
   scannedAt: string | number | Date;
@@ -83,10 +94,8 @@ export function pendingValidUntil(args: {
 }): Date | null {
   const start = new Date(args.scannedAt).getTime();
   if (!Number.isFinite(start)) return null;
-  const key = normalizedTfKey(args.timeframe);
-  if (!key) return null;
-  const isLimit = /limit/i.test(args.orderType ?? "");
-  const minutes = (isLimit ? PENDING_VALID_LIMIT_MIN : PENDING_VALID_STOP_MIN)[key];
+  const minutes = pendingValidMinutes({ timeframe: args.timeframe, orderType: args.orderType });
+  if (minutes == null) return null;
   return new Date(start + minutes * 60_000);
 }
 

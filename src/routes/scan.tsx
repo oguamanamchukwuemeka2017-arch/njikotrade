@@ -78,13 +78,20 @@ import {
   type ScanPhase,
 } from "@/lib/scan-lifecycle";
 import {
+  buildCustomerAccountAutomationSummary,
+  cleanResultString,
   hasResultValue,
-  resultValue,
-  resultNumber,
-  resultRewardRatio,
+  reconcilePendingExpiryCopy,
+  resolveActualStopDistance,
   resolveDisplayRewardRatio,
   resolveDisplayScore,
+  resolveExecutionPresentationSummary,
   resolveRiskAssessmentText,
+  resultNumber,
+  resultRewardRatio,
+  resultValue,
+  sanitizeAdvisoryCopy,
+  sanitizeMisleadingStopFloorCopy,
   sanitizeSafetyUserMessage,
   showPendingResult,
 } from "@/lib/result-display";
@@ -1967,7 +1974,14 @@ export function ScanResultView({
     typeof (data as any).additional_entry_context === "object"
       ? ((data as any).additional_entry_context as Record<string, any>)
       : null;
-  const noEntryReason = sanitizeSafetyUserMessage((data as any)?.no_entry_reason);
+  const noEntryReason = sanitizeAdvisoryCopy(
+    sanitizeSafetyUserMessage((data as any)?.no_entry_reason),
+  );
+  const sanitizedDetectedAdvisory = sanitizeAdvisoryCopy(detectedPos?.advisory_message);
+  const oppBias = cleanResultString(marketOpp?.bias);
+  const oppOrderType = cleanResultString(marketOpp?.order_type);
+  const oppAlignment = cleanResultString(marketOpp?.alignment);
+  const oppExplanation = sanitizeAdvisoryCopy(cleanResultString(marketOpp?.alignment_explanation));
   const pendingType = showPendingResult(data?.trade_bias) &&
     typeof data?.pending_order_type === "string" && hasResultValue(data.pending_order_type)
       ? data.pending_order_type.trim() : null;
@@ -1979,13 +1993,61 @@ export function ScanResultView({
     scannedAt, entry: data.entry, stop: data.stop_loss, tp2: data.tp2 ?? data.take_profit });
   const isSafetyHold = typeof data?.invalidation_reason === "string" && data.invalidation_reason.startsWith("Safety check:");
   const sanitizedInvalidationReason = sanitizeSafetyUserMessage(data?.invalidation_reason);
-  const riskAssessment = resolveRiskAssessmentText(data?.risk_assessment);
+  const effectivePair = cleanResultString((data as any)?.detected_pair) ?? pair;
   // Code-computed clocks (never AI text): detected timeframe wins over the selected one.
   const detectedTf = (data as any)?.detected_timeframe ?? timeframe;
   const [pendingExpired, setPendingExpired] = useState(false);
   const pendingUntil = !sample && pendingType && scannedAt
     ? pendingValidUntil({ scannedAt, timeframe: detectedTf, orderType: pendingType })
     : null;
+  const stopDistanceInfo = resolveActualStopDistance({
+    pair: effectivePair,
+    entry: data?.entry,
+    stopLoss: data?.stop_loss,
+    entryZoneLow: data?.entry_zone_low,
+    entryZoneHigh: data?.entry_zone_high,
+    pendingType,
+    pendingEntry: (data as any)?.pending_entry,
+    pendingStopLoss: (data as any)?.pending_stop_loss,
+  });
+  const sanitizedReasoningBlocks = reasoningBlocks.map((b) => ({
+    ...b,
+    v: sanitizeMisleadingStopFloorCopy(b.v, stopDistanceInfo) ?? String(b.v),
+  }));
+  const riskAssessment = sanitizeMisleadingStopFloorCopy(
+    resolveRiskAssessmentText(data?.risk_assessment),
+    stopDistanceInfo,
+  );
+  const reconciledPendingNote = reconcilePendingExpiryCopy(
+    sanitizeMisleadingStopFloorCopy((data as any)?.pending_note, stopDistanceInfo),
+    {
+      timeframe: detectedTf,
+      orderType: pendingType,
+      scannedAt,
+      validUntil: pendingUntil,
+    },
+  );
+  const sanitizedOverallRationale = sanitizeMisleadingStopFloorCopy(
+    data?.overall_rationale,
+    stopDistanceInfo,
+  );
+  const sanitizedConditionalEntry = sanitizeAdvisoryCopy(
+    sanitizeMisleadingStopFloorCopy((data as any)?.conditional_entry, stopDistanceInfo),
+  );
+  const sanitizedPropFirmNotes = sanitizeMisleadingStopFloorCopy(
+    data?.prop_firm_notes,
+    stopDistanceInfo,
+  );
+  const sanitizedWhatWouldFlip = sanitizeMisleadingStopFloorCopy(
+    (data as any)?.what_would_flip_it,
+    stopDistanceInfo,
+  );
+  const execPresentation = resolveExecutionPresentationSummary(data as any, {
+    openPosAdvisory,
+    actionable,
+    hasPending: Boolean(hasPendingLevels && pendingType),
+  });
+  const accountSummary = buildCustomerAccountAutomationSummary(data as any);
   const session = useSession();
   const riskBreakdown = ((data as any)?.risk_breakdown ?? null) as Record<string, any> | null;
   const resultRiskAckSpec =
@@ -2134,11 +2196,29 @@ export function ScanResultView({
       )}
       <div className="rounded-2xl border border-border/60 bg-card p-5 text-center">
         <BigScoreRing value={score} />
-        <div className="mt-3 flex items-center justify-center gap-2">
-          {data?.trade_bias && (
-            <span className="rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
-              {data.trade_bias}
-            </span>
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+          {execPresentation.isWithheldByPosition ? (
+            <>
+              <span className="rounded-full border border-warning/50 bg-warning/15 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-warning">
+                {execPresentation.topBadgeLabel}
+              </span>
+              {execPresentation.marketDirection && (
+                <span className="rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
+                  Market bias: {execPresentation.marketDirection}
+                </span>
+              )}
+              {execPresentation.restrictionLabel && (
+                <span className="rounded-full border border-border/60 bg-background px-2.5 py-0.5 text-[11px] font-semibold text-muted-foreground">
+                  {execPresentation.restrictionLabel}
+                </span>
+              )}
+            </>
+          ) : (
+            data?.trade_bias && (
+              <span className="rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
+                {data.trade_bias}
+              </span>
+            )
           )}
           {typeof data?.confidence_pct === "number" && (
             <span className="rounded-full border border-border/60 bg-background px-2.5 py-0.5 text-[11px] font-semibold text-muted-foreground">
@@ -2151,6 +2231,11 @@ export function ScanResultView({
             </span>
           )}
         </div>
+        {execPresentation.isWithheldByPosition && (
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            Execution withheld due to existing-position safeguards — distinct from a neutral-market WAIT.
+          </p>
+        )}
       </div>
 
       {data?.invalidation_triggered && (
@@ -2259,7 +2344,7 @@ export function ScanResultView({
             )}
             <p className="mt-2 text-xs leading-relaxed text-foreground">
               {noEntryReason ||
-                detectedPos?.advisory_message ||
+                sanitizedDetectedAdvisory ||
                 "Execution instructions are withheld until position exposure is verified."}
             </p>
             {(onReviewInManagement || onCheckAdditionalEntry) && (
@@ -2288,30 +2373,30 @@ export function ScanResultView({
             )}
           </div>
 
-          {marketOpp && (marketOpp.bias || marketOpp.alignment_explanation) && (
+          {marketOpp && (oppBias || oppExplanation) && (
             <div className="rounded-2xl border border-border/60 bg-card p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
                   Market opportunity assessment
                 </span>
-                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  Execution withheld
+                <span className="rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-warning">
+                  {execPresentation.executionAuthorizationLabel}
                 </span>
               </div>
               <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-                {marketOpp.bias && (
+                {oppBias && (
                   <span className="rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 font-bold text-primary">
-                    {String(marketOpp.bias)}
+                    Bias: {oppBias}
                   </span>
                 )}
-                {marketOpp.order_type && (
+                {oppOrderType && (
                   <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 font-semibold">
-                    {String(marketOpp.order_type)}
+                    {oppOrderType}
                   </span>
                 )}
-                {marketOpp.alignment && (
+                {oppAlignment && (
                   <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 capitalize">
-                    {String(marketOpp.alignment)}
+                    {oppAlignment}
                   </span>
                 )}
                 {marketOpp.gates_passed != null && marketOpp.gates_total != null && (
@@ -2319,10 +2404,15 @@ export function ScanResultView({
                     {String(marketOpp.gates_passed)}/{String(marketOpp.gates_total)} gates
                   </span>
                 )}
+                {execPresentation.restrictionLabel && (
+                  <span className="rounded-full border border-warning/40 bg-warning/5 px-2 py-0.5 text-warning">
+                    {execPresentation.restrictionLabel}
+                  </span>
+                )}
               </div>
-              {marketOpp.alignment_explanation && (
+              {oppExplanation && (
                 <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-                  {String(marketOpp.alignment_explanation)}
+                  {oppExplanation}
                 </p>
               )}
             </div>
@@ -2484,15 +2574,20 @@ export function ScanResultView({
             <CopyStat label="Stop loss" value={String((data as any).pending_stop_loss ?? "—")} />
             <CopyStat label="Take profit" value={String((data as any).pending_take_profit ?? "—")} />
           </div>
+          {stopDistanceInfo && (
+            <div className="mt-2">
+              <StatCard label="Stop distance" value={stopDistanceInfo.label} />
+            </div>
+          )}
           {typeof (data as any).pending_lot_size === "number" &&
             data?.lot_sizing_mode !== "automatic" && (
             <div className="mt-2">
               <CopyStat label="Lot size" value={String((data as any).pending_lot_size)} />
             </div>
           )}
-          {typeof (data as any).pending_note === "string" && (data as any).pending_note.trim() && (
+          {reconciledPendingNote && (
             <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
-              {(data as any).pending_note}
+              {reconciledPendingNote}
             </p>
           )}
         </div>
@@ -2534,9 +2629,13 @@ export function ScanResultView({
         </div>
       )}
 
-      {reasoningBlocks.length > 0 && (
+      {hasLevels && !(hasPendingLevels && pendingType) && stopDistanceInfo && (
+        <StatCard label="Stop distance" value={stopDistanceInfo.label} />
+      )}
+
+      {sanitizedReasoningBlocks.length > 0 && (
         <div className="rounded-2xl border border-border/60 bg-card divide-y divide-border/60">
-          {reasoningBlocks.map((b) => (
+          {sanitizedReasoningBlocks.map((b) => (
             <div key={b.label} className="p-4">
               <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
                 <span className="mr-1">{b.icon}</span>
@@ -2550,13 +2649,12 @@ export function ScanResultView({
 
       {!(hasPendingLevels && pendingType) &&
         !marketLive &&
-        typeof (data as any)?.conditional_entry === "string" &&
-        (data as any).conditional_entry.trim() && (
+        sanitizedConditionalEntry && (
           <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
             <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
               Armed plan — not live
             </div>
-            <p className="mt-2 text-sm leading-relaxed">{(data as any).conditional_entry}</p>
+            <p className="mt-2 text-sm leading-relaxed">{sanitizedConditionalEntry}</p>
             <p className="mt-2 text-[11px] text-muted-foreground">
               Price has not reached this level. Re-scan once it does — don&apos;t place it as a live trade now.
             </p>
@@ -2573,8 +2671,9 @@ export function ScanResultView({
           <p className="mt-2 text-sm font-semibold">{(data as any).active_model}</p>
           {!actionable && (
             <p className="mt-1 text-[11px] text-muted-foreground">
-              No live entry on a WAIT verdict — this is the lens the AI used to read the chart, not a
-              playbook you execute now.
+              {openPosAdvisory
+                ? "Execution is withheld due to existing-position safeguards — this is the lens the AI used to assess the market structure, not an active entry instruction."
+                : "No live entry on a WAIT verdict — this is the lens the AI used to read the chart, not a playbook you execute now."}
             </p>
           )}
         </div>
@@ -2700,7 +2799,10 @@ export function ScanResultView({
                     <div className="text-sm font-semibold capitalize">{k.replace(/_/g, " ")}</div>
                     {v?.detail && (
                       <div className="mt-0.5 text-xs text-muted-foreground">
-                        {sanitizeSafetyUserMessage(v.detail) ?? v.detail}
+                        {sanitizeMisleadingStopFloorCopy(
+                          sanitizeSafetyUserMessage(v.detail) ?? v.detail,
+                          stopDistanceInfo,
+                        )}
                       </div>
                     )}
                   </div>
@@ -2711,27 +2813,49 @@ export function ScanResultView({
         </div>
       )}
 
-      {data?.overall_rationale && data.overall_rationale !== (data as any)?.signal_reasoning && (
+      {sanitizedOverallRationale && sanitizedOverallRationale !== sanitizedReasoningBlocks.find((b) => b.label === "Signal reasoning")?.v && (
         <div className="rounded-2xl border border-border/60 bg-card p-4">
           <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Overall rationale</div>
-          <p className="mt-2 text-sm leading-relaxed">{data.overall_rationale}</p>
+          <p className="mt-2 text-sm leading-relaxed">{sanitizedOverallRationale}</p>
         </div>
       )}
 
-      {typeof (data as any)?.what_would_flip_it === "string" &&
-        (data as any).what_would_flip_it.trim() && (
+      {sanitizedWhatWouldFlip && (
           <div className="rounded-2xl border border-border/60 bg-card p-4">
             <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
               What would flip it
             </div>
-            <p className="mt-2 text-sm leading-relaxed">{(data as any).what_would_flip_it}</p>
+            <p className="mt-2 text-sm leading-relaxed">{sanitizedWhatWouldFlip}</p>
           </div>
         )}
 
-      {isPropFirm && data?.prop_firm_notes && (
+      {isPropFirm && sanitizedPropFirmNotes && (
         <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4">
           <div className="text-[11px] font-bold uppercase tracking-widest text-primary">Prop firm notes</div>
-          <p className="mt-2 text-sm leading-relaxed">{data.prop_firm_notes}</p>
+          <p className="mt-2 text-sm leading-relaxed">{sanitizedPropFirmNotes}</p>
+        </div>
+      )}
+
+      {accountSummary && (
+        <div className="rounded-2xl border border-border/60 bg-card p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            Account &amp; risk context
+          </div>
+          {accountSummary.items.length > 0 && (
+            <dl className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {accountSummary.items.map((item) => (
+                <div key={item.label} className="rounded-xl border border-border/50 bg-background/60 px-3 py-2">
+                  <dt className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    {item.label}
+                  </dt>
+                  <dd className="mt-0.5 text-xs font-semibold text-foreground">{item.value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {accountSummary.note && (
+            <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{accountSummary.note}</p>
+          )}
         </div>
       )}
 

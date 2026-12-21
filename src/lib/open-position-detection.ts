@@ -851,7 +851,7 @@ function buildConfirmedAdvisoryMessage(
     if (first.lot_size != null) parts.push(`${first.lot_size} lots`);
     if (first.entry != null) parts.push(`at ${first.entry}`);
     const detail = parts.length > 0 ? ` (${parts.join(" ")})` : "";
-    const base = `You already hold a ${dirLabel} on ${pairLabel}${detail}. Use 'I'm already in a trade' to manage it, remove the platform lines and re-scan, or switch to Additional Entry to evaluate stacking explicitly.`;
+    const base = `You already hold a ${dirLabel} on ${pairLabel}${detail}. Use 'I'm already in a trade' to manage your existing position, or switch to Additional Entry to evaluate adding another position explicitly.`;
     return numericNote ? `${base} Note: ${numericNote}` : base;
   }
   const base = `Detected ${positions.length} active open positions on ${pairLabel} (${summarizeDetectedItems(positions, pairLabel)}). Use 'I'm already in a trade' to manage them, or enable Additional Entry to evaluate adding another position explicitly.`;
@@ -1114,17 +1114,22 @@ function clearOrderFieldsOnAdvisory(out: Record<string, any>) {
   }
 }
 
+function cleanOppString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (!text || /^(null|none|undefined|nan|n\/a|nil|—|-)$/i.test(text)) return null;
+  return text;
+}
+
 export function buildMarketOpportunityAssessment(args: {
   parsed: Record<string, any>;
   pair: string;
   existingDirections: ("Buy" | "Sell")[];
 }): MarketOpportunityAssessment {
-  const rawBias = typeof args.parsed.trade_bias === "string" && args.parsed.trade_bias.trim()
-    ? args.parsed.trade_bias.trim()
-    : null;
+  const rawBias = cleanOppString(args.parsed.trade_bias);
   const orderType =
-    (typeof args.parsed.pending_order_type === "string" && args.parsed.pending_order_type.trim()) ||
-    (typeof args.parsed.entry_order_type === "string" && args.parsed.entry_order_type.trim()) ||
+    cleanOppString(args.parsed.pending_order_type) ||
+    cleanOppString(args.parsed.entry_order_type) ||
     null;
   const score = positiveNumOrNull(args.parsed.score);
   const confidencePct = positiveNumOrNull(args.parsed.confidence_pct);
@@ -1137,8 +1142,8 @@ export function buildMarketOpportunityAssessment(args: {
 
   // Preserve pre-computed market_opportunity on idempotent re-calls (e.g., reconcilePostNormalizationScanResult)
   const priorOpp = args.parsed.market_opportunity as Partial<MarketOpportunityAssessment> | undefined;
-  const bias = priorOpp?.bias ?? rawBias;
-  const preservedOrderType = priorOpp?.order_type ?? orderType;
+  const bias = cleanOppString(priorOpp?.bias) ?? rawBias;
+  const preservedOrderType = cleanOppString(priorOpp?.order_type) ?? orderType;
   const preservedScore = priorOpp?.score ?? score;
   const preservedConf = priorOpp?.confidence_pct ?? confidencePct;
   const preservedGatesPassed = priorOpp?.gates_passed ?? gatesPassed;
