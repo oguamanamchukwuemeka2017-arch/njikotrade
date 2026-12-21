@@ -3,7 +3,7 @@
  * Supabase Auth, REST, wallet balances, subscriptions, or scan actions.
  */
 
-const SHELL_CACHE = "njikotrade-shell-v1";
+const SHELL_CACHE = "njikotrade-shell-v2";
 const SHELL_URLS = ["/offline.html", "/manifest.webmanifest"];
 
 const FORBIDDEN_PATTERNS = [

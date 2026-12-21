@@ -6,9 +6,13 @@ import { expiresAt } from "@/lib/expiry";
 import { getTraderAccountabilityBatch } from "@/lib/trader-accountability.functions";
 import type { TraderAccountabilitySummary } from "@/lib/trader-accountability";
 
-/** Shared column list so feed and profile cards get identical trade shapes. */
+/** Shared column list for owner-scoped `public.trades` queries (profile / unreported setups). */
 export const FEED_TRADE_COLUMNS =
   "id,user_id,market,pair,timeframe,entry,sl,tp,tp1,tp2,tp3,status,score,confidence_pct,unlock_cost,likes_count,comments_count,trade_type,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at,execution_state,execution_updated_at,user_outcome,outcome_target,outcome_platform,outcome_provenance,outcome_reported_at,verification_method,settlement_note,settlement_proof_path";
+
+/** Column list for `public.feed_trades_public` (private account/audit fields and locked levels protected at DB level). */
+export const PUBLIC_FEED_TRADE_COLUMNS =
+  "id,user_id,market,pair,timeframe,entry,sl,tp,tp1,tp2,tp3,status,score,confidence_pct,unlock_cost,likes_count,comments_count,trade_type,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at,execution_state,execution_updated_at,user_outcome,outcome_target,outcome_platform,outcome_provenance,outcome_reported_at,verification_method,settlement_note,has_settlement_proof,is_additional_entry,is_pending_setup,pending_order_kind,has_entry_levels,has_sl_level,has_tp_level";
 
 export type FeedTrade = {
   id: string;
@@ -62,6 +66,13 @@ export type FeedTrade = {
   verification_method?: string | null;
   settlement_note?: string | null;
   settlement_proof_path?: string | null;
+  has_settlement_proof?: boolean | null;
+  is_additional_entry?: boolean | null;
+  is_pending_setup?: boolean | null;
+  pending_order_kind?: string | null;
+  has_entry_levels?: boolean | null;
+  has_sl_level?: boolean | null;
+  has_tp_level?: boolean | null;
 };
 
 export type Creator = {
@@ -101,11 +112,9 @@ export function useFeed() {
     queryFn: async () => {
       const t = feedTimeout();
       try {
-        const { data, error } = await supabase
-          .from("trades")
-          .select(FEED_TRADE_COLUMNS)
-          .eq("shared", true)
-          .is("unpublished_at", null)
+        const { data, error } = await (supabase as any)
+          .from("feed_trades_public")
+          .select(PUBLIC_FEED_TRADE_COLUMNS)
           .order("created_at", { ascending: false })
           .limit(50)
           .abortSignal(t.signal);
@@ -306,12 +315,10 @@ export function useFeedTradeById(tradeId: string | undefined, enabled = true) {
     enabled: Boolean(tradeId && enabled),
     staleTime: 30_000,
     queryFn: async (): Promise<{ trade: FeedTrade | null; creator: Creator | null }> => {
-      const { data, error } = await supabase
-        .from("trades")
-        .select(FEED_TRADE_COLUMNS)
+      const { data, error } = await (supabase as any)
+        .from("feed_trades_public")
+        .select(PUBLIC_FEED_TRADE_COLUMNS)
         .eq("id", tradeId!)
-        .eq("shared", true)
-        .is("unpublished_at", null)
         .maybeSingle();
       if (error) throw error;
       if (!data) return { trade: null, creator: null };

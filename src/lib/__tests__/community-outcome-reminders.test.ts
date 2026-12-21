@@ -100,6 +100,7 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@tanstack/react-query", () => ({
+  useQuery: () => ({ data: [], isLoading: false, isError: false, refetch: vi.fn() }),
   useMutation: (opts: { mutationFn: (vars: unknown) => Promise<unknown> }) => ({
     mutate: (vars: unknown) => opts?.mutationFn?.(vars),
     mutateAsync: opts?.mutationFn,

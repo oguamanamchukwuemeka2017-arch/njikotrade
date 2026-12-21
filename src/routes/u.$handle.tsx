@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
 import { useDmFeatureEnabled } from "@/lib/dm-client";
 import { useSession } from "@/lib/session";
-import { FEED_TRADE_COLUMNS, useFollowing, useTraderAccountabilityBatch } from "@/lib/feed";
+import { PUBLIC_FEED_TRADE_COLUMNS, useFollowing, useTraderAccountabilityBatch } from "@/lib/feed";
 import { useFollowMutation } from "@/lib/follow";
 import { avatarFor } from "@/lib/mock";
 import type { Creator, FeedTrade } from "@/lib/feed";
@@ -69,11 +69,10 @@ function PublicProfile() {
     queryKey: ["publicProfile", "trades", creatorId],
     enabled: !!creatorId,
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("trades")
-        .select(FEED_TRADE_COLUMNS)
+      const { data, error } = await (supabase as any)
+        .from("feed_trades_public")
+        .select(PUBLIC_FEED_TRADE_COLUMNS)
         .eq("user_id", creatorId!)
-        .eq("shared", true)
         .order("created_at", { ascending: false })
         .limit(30);
       if (error) throw error;

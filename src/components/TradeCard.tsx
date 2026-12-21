@@ -143,21 +143,25 @@ export function TradeCard({
   const isSettled = outcomeDisplay.isFinal;
   // Pending setups (resting Buy/Sell Limit/Stop orders) carry their levels in
   // the pending_* columns until the order actually triggers (or if settled directly).
-  const usesPendingLevels = showPendingResult(trade.direction) && !!trade.pending_order_type && trade.entry == null;
+  const usesPendingLevels =
+    trade.is_pending_setup != null
+      ? Boolean(trade.is_pending_setup)
+      : showPendingResult(trade.direction) && !!trade.pending_order_type && trade.entry == null;
   const isPending = !isSettled && usesPendingLevels;
   const isManual = trade.source === "manual";
   const levels = usesPendingLevels
     ? { entry: trade.pending_entry ?? null, sl: trade.pending_sl ?? null, tp: trade.pending_tp ?? null }
     : { entry: trade.entry, sl: trade.sl, tp: trade.tp };
   const cardTrade: FeedTrade = usesPendingLevels ? { ...trade, ...levels } : trade;
-  const isActionable = levels.entry != null && levels.sl != null && levels.tp != null;
+  const hasVisibleLevels = levels.entry != null && levels.sl != null && levels.tp != null;
+  const isActionable = trade.has_entry_levels != null ? Boolean(trade.has_entry_levels) : hasVisibleLevels;
   // Pending orders use the code-computed cancel-by tables (limit/stop ×
   // timeframe), anchored to the scan time so result and feed show one clock.
   const pendingUntil = usesPendingLevels
     ? pendingValidUntil({
         scannedAt: trade.scanned_at ?? trade.created_at,
         timeframe: trade.timeframe,
-        orderType: trade.pending_order_type,
+        orderType: trade.pending_order_type ?? trade.pending_order_kind,
       })
     : null;
   const pendingMinutes = pendingUntil
@@ -255,7 +259,8 @@ export function TradeCard({
       if (!rewarded) throw new Error("no_reward");
       await adUnlock.mutateAsync(trade.id);
       toast.success("🎉 Setup unlocked with an ad!");
-      qc.invalidateQueries({ queryKey: ["feed", "unlocks"] });
+      qc.invalidateQueries({ queryKey: ["feed"] });
+      qc.invalidateQueries({ queryKey: ["publicProfile", "trades"] });
     } catch (e) {
       const msg = e instanceof Error ? e.message : "";
       if (msg === "ad_unlock_limit") toast.error("Daily free unlock limit reached (3/3). Use CR credits or upgrade to Premium.");
@@ -278,7 +283,8 @@ export function TradeCard({
     onSuccess: () => {
       toast.success("Setup unlocked");
       qc.invalidateQueries({ queryKey: ["profile", "me"] });
-      qc.invalidateQueries({ queryKey: ["feed", "unlocks"] });
+      qc.invalidateQueries({ queryKey: ["feed"] });
+      qc.invalidateQueries({ queryKey: ["publicProfile", "trades"] });
       qc.invalidateQueries({ queryKey: ["credit_transactions"] });
     },
     onError: (e: unknown) => {
@@ -416,7 +422,17 @@ export function TradeCard({
             <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-warning/50 bg-warning/10 px-2.5 py-1 text-[10px] font-black uppercase tracking-wider text-warning">
               <Hourglass className="h-3.5 w-3.5" />
               Pending setup — not live yet
-              <span className="ml-auto font-bold normal-case tracking-normal">{trade.pending_order_type}</span>
+              {unlocked && trade.pending_order_type ? (
+                <span className="ml-auto font-bold normal-case tracking-normal">{trade.pending_order_type}</span>
+              ) : null}
+            </div>
+          )}
+          {trade.is_additional_entry && (
+            <div
+              title="Generated while evaluating an additional setup alongside existing exposure"
+              className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/70 px-2.5 py-1 text-[10px] font-semibold text-muted-foreground"
+            >
+              Evaluated as additional entry
             </div>
           )}
           {isManual && (
@@ -447,10 +463,10 @@ export function TradeCard({
           )}
           <div className="mt-2 grid grid-cols-3 gap-1.5">
             {[
-              { k: usesPendingLevels ? "Order price" : "Entry", v: levels.entry, tone: "text-foreground" },
-              { k: "SL", v: levels.sl, tone: "text-destructive" },
-              { k: "TP", v: levels.tp, tone: "text-success" },
-            ].filter(row => hasResultValue(row.v)).map((row) => (
+              { k: usesPendingLevels ? "Order price" : "Entry", v: levels.entry, present: trade.has_entry_levels ?? hasResultValue(levels.entry), tone: "text-foreground" },
+              { k: "SL", v: levels.sl, present: trade.has_sl_level ?? hasResultValue(levels.sl), tone: "text-destructive" },
+              { k: "TP", v: levels.tp, present: trade.has_tp_level ?? hasResultValue(levels.tp), tone: "text-success" },
+            ].filter(row => unlocked ? hasResultValue(row.v) : Boolean(row.present)).map((row) => (
               <div
                 key={row.k}
                 className={cn(
@@ -465,7 +481,7 @@ export function TradeCard({
               </div>
             ))}
           </div>
-          {(hasResultValue(lot) || lotBelowMin) && <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/60 px-2 py-1.5">
+          {(unlocked ? (hasResultValue(lot) || lotBelowMin) : isActionable) && <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/60 px-2 py-1.5">
             <div className="text-[9px] uppercase tracking-wider text-muted-foreground">Lot size</div>
             <div className="text-xs font-bold tabular-nums">
               {unlocked ? (lot != null ? lot.toFixed(2) : lotBelowMin ? "N/A (stop too wide for this account)" : "—") : <span className="inline-flex items-center gap-1"><Lock className="h-3 w-3" />•••</span>}
@@ -690,7 +706,7 @@ export function TradeCard({
         </p>
       )}
 
-      {outcomeDisplay.isFinal && trade.settlement_proof_path && (
+      {outcomeDisplay.isFinal && (trade.has_settlement_proof || trade.settlement_proof_path) && (
         <div className="mt-2.5 flex items-center justify-between gap-2.5 rounded-xl border border-border/60 bg-background/60 px-3 py-2">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-border/60 bg-muted/50 text-primary">
@@ -746,7 +762,7 @@ export function TradeCard({
           if (!v) setTimeout(releasePointerLock, 0);
         }}
       />
-      {outcomeDisplay.isFinal && trade.settlement_proof_path && (
+      {outcomeDisplay.isFinal && (trade.has_settlement_proof || trade.settlement_proof_path) && (
         <TradeEvidenceViewer
           tradeId={trade.id}
           pair={trade.pair}
