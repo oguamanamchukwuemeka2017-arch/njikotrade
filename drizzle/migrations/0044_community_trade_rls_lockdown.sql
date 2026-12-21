@@ -14,6 +14,6 @@ CREATE POLICY "trades read own"
   TO authenticated
   USING (user_id = auth.uid());
 
-REVOKE ALL ON public.trades FROM anon;
+REVOKE ALL ON public.trades FROM PUBLIC, anon;
 
-REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.trade_unlocks FROM anon, authenticated;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON public.trade_unlocks FROM PUBLIC, anon, authenticated;

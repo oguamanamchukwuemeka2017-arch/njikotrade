@@ -115,23 +115,27 @@ describe("INT-04B-1 Community Trade Privacy & Access-Control Protection", () => 
     expect(creatorSrc).not.toContain('.from("trades")');
   });
 
-  it("migrations 0042 and 0043 create feed_trades_public, remove shared SELECT on public.trades, and harden trade_unlocks", () => {
+  it("migrations 0042, 0043, and 0044 create feed_trades_public, harden view grants, remove shared SELECT on public.trades, and harden trade_unlocks", () => {
     const sqlProj = fs.readFileSync(
       path.resolve(process.cwd(), "drizzle/migrations/0042_community_trade_privacy_projection.sql"),
       "utf8",
     );
+    const sqlViewFix = fs.readFileSync(
+      path.resolve(process.cwd(), "drizzle/migrations/0043_community_trade_privacy_view_permissions.sql"),
+      "utf8",
+    );
     const sqlLock = fs.readFileSync(
-      path.resolve(process.cwd(), "drizzle/migrations/0043_community_trade_rls_lockdown.sql"),
+      path.resolve(process.cwd(), "drizzle/migrations/0044_community_trade_rls_lockdown.sql"),
       "utf8",
     );
     expect(sqlLock).toContain('DROP POLICY IF EXISTS "trades read shared or own" ON public.trades');
     expect(sqlLock).toContain('DROP POLICY IF EXISTS "trades read if unlocked" ON public.trades');
     expect(sqlLock).toContain('CREATE POLICY "trades read own"');
-    expect(sqlLock).toContain("REVOKE ALL ON public.trades FROM anon");
-    expect(sqlLock).toContain("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.trade_unlocks FROM anon, authenticated");
-    expect(sqlProj).toContain("CREATE OR REPLACE VIEW public.feed_trades_public AS");
-    expect(sqlProj).toContain("REVOKE ALL ON public.feed_trades_public FROM PUBLIC");
-    expect(sqlProj).toContain("GRANT SELECT ON public.feed_trades_public TO anon, authenticated, service_role");
+    expect(sqlLock).toContain("REVOKE ALL ON public.trades FROM PUBLIC, anon");
+    expect(sqlLock).toContain("REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON public.trade_unlocks FROM PUBLIC, anon, authenticated");
+    expect(sqlViewFix).toContain("CREATE OR REPLACE VIEW public.feed_trades_public AS");
+    expect(sqlViewFix).toContain("REVOKE ALL ON public.feed_trades_public FROM PUBLIC, anon, authenticated");
+    expect(sqlViewFix).toContain("GRANT SELECT ON public.feed_trades_public TO anon, authenticated, service_role");
     for (const priv of [
       "detected_position",
       "open_position",
@@ -148,6 +152,7 @@ describe("INT-04B-1 Community Trade Privacy & Access-Control Protection", () => 
       "trigger_proof_path",
     ]) {
       expect(sqlProj).not.toMatch(new RegExp(`\\bt\\.${priv}\\b`));
+      expect(sqlViewFix).not.toMatch(new RegExp(`\\bt\\.${priv}\\b`));
     }
   });
 
