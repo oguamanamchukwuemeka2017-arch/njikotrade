@@ -1,6 +1,7 @@
 import { computeLotSize, pointValuePerLot } from "@/lib/lot-size";
 import {
   applyOpenPositionAwarenessContract,
+  buildAdditionalEntryExposureContext,
   isOpenPositionAdvisoryResult,
   sanitizeUnknownBrokerPositionsContext,
   type ChartPositionDetectionResult,
@@ -845,6 +846,38 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
         : "no_valid_setup",
   };
   out.risk_breakdown = riskBreakdown;
+
+  if (effectiveRequestContext === "additional_entry") {
+    const dirRaw = String(out.market_opportunity?.bias ?? out.pending_order_type ?? out.trade_bias ?? "").toLowerCase();
+    const intendedDir: "Buy" | "Sell" | null = /\b(?:sell|short|bear)\b/.test(dirRaw)
+      ? "Sell"
+      : /\b(?:buy|long|bull)\b/.test(dirRaw)
+        ? "Buy"
+        : null;
+    const propEntry = hasPending
+      ? (typeof out.pending_entry === "number" ? out.pending_entry : null)
+      : (typeof out.entry === "number" ? out.entry : null);
+    const propSl = hasPending
+      ? (typeof out.pending_stop_loss === "number" ? out.pending_stop_loss : null)
+      : (typeof out.stop_loss === "number" ? out.stop_loss : null);
+    const propLot = hasPending
+      ? (typeof out.pending_lot_size === "number" ? out.pending_lot_size : typeof out.user_lot_size === "number" ? out.user_lot_size : null)
+      : (typeof out.suggested_lot_size === "number" ? out.suggested_lot_size : typeof out.user_lot_size === "number" ? out.user_lot_size : null);
+    out.additional_entry_context = buildAdditionalEntryExposureContext({
+      pair: ctx.pair ?? String(out.detected_pair ?? ""),
+      userPositions: ctx.userPositions,
+      chartPositions: openPosContract.detectedPositions,
+      intendedDirection: intendedDir,
+      proposedOrderType: out.pending_order_type ?? out.entry_order_type ?? null,
+      proposedEntry: propEntry,
+      proposedSl: propSl,
+      proposedLotSize: propLot,
+      proposedPlannedCashRisk: executableOrder ? (ctx.actualPlannedCashRisk ?? null) : null,
+      accountBalance: ctx.profile.current_balance,
+      accountCurrency: ctx.profile.account_currency,
+      configuredRiskPerTradePct: effPct ?? configuredBaseline,
+    });
+  }
 
   // Reconcile AI-echoed account_automation summary if present so it reflects actual
   // account currency, balance, drawdown, and real closed-loss count rather than "0/3".

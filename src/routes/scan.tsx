@@ -116,9 +116,11 @@ import {
   saveRiskAcknowledgement,
 } from "@/lib/scan-profile-context";
 import {
+  computeCombinedExposureMetrics,
   isOpenPositionAdvisoryResult,
   toPrefilledPositionDraft,
   type ChartPositionDetectionResult,
+  type CombinedExposureMetrics,
 } from "@/lib/open-position-detection";
 
 export const Route = createFileRoute("/scan")({
@@ -2047,9 +2049,73 @@ export function ScanResultView({
     actionable,
     hasPending: Boolean(hasPendingLevels && pendingType),
   });
-  const accountSummary = buildCustomerAccountAutomationSummary(data as any);
   const session = useSession();
   const riskBreakdown = ((data as any)?.risk_breakdown ?? null) as Record<string, any> | null;
+  const accountSummary = buildCustomerAccountAutomationSummary(data as any);
+  const combinedExposure: CombinedExposureMetrics | null = (() => {
+    if (!additionalEntryContext) return null;
+    const savedCombined = additionalEntryContext.combined_exposure as
+      | CombinedExposureMetrics
+      | null
+      | undefined;
+    if (savedCombined && typeof savedCombined === "object" && "contract_spec_source" in savedCombined) {
+      return savedCombined;
+    }
+    if (!detectedPositionsList.length && !detectedPos) return null;
+    const biasBlob = String(pendingType ?? oppBias ?? data?.trade_bias ?? "").toLowerCase();
+    const propDir: "Buy" | "Sell" | null = /\b(?:sell|short|bear)\b/.test(biasBlob)
+      ? "Sell"
+      : /\b(?:buy|long|bull)\b/.test(biasBlob)
+        ? "Buy"
+        : null;
+    const propEntry = hasPendingLevels
+      ? resultNumber((data as any)?.pending_entry)
+      : (resultNumber(data?.entry) ??
+        (Number.isFinite(zoneLow) && Number.isFinite(zoneHigh) ? (zoneLow + zoneHigh) / 2 : null));
+    const propSl = hasPendingLevels
+      ? resultNumber((data as any)?.pending_stop_loss)
+      : resultNumber(data?.stop_loss);
+    const propLot =
+      (hasPendingLevels ? resultNumber((data as any)?.pending_lot_size) : null) ??
+      resultNumber(data?.suggested_lot_size) ??
+      resultNumber(data?.user_lot_size);
+    const rawAutoBal = (data as any)?.account_automation?.balance;
+    const parsedBal =
+      typeof rawAutoBal === "number"
+        ? rawAutoBal
+        : typeof rawAutoBal === "string"
+          ? Number(rawAutoBal.replace(/[^0-9.]/g, ""))
+          : NaN;
+    const acctCcy =
+      cleanResultString(riskBreakdown?.account_currency) ??
+      (typeof rawAutoBal === "string" && rawAutoBal.trim().startsWith("$")
+        ? "USD"
+        : typeof rawAutoBal === "string"
+          ? rawAutoBal.match(/\b([A-Z]{3})\b/)?.[1] ?? null
+          : null);
+    return computeCombinedExposureMetrics({
+      pair: effectivePair,
+      chartPositions: detectedPositionsList as any,
+      hasVerifiedPositionContext: Boolean(additionalEntryContext.has_verified_position_context),
+      proposedDirection: propDir,
+      proposedOrderType: pendingType ?? (data as any)?.entry_order_type ?? null,
+      proposedEntry: propEntry,
+      proposedSl: propSl,
+      proposedLotSize: propLot,
+      proposedPlannedCashRisk:
+        typeof riskBreakdown?.actual_planned_cash_risk === "number"
+          ? riskBreakdown.actual_planned_cash_risk
+          : null,
+      accountBalance: Number.isFinite(parsedBal) && parsedBal > 0 ? parsedBal : null,
+      accountCurrency: acctCcy,
+      configuredRiskPerTradePct:
+        typeof riskBreakdown?.effective_risk_pct === "number"
+          ? riskBreakdown.effective_risk_pct
+          : typeof riskBreakdown?.configured_baseline_risk_pct === "number"
+            ? riskBreakdown.configured_baseline_risk_pct
+            : null,
+    });
+  })();
   const resultRiskAckSpec =
     riskBreakdown?.exceeds_configured_baseline
       ? buildRiskAcknowledgementSpec({
@@ -2421,13 +2487,122 @@ export function ScanResultView({
       )}
 
       {additionalEntryContext && (
-        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
-          <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
-            Additional-entry exposure check
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
+              Additional-entry exposure check
+            </div>
+            {combinedExposure && (
+              <span
+                className={cn(
+                  "rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider",
+                  combinedExposure.timing_classification === "sequential_after_stop"
+                    ? "border-primary/40 bg-primary/10 text-primary"
+                    : combinedExposure.timing_classification === "opposing_direction"
+                      ? "border-warning/50 bg-warning/10 text-warning"
+                      : combinedExposure.timing_classification === "simultaneous_same_direction"
+                        ? "border-warning/50 bg-warning/10 text-warning"
+                        : "border-border/60 bg-background text-muted-foreground",
+                )}
+              >
+                {combinedExposure.timing_classification === "sequential_after_stop"
+                  ? "Potentially sequential (orderly fill)"
+                  : combinedExposure.timing_classification === "opposing_direction"
+                    ? "Opposing direction"
+                    : combinedExposure.timing_classification === "simultaneous_same_direction"
+                      ? "Simultaneous stacking risk"
+                      : "Incomplete exposure"}
+              </span>
+            )}
           </div>
-          <p className="mt-1.5 text-xs leading-relaxed text-foreground">
+          <p className="text-xs leading-relaxed text-foreground">
             {String(additionalEntryContext.exposure_summary ?? "")}
           </p>
+          {combinedExposure && (
+            <div className="space-y-2.5 border-t border-primary/20 pt-2.5">
+              <dl className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-xl border border-border/60 bg-background/70 px-2.5 py-2">
+                  <dt className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Existing nominal risk
+                  </dt>
+                  <dd className="mt-0.5 font-semibold">
+                    {combinedExposure.existing_nominal_risk != null && combinedExposure.risk_currency
+                      ? `${combinedExposure.existing_nominal_risk.toFixed(2)} ${combinedExposure.risk_currency}${combinedExposure.existing_nominal_risk_pct != null ? ` (${combinedExposure.existing_nominal_risk_pct}%)` : ""}`
+                      : combinedExposure.positions.some((p) => !p.has_stop_loss)
+                        ? "Unknown (SL missing)"
+                        : "Unknown"}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-border/60 bg-background/70 px-2.5 py-2">
+                  <dt className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Current floating P/L
+                  </dt>
+                  <dd className="mt-0.5 font-semibold">
+                    {combinedExposure.existing_floating_pnl != null && combinedExposure.risk_currency
+                      ? `${combinedExposure.existing_floating_pnl >= 0 ? "+" : ""}${combinedExposure.existing_floating_pnl.toFixed(2)} ${combinedExposure.risk_currency}`
+                      : "Unavailable"}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-border/60 bg-background/70 px-2.5 py-2">
+                  <dt className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Remaining adverse risk to SL
+                  </dt>
+                  <dd className="mt-0.5 font-semibold">
+                    {combinedExposure.remaining_adverse_risk != null && combinedExposure.risk_currency
+                      ? `${combinedExposure.remaining_adverse_risk.toFixed(2)} ${combinedExposure.risk_currency}`
+                      : "Unknown"}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-border/60 bg-background/70 px-2.5 py-2">
+                  <dt className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Additional planned risk
+                  </dt>
+                  <dd className="mt-0.5 font-semibold">
+                    {combinedExposure.additional_planned_risk != null && combinedExposure.risk_currency
+                      ? `${combinedExposure.additional_planned_risk.toFixed(2)} ${combinedExposure.risk_currency}${combinedExposure.additional_planned_risk_pct != null ? ` (${combinedExposure.additional_planned_risk_pct}%)` : ""}`
+                      : "Unknown"}
+                  </dd>
+                </div>
+                <div className="col-span-2 rounded-xl border border-border/60 bg-background/70 px-2.5 py-2">
+                  <dt className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Potential cumulative loss (existing + proposed)
+                  </dt>
+                  <dd className="mt-0.5 font-semibold">
+                    {combinedExposure.potential_cumulative_loss != null && combinedExposure.risk_currency
+                      ? `${combinedExposure.potential_cumulative_loss.toFixed(2)} ${combinedExposure.risk_currency}${combinedExposure.potential_cumulative_risk_pct != null && combinedExposure.account_balance != null ? ` (~${combinedExposure.potential_cumulative_risk_pct}% of ${combinedExposure.account_balance.toLocaleString("en-US")} ${combinedExposure.account_currency})` : ""}`
+                      : "Incomplete — existing stop risk or contract size is unverified"}
+                  </dd>
+                </div>
+              </dl>
+              {combinedExposure.positions.length > 1 && (
+                <div className="space-y-1 text-[11px] text-muted-foreground">
+                  <div className="font-semibold text-foreground">Open positions breakdown</div>
+                  {combinedExposure.positions.map((pos, idx) => (
+                    <div key={idx} className="rounded-lg border border-border/50 bg-background/50 px-2.5 py-1.5">
+                      {pos.direction} {pos.lot_size ?? "?"} lots
+                      {pos.entry != null ? ` @ ${pos.entry}` : ""} ·{" "}
+                      {pos.has_stop_loss && pos.nominal_entry_risk != null && combinedExposure.risk_currency
+                        ? `Nominal ${pos.nominal_entry_risk.toFixed(2)} ${combinedExposure.risk_currency}${pos.remaining_adverse_risk != null ? `, Remaining ${pos.remaining_adverse_risk.toFixed(2)} ${combinedExposure.risk_currency}` : ""}`
+                        : "Stop risk unknown"}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {combinedExposure.sequential_condition_note && (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {combinedExposure.sequential_condition_note}
+                </p>
+              )}
+              {combinedExposure.calculations_unavailable_reasons.map((reason, idx) => (
+                <p key={idx} className="text-[11px] leading-relaxed text-warning">
+                  {reason}
+                </p>
+              ))}
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {combinedExposure.contract_assumption_note} {combinedExposure.risk_scope_distinction_note}
+              </p>
+            </div>
+          )}
         </div>
       )}
 

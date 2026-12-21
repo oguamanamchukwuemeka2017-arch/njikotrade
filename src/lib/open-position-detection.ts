@@ -89,6 +89,56 @@ export type MarketOpportunityAssessment = {
   alignment_explanation: string;
 };
 
+export type ExposureTimingClassification =
+  | "sequential_after_stop"
+  | "simultaneous_same_direction"
+  | "opposing_direction"
+  | "unverified_incomplete";
+
+export type CombinedPositionBreakdown = {
+  direction: "Buy" | "Sell";
+  entry: number | null;
+  sl: number | null;
+  lot_size: number | null;
+  floating_pnl: number | null;
+  floating_pnl_currency: string | null;
+  nominal_entry_risk: number | null;
+  locked_profit_at_sl: number | null;
+  remaining_adverse_risk: number | null;
+  has_stop_loss: boolean;
+  stop_beyond_breakeven: boolean;
+  risk_status: "verified" | "missing_sl" | "missing_fields" | "unknown_contract" | "currency_mismatch";
+};
+
+export type CombinedExposureMetrics = {
+  pair: string;
+  contract_size: number | null;
+  contract_spec_source: "standard_metal" | "standard_spot_fx" | "unknown_cfd_spec";
+  contract_assumption_note: string;
+  risk_currency: string | null;
+  account_currency: string | null;
+  account_balance: number | null;
+  account_equity: number | null;
+  configured_risk_per_trade_pct: number | null;
+  positions: CombinedPositionBreakdown[];
+  existing_nominal_risk: number | null;
+  existing_floating_pnl: number | null;
+  remaining_adverse_risk: number | null;
+  additional_planned_risk: number | null;
+  potential_simultaneous_risk: number | null;
+  potential_cumulative_loss: number | null;
+  existing_nominal_risk_pct: number | null;
+  additional_planned_risk_pct: number | null;
+  potential_cumulative_risk_pct: number | null;
+  remaining_forward_risk_on_equity_pct: number | null;
+  timing_classification: ExposureTimingClassification;
+  pending_order_overlap: boolean;
+  sequential_condition_note: string | null;
+  stop_risk_complete: boolean;
+  calculations_unavailable_reasons: string[];
+  risk_scope_distinction_note: string;
+};
+
 export type AdditionalEntryExposureContext = {
   existing_positions_count: number;
   directions: ("Buy" | "Sell")[];
@@ -100,6 +150,7 @@ export type AdditionalEntryExposureContext = {
   exposure_source: "chart_verified" | "user_supplied" | "combined" | "unverified";
   exposure_summary: string;
   account_scope_note: string;
+  combined_exposure?: CombinedExposureMetrics | null;
 };
 
 export const UNKNOWN_BROKER_EXPOSURE_TEXT =
@@ -1183,46 +1234,510 @@ export function buildMarketOpportunityAssessment(args: {
   };
 }
 
-export function buildAdditionalEntryExposureContext(args: {
-  pair: string;
-  userPositions?: readonly OpenPosition[] | null;
-  chartPositions?: readonly DetectedPositionItem[] | null;
-  intendedDirection?: "Buy" | "Sell" | null;
-}): AdditionalEntryExposureContext {
-  type CombinedPos = { direction: "Buy" | "Sell"; lot_size: number | null; sl: number | null; fromUser: boolean };
-  const verifiedList: CombinedPos[] = [];
+type MergedExistingPosition = {
+  direction: "Buy" | "Sell";
+  entry: number | null;
+  sl: number | null;
+  lot_size: number | null;
+  current_price: number | null;
+  floating_pnl: number | null;
+  floating_pnl_currency: string | null;
+  fromUser: boolean;
+};
+
+/** Deduplicates manual and confirmed chart positions without double-counting floating P/L. */
+function mergeExistingPositions(
+  userPositions?: readonly OpenPosition[] | null,
+  chartPositions?: readonly DetectedPositionItem[] | null,
+  spreadTolerancePrice = 5,
+): { merged: MergedExistingPosition[]; hasUser: boolean; hasChart: boolean } {
+  const merged: MergedExistingPosition[] = [];
+  const claimedChartIndices = new Set<number>();
   let hasUser = false;
   let hasChart = false;
 
-  for (const pos of args.userPositions ?? []) {
+  const confirmedChart = (chartPositions ?? []).filter(
+    (cp): cp is DetectedPositionItem & { direction: "Buy" | "Sell" } =>
+      Boolean(cp && cp.status === "confirmed" && cp.direction),
+  );
+
+  for (const pos of userPositions ?? []) {
     if (!pos) continue;
     hasUser = true;
-    verifiedList.push({
+    const uEntry = typeof pos.entry === "number" && Number.isFinite(pos.entry) ? pos.entry : null;
+    const uLot = typeof pos.lot_size === "number" && Number.isFinite(pos.lot_size) ? pos.lot_size : null;
+    const uSl = typeof pos.sl === "number" && Number.isFinite(pos.sl) ? pos.sl : null;
+
+    let matchedIdx = -1;
+    for (let i = 0; i < confirmedChart.length; i++) {
+      if (claimedChartIndices.has(i)) continue;
+      const cp = confirmedChart[i];
+      if (cp.direction !== pos.direction) continue;
+      const lotMatch =
+        (cp.lot_size == null && uLot == null) ||
+        (cp.lot_size != null && uLot != null && Math.abs(cp.lot_size - uLot) < 1e-6);
+      if (!lotMatch) continue;
+      const entryTol = Math.max(spreadTolerancePrice * 10, uEntry ? uEntry * 0.002 : 0);
+      const entryMatch =
+        uEntry == null || cp.entry == null || Math.abs(uEntry - cp.entry) <= entryTol;
+      if (entryMatch) {
+        matchedIdx = i;
+        break;
+      }
+    }
+
+    const cp = matchedIdx >= 0 ? confirmedChart[matchedIdx] : null;
+    if (matchedIdx >= 0) claimedChartIndices.add(matchedIdx);
+
+    merged.push({
       direction: pos.direction,
-      lot_size: typeof pos.lot_size === "number" && Number.isFinite(pos.lot_size) ? pos.lot_size : null,
-      sl: typeof pos.sl === "number" && Number.isFinite(pos.sl) ? pos.sl : null,
+      entry: uEntry ?? cp?.entry ?? null,
+      sl: uSl ?? cp?.sl ?? null,
+      lot_size: uLot ?? cp?.lot_size ?? null,
+      current_price: cp?.current_price ?? null,
+      floating_pnl: cp?.floating_pnl ?? null,
+      floating_pnl_currency: cp?.floating_pnl_currency ?? null,
       fromUser: true,
     });
   }
 
-  for (const cp of args.chartPositions ?? []) {
-    if (!cp || cp.status !== "confirmed" || !cp.direction) continue;
-    // Deduplicate against user-supplied position if already represented cleanly
-    const dup = verifiedList.some(
-      (u) =>
-        u.direction === cp.direction &&
-        ((cp.lot_size == null && u.lot_size == null) || cp.lot_size === u.lot_size),
-    );
-    if (!dup) {
-      hasChart = true;
-      verifiedList.push({
-        direction: cp.direction,
-        lot_size: cp.lot_size,
-        sl: cp.sl,
-        fromUser: false,
+  for (let i = 0; i < confirmedChart.length; i++) {
+    if (claimedChartIndices.has(i)) continue;
+    const cp = confirmedChart[i];
+    hasChart = true;
+    merged.push({
+      direction: cp.direction,
+      entry: cp.entry,
+      sl: cp.sl,
+      lot_size: cp.lot_size,
+      current_price: cp.current_price,
+      floating_pnl: cp.floating_pnl,
+      floating_pnl_currency: cp.floating_pnl_currency,
+      fromUser: false,
+    });
+  }
+
+  return { merged, hasUser, hasChart };
+}
+
+function classifySequentialVsSimultaneous(args: {
+  positions: readonly MergedExistingPosition[];
+  proposedDirection: "Buy" | "Sell" | null;
+  proposedOrderType?: string | null;
+  proposedEntry?: number | null;
+  hasVerifiedContext: boolean;
+}): {
+  timingClassification: ExposureTimingClassification;
+  pendingOverlap: boolean;
+  note: string;
+} {
+  if (!args.hasVerifiedContext || args.positions.length === 0) {
+    return {
+      timingClassification: "unverified_incomplete",
+      pendingOverlap: false,
+      note: "Existing open exposure is incomplete or unverified, so combined risk timing cannot be confirmed.",
+    };
+  }
+
+  const dirs = new Set(args.positions.map((p) => p.direction));
+  const orderType = (args.proposedOrderType ?? "").trim().toUpperCase();
+  const isLimit = /\bLIMIT\b/.test(orderType);
+  const propEntry =
+    typeof args.proposedEntry === "number" && Number.isFinite(args.proposedEntry) && args.proposedEntry > 0
+      ? args.proposedEntry
+      : null;
+
+  if (args.proposedDirection && dirs.has(args.proposedDirection === "Buy" ? "Sell" : "Buy")) {
+    return {
+      timingClassification: "opposing_direction",
+      pendingOverlap: true,
+      note: "Opposing-direction exposure: opposite positions do NOT eliminate risk — whipsaw, spread widening, or hedging/prop-firm restrictions can cause combined losses.",
+    };
+  }
+
+  if (args.proposedDirection && dirs.has(args.proposedDirection)) {
+    const sameSide = args.positions.filter((p) => p.direction === args.proposedDirection);
+    const missingSl = sameSide.some((p) => p.sl == null);
+    if (missingSl) {
+      return {
+        timingClassification: "simultaneous_same_direction",
+        pendingOverlap: true,
+        note: "Simultaneous same-direction risk: at least one existing position lacks a verified stop loss, so sequential stop-out cannot be assumed.",
+      };
+    }
+
+    if (isLimit && propEntry != null) {
+      if (args.proposedDirection === "Buy") {
+        const lowestBuySl = Math.min(...sameSide.map((p) => p.sl!));
+        if (propEntry < lowestBuySl) {
+          return {
+            timingClassification: "sequential_after_stop",
+            pendingOverlap: false,
+            note: `Potentially sequential under orderly execution: proposed BUY LIMIT (${propEntry}) sits below existing Buy stop loss (${lowestBuySl}), so normal stop execution would close the existing trade first. Gaps or slippage can still fill both simultaneously.`,
+          };
+        }
+        return {
+          timingClassification: "simultaneous_same_direction",
+          pendingOverlap: true,
+          note: `Overlaps existing open range: proposed BUY LIMIT (${propEntry}) is at or above existing Buy stop loss (${lowestBuySl}), so both Buy positions can remain open simultaneously.`,
+        };
+      }
+
+      const highestSellSl = Math.max(...sameSide.map((p) => p.sl!));
+      if (propEntry > highestSellSl) {
+        return {
+          timingClassification: "sequential_after_stop",
+          pendingOverlap: false,
+          note: `Potentially sequential under orderly execution: proposed SELL LIMIT (${propEntry}) sits above existing Sell stop loss (${highestSellSl}), so normal stop execution would close the existing trade first. Gaps or slippage can still fill both simultaneously.`,
+        };
+      }
+      return {
+        timingClassification: "simultaneous_same_direction",
+        pendingOverlap: true,
+        note: `Overlaps existing open range: proposed SELL LIMIT (${propEntry}) is at or below existing Sell stop loss (${highestSellSl}), so both Sell positions can remain open simultaneously.`,
+      };
+    }
+
+    return {
+      timingClassification: "simultaneous_same_direction",
+      pendingOverlap: true,
+      note: "Same-direction simultaneous stacking: proposed trade can be active while existing same-side position remains open.",
+    };
+  }
+
+  return {
+    timingClassification: "unverified_incomplete",
+    pendingOverlap: false,
+    note: "Direction or entry price of the proposed order is incomplete.",
+  };
+}
+
+/**
+ * Computes deterministic existing, additional, simultaneous, and sequential exposure
+ * metrics using verified standard instrument specs without changing position sizing math.
+ */
+export function computeCombinedExposureMetrics(args: {
+  pair: string;
+  market?: string | null;
+  userPositions?: readonly OpenPosition[] | null;
+  chartPositions?: readonly DetectedPositionItem[] | null;
+  hasVerifiedPositionContext?: boolean;
+  proposedDirection?: "Buy" | "Sell" | null;
+  proposedOrderType?: string | null;
+  proposedEntry?: number | null;
+  proposedSl?: number | null;
+  proposedLotSize?: number | null;
+  proposedPlannedCashRisk?: number | null;
+  accountBalance?: number | null;
+  accountCurrency?: string | null;
+  configuredRiskPerTradePct?: number | null;
+}): CombinedExposureMetrics {
+  const spec = resolveVerifiedInstrumentSpec(args.pair, args.market);
+  const { merged } = mergeExistingPositions(
+    args.userPositions,
+    args.chartPositions,
+    spec.spreadTolerancePrice || 5,
+  );
+
+  const hasVerified = args.hasVerifiedPositionContext ?? merged.length > 0;
+  const acctCcy =
+    typeof args.accountCurrency === "string" && args.accountCurrency.trim()
+      ? args.accountCurrency.trim().toUpperCase()
+      : null;
+  const balance =
+    typeof args.accountBalance === "number" && Number.isFinite(args.accountBalance) && args.accountBalance > 0
+      ? roundToDecimals(args.accountBalance, 2)
+      : null;
+  const cfgRiskPct =
+    typeof args.configuredRiskPerTradePct === "number" &&
+    Number.isFinite(args.configuredRiskPerTradePct) &&
+    args.configuredRiskPerTradePct > 0
+      ? roundToDecimals(args.configuredRiskPerTradePct, 2)
+      : null;
+
+  const unavailableReasons: string[] = [];
+  const contractNote =
+    spec.contractSize != null && spec.quote
+      ? spec.specSource === "standard_metal"
+        ? `Calculated under standard ${spec.contractSize}-unit ${spec.base ?? args.pair} contract assumptions (excluding commissions/swaps); broker specifications may vary.`
+        : `Calculated under standard ${spec.contractSize.toLocaleString("en-US")}-unit spot FX contract assumptions (excluding commissions/swaps); broker specifications may vary.`
+      : (spec.reason ??
+          `Contract specifications for ${args.pair} vary by broker and are unverified — stop-based cash risk is reported as unknown.`);
+
+  if (spec.contractSize == null || !spec.quote) {
+    unavailableReasons.push(contractNote);
+  }
+
+  const timing = classifySequentialVsSimultaneous({
+    positions: merged,
+    proposedDirection: args.proposedDirection ?? null,
+    proposedOrderType: args.proposedOrderType,
+    proposedEntry: args.proposedEntry,
+    hasVerifiedContext: Boolean(hasVerified),
+  });
+
+  const breakdown: CombinedPositionBreakdown[] = [];
+  let sumNominal = 0;
+  let allNominalKnown = merged.length > 0 && spec.contractSize != null && spec.quote != null;
+  let sumFloating = 0;
+  let allFloatingKnown = merged.length > 0 && spec.quote != null;
+  let sumRemaining = 0;
+  let allRemainingKnown = merged.length > 0 && spec.contractSize != null && spec.quote != null;
+  let missingSlSeen = false;
+
+  for (const pos of merged) {
+    const hasSl = typeof pos.sl === "number" && Number.isFinite(pos.sl) && pos.sl > 0;
+    if (!hasSl) missingSlSeen = true;
+
+    if (spec.contractSize == null || !spec.quote) {
+      breakdown.push({
+        direction: pos.direction,
+        entry: pos.entry,
+        sl: pos.sl,
+        lot_size: pos.lot_size,
+        floating_pnl: pos.floating_pnl,
+        floating_pnl_currency: pos.floating_pnl_currency,
+        nominal_entry_risk: null,
+        locked_profit_at_sl: null,
+        remaining_adverse_risk: null,
+        has_stop_loss: hasSl,
+        stop_beyond_breakeven: false,
+        risk_status: "unknown_contract",
       });
+      allNominalKnown = false;
+      allRemainingKnown = false;
+      allFloatingKnown = false;
+      continue;
+    }
+
+    const posFloatCcy = pos.floating_pnl_currency?.trim().toUpperCase() || spec.quote;
+    if (pos.floating_pnl != null && Number.isFinite(pos.floating_pnl) && posFloatCcy === spec.quote) {
+      sumFloating += pos.floating_pnl;
+    } else {
+      allFloatingKnown = false;
+    }
+
+    if (!hasSl) {
+      breakdown.push({
+        direction: pos.direction,
+        entry: pos.entry,
+        sl: null,
+        lot_size: pos.lot_size,
+        floating_pnl: pos.floating_pnl,
+        floating_pnl_currency: pos.floating_pnl_currency,
+        nominal_entry_risk: null,
+        locked_profit_at_sl: null,
+        remaining_adverse_risk: null,
+        has_stop_loss: false,
+        stop_beyond_breakeven: false,
+        risk_status: "missing_sl",
+      });
+      allNominalKnown = false;
+      allRemainingKnown = false;
+      continue;
+    }
+
+    if (
+      pos.entry == null ||
+      !Number.isFinite(pos.entry) ||
+      pos.lot_size == null ||
+      !Number.isFinite(pos.lot_size) ||
+      pos.lot_size <= 0
+    ) {
+      breakdown.push({
+        direction: pos.direction,
+        entry: pos.entry,
+        sl: pos.sl,
+        lot_size: pos.lot_size,
+        floating_pnl: pos.floating_pnl,
+        floating_pnl_currency: pos.floating_pnl_currency,
+        nominal_entry_risk: null,
+        locked_profit_at_sl: null,
+        remaining_adverse_risk: null,
+        has_stop_loss: true,
+        stop_beyond_breakeven: false,
+        risk_status: "missing_fields",
+      });
+      allNominalKnown = false;
+      allRemainingKnown = false;
+      continue;
+    }
+
+    const perPoint = pos.lot_size * spec.contractSize;
+    const isBuy = pos.direction === "Buy";
+    const pnlAtSl = roundToDecimals(
+      (isBuy ? pos.sl! - pos.entry : pos.entry - pos.sl!) * perPoint,
+      2,
+    );
+    const stopBeyondBe = pnlAtSl > 0;
+    const nominalRisk = pnlAtSl < 0 ? roundToDecimals(-pnlAtSl, 2) : 0;
+    const lockedProfit = pnlAtSl > 0 ? roundToDecimals(pnlAtSl, 2) : null;
+    sumNominal += nominalRisk;
+
+    let currentPnl: number | null = null;
+    if (pos.floating_pnl != null && Number.isFinite(pos.floating_pnl) && posFloatCcy === spec.quote) {
+      currentPnl = pos.floating_pnl;
+    } else if (pos.current_price != null && Number.isFinite(pos.current_price) && pos.current_price > 0) {
+      currentPnl = roundToDecimals(
+        (isBuy ? pos.current_price - pos.entry : pos.entry - pos.current_price) * perPoint,
+        2,
+      );
+    }
+
+    let remainingRisk: number | null = null;
+    if (currentPnl != null) {
+      remainingRisk = roundToDecimals(Math.max(0, currentPnl - pnlAtSl), 2);
+      sumRemaining += remainingRisk;
+    } else {
+      allRemainingKnown = false;
+    }
+
+    breakdown.push({
+      direction: pos.direction,
+      entry: pos.entry,
+      sl: pos.sl,
+      lot_size: pos.lot_size,
+      floating_pnl: pos.floating_pnl,
+      floating_pnl_currency: pos.floating_pnl_currency,
+      nominal_entry_risk: nominalRisk,
+      locked_profit_at_sl: lockedProfit,
+      remaining_adverse_risk: remainingRisk,
+      has_stop_loss: true,
+      stop_beyond_breakeven: stopBeyondBe,
+      risk_status: "verified",
+    });
+  }
+
+  if (missingSlSeen) {
+    unavailableReasons.push(
+      "At least one existing position has no verified SL — stop-based exposure is reported as unknown rather than zero.",
+    );
+  }
+  if (merged.length > 0 && !allRemainingKnown && !missingSlSeen && spec.contractSize != null) {
+    unavailableReasons.push(
+      "Current price or floating P/L in the instrument quote currency is unavailable for remaining-risk calculation.",
+    );
+  }
+
+  let additionalPlannedRisk: number | null = null;
+  if (spec.contractSize != null && spec.quote != null) {
+    if (
+      typeof args.proposedEntry === "number" &&
+      Number.isFinite(args.proposedEntry) &&
+      typeof args.proposedSl === "number" &&
+      Number.isFinite(args.proposedSl) &&
+      typeof args.proposedLotSize === "number" &&
+      Number.isFinite(args.proposedLotSize) &&
+      args.proposedLotSize > 0
+    ) {
+      const dist =
+        args.proposedDirection === "Buy"
+          ? Math.max(0, args.proposedEntry - args.proposedSl)
+          : args.proposedDirection === "Sell"
+            ? Math.max(0, args.proposedSl - args.proposedEntry)
+            : Math.abs(args.proposedEntry - args.proposedSl);
+      additionalPlannedRisk = roundToDecimals(dist * args.proposedLotSize * spec.contractSize, 2);
+    } else if (
+      typeof args.proposedPlannedCashRisk === "number" &&
+      Number.isFinite(args.proposedPlannedCashRisk) &&
+      args.proposedPlannedCashRisk >= 0 &&
+      (!acctCcy || acctCcy === spec.quote)
+    ) {
+      additionalPlannedRisk = roundToDecimals(args.proposedPlannedCashRisk, 2);
     }
   }
+
+  const existingNominalRisk = allNominalKnown ? roundToDecimals(sumNominal, 2) : null;
+  const existingFloatingPnl = allFloatingKnown ? roundToDecimals(sumFloating, 2) : null;
+  const remainingAdverseRisk = allRemainingKnown ? roundToDecimals(sumRemaining, 2) : null;
+
+  const potentialCumulativeLoss =
+    existingNominalRisk != null && additionalPlannedRisk != null
+      ? roundToDecimals(existingNominalRisk + additionalPlannedRisk, 2)
+      : null;
+  const potentialSimultaneousRisk = potentialCumulativeLoss;
+
+  const sameCurrencyForPct = Boolean(
+    balance != null && acctCcy && spec.quote && acctCcy === spec.quote,
+  );
+  if (balance != null && acctCcy && spec.quote && acctCcy !== spec.quote) {
+    unavailableReasons.push(
+      `Account currency (${acctCcy}) differs from instrument quote risk currency (${spec.quote}) without a live conversion rate — balance percentage calculations are omitted.`,
+    );
+  }
+
+  const accountEquity =
+    sameCurrencyForPct && balance != null && existingFloatingPnl != null
+      ? roundToDecimals(balance + existingFloatingPnl, 2)
+      : null;
+
+  const toPct = (amt: number | null, denom: number | null) =>
+    amt != null && denom != null && denom > 0 ? roundToDecimals((amt / denom) * 100, 2) : null;
+
+  const existingNominalPct = sameCurrencyForPct ? toPct(existingNominalRisk, balance) : null;
+  const additionalPlannedPct = sameCurrencyForPct ? toPct(additionalPlannedRisk, balance) : null;
+  const potentialCumulativePct = sameCurrencyForPct ? toPct(potentialCumulativeLoss, balance) : null;
+  const remainingForwardOnEquityPct =
+    sameCurrencyForPct &&
+    accountEquity != null &&
+    accountEquity > 0 &&
+    remainingAdverseRisk != null &&
+    additionalPlannedRisk != null
+      ? toPct(roundToDecimals(remainingAdverseRisk + additionalPlannedRisk, 2), accountEquity)
+      : null;
+
+  return {
+    pair: normalizePair(args.pair) || args.pair,
+    contract_size: spec.contractSize,
+    contract_spec_source: spec.specSource,
+    contract_assumption_note: contractNote,
+    risk_currency: spec.quote,
+    account_currency: acctCcy,
+    account_balance: sameCurrencyForPct ? balance : balance,
+    account_equity: accountEquity,
+    configured_risk_per_trade_pct: cfgRiskPct,
+    positions: breakdown,
+    existing_nominal_risk: existingNominalRisk,
+    existing_floating_pnl: existingFloatingPnl,
+    remaining_adverse_risk: remainingAdverseRisk,
+    additional_planned_risk: additionalPlannedRisk,
+    potential_simultaneous_risk: potentialSimultaneousRisk,
+    potential_cumulative_loss: potentialCumulativeLoss,
+    existing_nominal_risk_pct: existingNominalPct,
+    additional_planned_risk_pct: additionalPlannedPct,
+    potential_cumulative_risk_pct: potentialCumulativePct,
+    remaining_forward_risk_on_equity_pct: remainingForwardOnEquityPct,
+    timing_classification: timing.timingClassification,
+    pending_order_overlap: timing.pendingOverlap,
+    sequential_condition_note: timing.note,
+    stop_risk_complete: allNominalKnown,
+    calculations_unavailable_reasons: Array.from(new Set(unavailableReasons)),
+    risk_scope_distinction_note:
+      cfgRiskPct != null
+        ? `Configured risk per trade (${cfgRiskPct}%) sizes each individual setup and is distinct from total combined exposure or daily drawdown limits.`
+        : "Configured risk-per-trade settings size individual trades and remain distinct from daily drawdown and total account exposure limits.",
+  };
+}
+
+export function buildAdditionalEntryExposureContext(args: {
+  pair: string;
+  market?: string | null;
+  userPositions?: readonly OpenPosition[] | null;
+  chartPositions?: readonly DetectedPositionItem[] | null;
+  intendedDirection?: "Buy" | "Sell" | null;
+  proposedOrderType?: string | null;
+  proposedEntry?: number | null;
+  proposedSl?: number | null;
+  proposedLotSize?: number | null;
+  proposedPlannedCashRisk?: number | null;
+  accountBalance?: number | null;
+  accountCurrency?: string | null;
+  configuredRiskPerTradePct?: number | null;
+}): AdditionalEntryExposureContext {
+  const { merged: verifiedList, hasUser, hasChart } = mergeExistingPositions(
+    args.userPositions,
+    args.chartPositions,
+  );
 
   const directions = Array.from(new Set(verifiedList.map((p) => p.direction)));
   const lots = verifiedList.map((p) => p.lot_size).filter((n): n is number => n != null && n > 0);
@@ -1260,6 +1775,26 @@ export function buildAdditionalEntryExposureContext(args: {
           ? "chart_verified"
           : "unverified";
 
+  const combinedExposure =
+    verifiedList.length > 0 && hasVerifiedSufficientContext
+      ? computeCombinedExposureMetrics({
+          pair: args.pair,
+          market: args.market,
+          userPositions: args.userPositions,
+          chartPositions: args.chartPositions,
+          hasVerifiedPositionContext: hasVerifiedSufficientContext,
+          proposedDirection: intended,
+          proposedOrderType: args.proposedOrderType,
+          proposedEntry: args.proposedEntry,
+          proposedSl: args.proposedSl,
+          proposedLotSize: args.proposedLotSize,
+          proposedPlannedCashRisk: args.proposedPlannedCashRisk,
+          accountBalance: args.accountBalance,
+          accountCurrency: args.accountCurrency,
+          configuredRiskPerTradePct: args.configuredRiskPerTradePct,
+        })
+      : null;
+
   let exposureSummary: string;
   if (verifiedList.length === 0 || !hasVerifiedSufficientContext) {
     const numericConflictMsg = !hasUser
@@ -1274,13 +1809,30 @@ export function buildAdditionalEntryExposureContext(args: {
       `Verified ${args.pair} open exposure: ${verifiedList.length} ${directions.join("/")} position(s)${lotText}.`,
     ];
     if (sameDirection) {
-      parts.push("Aligns in direction — adding another position increases same-side stacking risk.");
+      if (combinedExposure?.timing_classification === "sequential_after_stop") {
+        parts.push(
+          "Same direction — setup sits beyond the existing stop loss and may execute sequentially under orderly price movement (not guaranteed if price gaps).",
+        );
+      } else {
+        parts.push("Aligns in direction — adding another position increases same-side stacking risk.");
+      }
     }
     if (oppositeDirection) {
-      parts.push("Conflicts in direction with an existing position (hedging / prop-firm rules may apply).");
+      parts.push(
+        "Conflicts in direction with an existing position — opposing trades do not eliminate risk (hedging / prop-firm rules and whipsaw may apply).",
+      );
     }
     if (hasUnprotected) {
-      parts.push("At least one existing position has no verified SL.");
+      parts.push("At least one existing position has no verified SL (stop-based risk is unknown).");
+    }
+    if (combinedExposure && combinedExposure.potential_cumulative_loss != null && combinedExposure.risk_currency) {
+      const pctText =
+        combinedExposure.potential_cumulative_risk_pct != null
+          ? ` (~${combinedExposure.potential_cumulative_risk_pct}% of balance)`
+          : "";
+      parts.push(
+        `Combined nominal + planned risk: ${combinedExposure.potential_cumulative_loss.toFixed(2)} ${combinedExposure.risk_currency}${pctText}.`,
+      );
     }
     parts.push(ACCOUNT_SCOPE_DISCLAIMER);
     exposureSummary = parts.join(" ");
@@ -1297,6 +1849,7 @@ export function buildAdditionalEntryExposureContext(args: {
     exposure_source: exposureSource,
     exposure_summary: exposureSummary,
     account_scope_note: ACCOUNT_SCOPE_DISCLAIMER,
+    combined_exposure: combinedExposure,
   };
 }
 
@@ -1483,11 +2036,26 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
   // Case 3: Explicit Additional Entry
   if (ctx.requestContext === "additional_entry") {
     const dir = normDirection(marketOpportunity.bias ?? out.pending_order_type);
+    const hasPendingOrder =
+      typeof out.pending_order_type === "string" && out.pending_order_type.trim().length > 0;
+    const propEntry = hasPendingOrder
+      ? positiveNumOrNull(out.pending_entry) ?? positiveNumOrNull(out.entry)
+      : positiveNumOrNull(out.entry);
+    const propSl = hasPendingOrder
+      ? positiveNumOrNull(out.pending_stop_loss) ?? positiveNumOrNull(out.stop_loss)
+      : positiveNumOrNull(out.stop_loss);
+    const propLot = hasPendingOrder
+      ? positiveNumOrNull(out.pending_lot_size) ?? positiveNumOrNull(out.suggested_lot_size) ?? positiveNumOrNull(out.user_lot_size)
+      : positiveNumOrNull(out.suggested_lot_size) ?? positiveNumOrNull(out.user_lot_size);
     const additionalEntryContext = buildAdditionalEntryExposureContext({
       pair: ctx.pair,
       userPositions: ctx.userPositions,
       chartPositions: positions,
       intendedDirection: dir,
+      proposedOrderType: out.pending_order_type ?? out.entry_order_type ?? null,
+      proposedEntry: propEntry,
+      proposedSl: propSl,
+      proposedLotSize: propLot,
     });
     out.additional_entry_context = additionalEntryContext;
     out.detected_position = detectionStatus !== "none" ? primary : null;
