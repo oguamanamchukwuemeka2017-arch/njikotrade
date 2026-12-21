@@ -847,7 +847,10 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
   };
   out.risk_breakdown = riskBreakdown;
 
-  if (effectiveRequestContext === "additional_entry") {
+  if (
+    effectiveRequestContext === "additional_entry" &&
+    out.execution_status !== "reused_position_levels_blocked"
+  ) {
     const dirRaw = String(out.market_opportunity?.bias ?? out.pending_order_type ?? out.trade_bias ?? "").toLowerCase();
     const intendedDir: "Buy" | "Sell" | null = /\b(?:sell|short|bear)\b/.test(dirRaw)
       ? "Sell"

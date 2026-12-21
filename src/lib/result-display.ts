@@ -490,6 +490,8 @@ export function resolveExecutionPresentationSummary(
       restrictionLabel = "Position confirmation required";
     } else if (execStatus === "additional_entry_unverified_exposure") {
       restrictionLabel = "Unverified existing exposure";
+    } else if (execStatus === "reused_position_levels_blocked") {
+      restrictionLabel = "Replicated existing position levels";
     } else if (execStatus === "existing_position_hold") {
       restrictionLabel = "Existing open position detected";
     }

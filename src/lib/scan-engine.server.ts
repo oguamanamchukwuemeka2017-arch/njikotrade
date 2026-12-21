@@ -47,6 +47,7 @@ import {
 import {
   applyOpenPositionAwarenessContract,
   buildAdditionalEntryExposureContext,
+  buildPreviousMarketAssessmentContext,
   resolveVerifiedInstrumentSpec,
   reverifyChartPositionDetection,
   type RequestContext,
@@ -772,14 +773,24 @@ export async function runAnalysis(
         .gte("closed_at", new Date(promptNow.getTime() - 48 * 60 * 60_000).toISOString())
         .lte("closed_at", promptNow.toISOString()),
       ctx.supabase.from("trades")
-        .select("trade_bias, created_at")
+        .select("pair, timeframe, trade_type, scan_mode, trade_bias, pending_order_type, score, gates, gates_passed, invalidation_triggered, invalidation_reason, open_position, flags, scan_audit, scanned_at, created_at")
         .eq("user_id", ctx.userId)
         .eq("pair", normalizedPair)
         .eq("timeframe", data.timeframe)
+        .eq("trade_type", isBinary ? "Binary" : data.trade_type)
+        .eq("scan_mode", isManagement ? "management" : "entry")
         .not("score", "is", null)
         .order("created_at", { ascending: false })
-        .limit(1),
+        .limit(5),
     ]);
+    const previousMarketMemory = buildPreviousMarketAssessmentContext({
+      rows: (previousScanRows as any[]) ?? [],
+      pair: normalizedPair || data.pair,
+      timeframe: data.timeframe,
+      tradeType: isBinary ? "Binary" : data.trade_type,
+      scanMode: isManagement ? "management" : "entry",
+      now: promptNow,
+    });
     const closedLossesToday = ((dailyClosedRows as any[]) ?? []).filter((t) => {
       if (!t?.closed_at) return false;
       const c = new Date(t.closed_at);
@@ -837,7 +848,10 @@ export async function runAnalysis(
     const structuredInput = {
       scan_time_local: scanTimeLocal(new Date(scanStarted), user_timezone),
       ...profileContext.structuredProfileFields,
-      previous_scan_verdict: previousScanRows?.[0]?.trade_bias ?? null,
+      previous_scan_verdict: previousMarketMemory.available
+        ? previousMarketMemory.previous_market_bias
+        : null,
+      previous_market_assessment: previousMarketMemory,
       market: data.market,
       pair: normalizePair(data.pair) || data.pair,
       broker_symbol: data.pair,
@@ -1029,9 +1043,9 @@ export async function runAnalysis(
                     'PENDING ORDERS: when the setup is valid but price has not reached the entry zone yet, do NOT return a plain WAIT. Instead return these extra keys so the user can place a resting order: pending_order_type (one of "BUY LIMIT","SELL LIMIT","BUY STOP","SELL STOP"), pending_entry (number), pending_stop_loss (number), pending_take_profit (number), pending_lot_size (number|null) and pending_note (string). Leave entry/stop_loss/take_profit null in that case. Use them only for a genuinely tradable resting order; otherwise set all pending_* keys to null.\n' +
                     'MINIMUM R:R FOR PENDING ORDERS: pending_take_profit must be chosen so the reward:risk ratio is at least 1:1.3 — reward (pending_entry to pending_take_profit) >= 1.3x the risk distance (pending_entry to pending_stop_loss) — and it must sit on the next genuine structural target beyond entry: the next real swing high/low, range boundary, or untested liquidity level. Never pick an arbitrary round number just to hit the ratio. State the calculated R:R explicitly in pending_note, e.g. "R:R 1:1.6 — target is the prior swing high at 4328.40". If no structural target beyond entry offers at least 1:1.3, pending_order_type MUST be null and the result reverts to a plain WAIT — do not force a pending order with weak reward:risk math just to give the user something actionable. A pending setup with bad R:R is worse than no setup at all.\n' +
                     (requestContext === "additional_entry"
-                      ? 'ADDITIONAL ENTRY CONTEXT: request_context is "additional_entry" — the trader explicitly requested evaluating an additional setup alongside their existing position(s) in open_positions or chart_detected_positions. Preserve full 5-gate grading, return detected_position / detected_positions for all visible open positions, and incorporate combined exposure, same-direction stacking, or opposite-direction conflict into risk_assessment without inventing missing open-position fields.\n'
-                      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines) and reconcile against chart_detected_positions. Preserve full 5-gate market assessment (score, gates, direction assessment, overall_rationale). When request_context is not "additional_entry": (1) if a confirmed filled live position is visible, follow POSITION MARKER PRIORITY strictly: verdict WAIT, entry/stop_loss/take_profit/pending_* all null, flag "open_position_detected", populate detected_position and detected_positions [{"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"floating_pnl":string|null,"label":string|null}], and never copy platform SL/TP lines as plan levels or open an opposite/second trade; (2) if platform order/SL/TP lines appear ambiguous without clear confirmation of a filled trade, set detected_position {"status":"suspected","direction":null,"lot_size":null,"entry":null,"sl":null,"tp":null,"label":string|null,"reason":string}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify rather than inventing a position; (3) resting pending orders (BUY LIMIT/SELL LIMIT/BUY STOP/SELL STOP), historical closed-trade arrows/markers, and clean charts with no position lines are NOT open positions — grade those normally with detected_position: null and detected_positions: [].\n') +
-                    "CONTEXT AWARENESS: the context includes prior_trade_outcome (how the user's last call on this pair actually resolved, or null), throttle_active with throttle_reason (true only when 3+ of the user's last 5 closed trades are losses or their drawdown has reached the account's max overall drawdown; otherwise false with reason null) and upcoming_news_events (null when no calendar data is available — handle that gracefully). Use prior_trade_outcome to adjust tone and risk, and when throttle_active is true add one short pacing note inside risk_assessment about stepping back after repeated losses or breached drawdown.\n\nContext:\n" +
+                      ? 'ADDITIONAL ENTRY CONTEXT: request_context is "additional_entry" — the trader explicitly requested evaluating an additional setup alongside their existing position(s) in open_positions or chart_detected_positions. Preserve full 5-gate grading on current price structure; NEVER copy an existing position\'s filled entry and stop loss as a new prospective setup or satisfy prospective entry/trigger/R:R gates using existing position levels. Return detected_position / detected_positions for all visible open positions, and incorporate combined exposure, same-direction stacking, or opposite-direction conflict into risk_assessment without inventing missing open-position fields.\n'
+                      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines) and reconcile against chart_detected_positions. Preserve full 5-gate market assessment (score, gates, direction assessment, overall_rationale) independently of open position execution holds. When request_context is not "additional_entry": (1) if a confirmed filled live position is visible, follow POSITION MARKER PRIORITY strictly: verdict WAIT, entry/stop_loss/take_profit/pending_* all null, flag "open_position_detected", populate detected_position and detected_positions [{"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"floating_pnl":string|null,"label":string|null}], and never copy platform SL/TP lines as plan levels or open an opposite/second trade; (2) if platform order/SL/TP lines appear ambiguous without clear confirmation of a filled trade, set detected_position {"status":"suspected","direction":null,"lot_size":null,"entry":null,"sl":null,"tp":null,"label":string|null,"reason":string}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify rather than inventing a position; (3) resting pending orders (BUY LIMIT/SELL LIMIT/BUY STOP/SELL STOP), historical closed-trade arrows/markers, and clean charts with no position lines are NOT open positions — grade those normally with detected_position: null and detected_positions: [].\n') +
+                    "CONTEXT AWARENESS: use `previous_market_assessment` for prior-scan context (when available); it separates prior market direction (`previous_market_bias`, `previous_market_score`, `previous_gates_passed`) from prior execution holds (`previous_execution_status`, `previous_position_restriction`) and stale/uncertain history. Never treat a prior execution-withheld WAIT as neutral chart structure, and never anchor on stale or conflicting verdicts—always evaluate the current chart freshly so new evidence can change bias or confidence freely. The context also includes prior_trade_outcome (how the user's last call on this pair actually resolved, or null), throttle_active with throttle_reason (true only when 3+ of the user's last 5 closed trades are losses or their drawdown has reached the account's max overall drawdown; otherwise false with reason null) and upcoming_news_events (null when no calendar data is available — handle that gracefully). Use prior_trade_outcome to adjust tone and risk, and when throttle_active is true add one short pacing note inside risk_assessment about stepping back after repeated losses or breached drawdown.\n\nContext:\n" +
                     JSON.stringify(structuredInput, null, 2),
                 },
                 { type: "image_url", image_url: { url: dataUrl } },
@@ -1184,11 +1198,13 @@ export async function runAnalysis(
     });
     if (openPosContract.enforcedOpenPositionWait && !safetyReason) {
       safetyReason =
-        openPosContract.detectionStatus === "unknown"
-          ? "Chart open position detection could not verify whether a position is open"
-          : openPosContract.detectedPosition.status === "suspected"
-            ? "Possible open position marker requires clarification before entry"
-            : "Existing open position detected on chart (POSITION MARKER PRIORITY)";
+        (openPosContract.result as any)?.execution_status === "reused_position_levels_blocked"
+          ? "Prospective entry and stop-loss levels replicated an existing open position"
+          : openPosContract.detectionStatus === "unknown"
+            ? "Chart open position detection could not verify whether a position is open"
+            : openPosContract.detectedPosition.status === "suspected"
+              ? "Possible open position marker requires clarification before entry"
+              : "Existing open position detected on chart (POSITION MARKER PRIORITY)";
     }
 
     // One semantic repair attempt, separate from transport retries and billing.

@@ -4,6 +4,7 @@ import {
   pairCurrencies,
   type OpenPosition,
 } from "@/lib/scan-shared";
+import { timeframeMinutes } from "@/lib/scan-timers";
 
 export type RequestContext = "new_entry" | "manage_positions" | "additional_entry";
 
@@ -1891,6 +1892,422 @@ export function sanitizeUnknownBrokerPositionsContext(
   return raw;
 }
 
+export type PreviousScanMemoryRow = {
+  pair?: string | null;
+  timeframe?: string | null;
+  trade_type?: string | null;
+  scan_mode?: string | null;
+  trade_bias?: string | null;
+  pending_order_type?: string | null;
+  score?: number | null;
+  gates?: Record<string, any> | null;
+  gates_passed?: number | null;
+  invalidation_triggered?: boolean | null;
+  invalidation_reason?: string | null;
+  open_position?: Record<string, any> | null;
+  flags?: unknown;
+  scan_audit?: Record<string, any> | null;
+  scanned_at?: string | null;
+  created_at?: string | null;
+};
+
+export type PreviousMarketAssessmentMemory = {
+  available: boolean;
+  metadata_status: "complete" | "partial_historical" | "stale" | "none";
+  pair: string | null;
+  timeframe: string | null;
+  trade_type: string | null;
+  scan_mode: string | null;
+  scanned_at: string | null;
+  age_minutes: number | null;
+  /** Independent market direction (Buy/Sell/WAIT) — never overwritten with an execution-withheld WAIT. */
+  previous_market_bias: string | null;
+  previous_market_score: number | null;
+  previous_gates_passed: number | null;
+  previous_gates_total: number | null;
+  previous_execution_status: string | null;
+  previous_position_restriction: boolean;
+  previous_restriction_reason: string | null;
+  is_genuine_neutral_wait: boolean;
+  is_safety_downgraded_wait: boolean;
+  uncertainty_note: string | null;
+  memory_summary: string;
+};
+
+function memoryMaxAgeMinutes(timeframe?: string | null): number {
+  const tfMin = timeframeMinutes(timeframe);
+  if (tfMin == null) return 720;
+  if (tfMin <= 5) return 180;
+  if (tfMin <= 30) return 360;
+  if (tfMin <= 60) return 720;
+  if (tfMin <= 240) return 1440;
+  return 4320;
+}
+
+/**
+ * Constructs consistency-memory context scoped by instrument, timeframe, trade type,
+ * scan mode, and recency, keeping market assessment independent from prior execution holds.
+ */
+export function buildPreviousMarketAssessmentContext(args: {
+  rows: readonly PreviousScanMemoryRow[] | null | undefined;
+  pair: string;
+  timeframe: string;
+  tradeType: string;
+  scanMode: "entry" | "management";
+  now?: Date;
+  maxAgeMinutes?: number;
+}): PreviousMarketAssessmentMemory {
+  const normPair = normalizePair(args.pair) || args.pair.trim().toUpperCase();
+  const normTf = args.timeframe.trim().toUpperCase();
+  const normTradeType = args.tradeType.trim().toLowerCase();
+  const nowMs = (args.now ?? new Date()).getTime();
+  const maxAgeMin = args.maxAgeMinutes ?? memoryMaxAgeMinutes(args.timeframe);
+
+  const matching = (args.rows ?? []).filter((r) => {
+    if (!r) return false;
+    if (r.pair && (normalizePair(r.pair) || r.pair.trim().toUpperCase()) !== normPair) return false;
+    if (r.timeframe && r.timeframe.trim().toUpperCase() !== normTf) return false;
+    if (r.trade_type && r.trade_type.trim().toLowerCase() !== normTradeType) return false;
+    const rowMode =
+      r.scan_mode === "trade_management"
+        ? "management"
+        : (r.scan_mode ?? "entry").trim().toLowerCase();
+    if (rowMode !== args.scanMode) return false;
+    return true;
+  });
+
+  matching.sort((a, b) => {
+    const tA = new Date(a.scanned_at ?? a.created_at ?? 0).getTime() || 0;
+    const tB = new Date(b.scanned_at ?? b.created_at ?? 0).getTime() || 0;
+    return tB - tA;
+  });
+
+  const row = matching[0];
+  if (!row) {
+    return {
+      available: false,
+      metadata_status: "none",
+      pair: normPair,
+      timeframe: normTf,
+      trade_type: args.tradeType,
+      scan_mode: args.scanMode,
+      scanned_at: null,
+      age_minutes: null,
+      previous_market_bias: null,
+      previous_market_score: null,
+      previous_gates_passed: null,
+      previous_gates_total: null,
+      previous_execution_status: null,
+      previous_position_restriction: false,
+      previous_restriction_reason: null,
+      is_genuine_neutral_wait: false,
+      is_safety_downgraded_wait: false,
+      uncertainty_note: null,
+      memory_summary: `No recent prior ${normPair} ${normTf} (${args.tradeType}) scan found — assess independently from the current chart.`,
+    };
+  }
+
+  const tsRaw = row.scanned_at ?? row.created_at ?? null;
+  const tsMs = tsRaw ? new Date(tsRaw).getTime() : NaN;
+  const ageMin =
+    Number.isFinite(tsMs) && Number.isFinite(nowMs)
+      ? Math.max(0, Math.round((nowMs - tsMs) / 60_000))
+      : null;
+
+  if (ageMin != null && ageMin > maxAgeMin) {
+    return {
+      available: false,
+      metadata_status: "stale",
+      pair: normPair,
+      timeframe: normTf,
+      trade_type: args.tradeType,
+      scan_mode: args.scanMode,
+      scanned_at: tsRaw,
+      age_minutes: ageMin,
+      previous_market_bias: null,
+      previous_market_score: null,
+      previous_gates_passed: null,
+      previous_gates_total: null,
+      previous_execution_status: null,
+      previous_position_restriction: false,
+      previous_restriction_reason: null,
+      is_genuine_neutral_wait: false,
+      is_safety_downgraded_wait: false,
+      uncertainty_note: `Previous ${normPair} ${normTf} scan is ${ageMin} minutes old (exceeds ${maxAgeMin}-minute memory window) and excluded to avoid anchoring on stale price structure.`,
+      memory_summary: `Previous ${normPair} ${normTf} scan is stale (${ageMin}m old) — assess the current chart independently.`,
+    };
+  }
+
+  const audit =
+    row.scan_audit && typeof row.scan_audit === "object"
+      ? (row.scan_audit as Record<string, any>)
+      : null;
+  const opp =
+    audit?.market_opportunity && typeof audit.market_opportunity === "object"
+      ? (audit.market_opportunity as Record<string, any>)
+      : null;
+  const execStatus = cleanOppString(audit?.execution_status);
+  const flagBlob = extractFlagStrings(row.flags).join(" | ");
+
+  const hasPosFlags =
+    CONFIRMED_POSITION_FLAG_RE.test(flagBlob) ||
+    UNCERTAIN_POSITION_FLAG_RE.test(flagBlob) ||
+    /\b(?:additional_entry_unverified_exposure|existing_position_levels_reused)\b/i.test(flagBlob);
+  const hasOpenPosObj =
+    Boolean(row.open_position && typeof row.open_position === "object") &&
+    ["confirmed", "suspected"].includes(String((row.open_position as any).status ?? ""));
+  const positionRestricted = Boolean(
+    execStatus === "existing_position_hold" ||
+      execStatus === "clarification_required" ||
+      execStatus === "additional_entry_unverified_exposure" ||
+      execStatus === "reused_position_levels_blocked" ||
+      audit?.open_position_detected === true ||
+      audit?.execution_authorized === false ||
+      hasPosFlags ||
+      hasOpenPosObj,
+  );
+  const safetyDowngraded = Boolean(
+    audit?.safety_downgraded === true ||
+      (typeof row.invalidation_reason === "string" &&
+        row.invalidation_reason.startsWith("Safety check:")),
+  );
+
+  const oppBias = cleanOppString(opp?.bias);
+  const oppScore = positiveNumOrNull(opp?.score) ?? positiveNumOrNull(row.score);
+  const oppGatesPassed =
+    signedNumOrNull(opp?.gates_passed) ?? signedNumOrNull(row.gates_passed);
+  const gateCountFromObj =
+    row.gates && typeof row.gates === "object" && !Array.isArray(row.gates)
+      ? Object.values(row.gates).filter((g) => g && typeof g === "object").length || null
+      : null;
+  const oppGatesTotal = signedNumOrNull(opp?.gates_total) ?? gateCountFromObj;
+
+  if (positionRestricted) {
+    const restrictionReason =
+      execStatus === "clarification_required"
+        ? "Possible open position required clarification"
+        : execStatus === "additional_entry_unverified_exposure"
+          ? "Additional-entry exposure was unverified"
+          : execStatus === "reused_position_levels_blocked"
+            ? "Prospective levels replicated an existing open position"
+            : "Existing open position detected on chart";
+
+    if (oppBias) {
+      return {
+        available: true,
+        metadata_status: "complete",
+        pair: normPair,
+        timeframe: normTf,
+        trade_type: args.tradeType,
+        scan_mode: args.scanMode,
+        scanned_at: tsRaw,
+        age_minutes: ageMin,
+        previous_market_bias: oppBias,
+        previous_market_score: oppScore,
+        previous_gates_passed: oppGatesPassed,
+        previous_gates_total: oppGatesTotal,
+        previous_execution_status: execStatus ?? "existing_position_hold",
+        previous_position_restriction: true,
+        previous_restriction_reason: restrictionReason,
+        is_genuine_neutral_wait: false,
+        is_safety_downgraded_wait: false,
+        uncertainty_note: null,
+        memory_summary: `Prior ${normPair} ${normTf} (${args.tradeType}) scan assessed ${oppBias} market bias (${oppScore ?? "—"}, ${oppGatesPassed ?? "—"}/${oppGatesTotal ?? 5} gates) while execution was withheld (${restrictionReason}) — NOT a neutral WAIT verdict.`,
+      };
+    }
+
+    return {
+      available: true,
+      metadata_status: "partial_historical",
+      pair: normPair,
+      timeframe: normTf,
+      trade_type: args.tradeType,
+      scan_mode: args.scanMode,
+      scanned_at: tsRaw,
+      age_minutes: ageMin,
+      previous_market_bias: null,
+      previous_market_score: oppScore,
+      previous_gates_passed: oppGatesPassed,
+      previous_gates_total: oppGatesTotal,
+      previous_execution_status: execStatus ?? "existing_position_hold",
+      previous_position_restriction: true,
+      previous_restriction_reason: restrictionReason,
+      is_genuine_neutral_wait: false,
+      is_safety_downgraded_wait: false,
+      uncertainty_note:
+        "Prior WAIT resulted from an open-position restriction and lacks independent market_opportunity bias metadata; do not infer either neutral WAIT or directional bias from it.",
+      memory_summary: `Prior ${normPair} ${normTf} scan was held due to ${restrictionReason} and lacks stored market bias metadata — treat prior direction as unknown and evaluate freshly.`,
+    };
+  }
+
+  if (safetyDowngraded) {
+    const preRepairRaw = cleanOppString(audit?.raw_trade_bias);
+    const nonWaitRaw =
+      preRepairRaw && !/^(WAIT|CONDITIONAL)$/i.test(preRepairRaw) ? preRepairRaw : null;
+    const resolvedBias = oppBias ?? nonWaitRaw;
+    return {
+      available: true,
+      metadata_status: resolvedBias ? "complete" : "partial_historical",
+      pair: normPair,
+      timeframe: normTf,
+      trade_type: args.tradeType,
+      scan_mode: args.scanMode,
+      scanned_at: tsRaw,
+      age_minutes: ageMin,
+      previous_market_bias: resolvedBias,
+      previous_market_score: oppScore,
+      previous_gates_passed: oppGatesPassed,
+      previous_gates_total: oppGatesTotal,
+      previous_execution_status: execStatus ?? "safety_downgraded",
+      previous_position_restriction: false,
+      previous_restriction_reason: "Automated stop/R:R safety check withheld execution",
+      is_genuine_neutral_wait: false,
+      is_safety_downgraded_wait: true,
+      uncertainty_note: resolvedBias
+        ? null
+        : "Prior scan was downgraded by deterministic stop/R:R safety checks; treat prior direction as unverified.",
+      memory_summary: resolvedBias
+        ? `Prior ${normPair} ${normTf} scan leaned ${resolvedBias} before deterministic stop/R:R safety checks withheld execution — assess current chart independently.`
+        : `Prior ${normPair} ${normTf} scan was downgraded by deterministic safety checks — assess current chart independently.`,
+    };
+  }
+
+  const rawTradeBias = cleanOppString(row.trade_bias);
+  const rawPendingType = cleanOppString(row.pending_order_type);
+  const isWaitVerdict = rawTradeBias != null && /^(WAIT|NEUTRAL|NO[_\s-]?TRADE)$/i.test(rawTradeBias);
+
+  if (isWaitVerdict && !oppBias) {
+    // Preserve uncertainty if audit metadata is absent on an ambiguous historical WAIT row.
+    const hasAmbiguousHistoricalState =
+      audit == null && (Boolean(row.open_position) || Boolean(row.invalidation_triggered));
+    if (hasAmbiguousHistoricalState) {
+      return {
+        available: true,
+        metadata_status: "partial_historical",
+        pair: normPair,
+        timeframe: normTf,
+        trade_type: args.tradeType,
+        scan_mode: args.scanMode,
+        scanned_at: tsRaw,
+        age_minutes: ageMin,
+        previous_market_bias: null,
+        previous_market_score: oppScore,
+        previous_gates_passed: oppGatesPassed,
+        previous_gates_total: oppGatesTotal,
+        previous_execution_status: null,
+        previous_position_restriction: false,
+        previous_restriction_reason: row.invalidation_reason ?? null,
+        is_genuine_neutral_wait: false,
+        is_safety_downgraded_wait: false,
+        uncertainty_note:
+          "Historical WAIT row lacks scan_audit metadata alongside invalidation/open_position context — prior market direction preserved as unknown.",
+        memory_summary: `Prior ${normPair} ${normTf} historical WAIT lacks complete metadata — evaluate current chart independently.`,
+      };
+    }
+
+    return {
+      available: true,
+      metadata_status: audit ? "complete" : "partial_historical",
+      pair: normPair,
+      timeframe: normTf,
+      trade_type: args.tradeType,
+      scan_mode: args.scanMode,
+      scanned_at: tsRaw,
+      age_minutes: ageMin,
+      previous_market_bias: "WAIT",
+      previous_market_score: oppScore,
+      previous_gates_passed: oppGatesPassed,
+      previous_gates_total: oppGatesTotal,
+      previous_execution_status: execStatus ?? "standard_entry",
+      previous_position_restriction: false,
+      previous_restriction_reason: null,
+      is_genuine_neutral_wait: true,
+      is_safety_downgraded_wait: false,
+      uncertainty_note: null,
+      memory_summary: `Prior ${normPair} ${normTf} (${args.tradeType}) scan was a genuine neutral/unconfirmed WAIT (${oppScore ?? "—"}, ${oppGatesPassed ?? "—"}/${oppGatesTotal ?? 5} gates). Re-evaluate freshly for any new evidence.`,
+    };
+  }
+
+  const standaloneBias = oppBias ?? (/^PENDING/i.test(rawTradeBias ?? "") && rawPendingType ? rawPendingType : rawTradeBias);
+  return {
+    available: standaloneBias != null,
+    metadata_status: audit && standaloneBias ? "complete" : standaloneBias ? "partial_historical" : "none",
+    pair: normPair,
+    timeframe: normTf,
+    trade_type: args.tradeType,
+    scan_mode: args.scanMode,
+    scanned_at: tsRaw,
+    age_minutes: ageMin,
+    previous_market_bias: standaloneBias,
+    previous_market_score: oppScore,
+    previous_gates_passed: oppGatesPassed,
+    previous_gates_total: oppGatesTotal,
+    previous_execution_status: execStatus ?? "standard_entry",
+    previous_position_restriction: false,
+    previous_restriction_reason: null,
+    is_genuine_neutral_wait: false,
+    is_safety_downgraded_wait: false,
+    uncertainty_note: standaloneBias ? null : "Historical scan lacks directional metadata.",
+    memory_summary: standaloneBias
+      ? `Prior ${normPair} ${normTf} (${args.tradeType}) scan returned ${standaloneBias} (${oppScore ?? "—"}, ${oppGatesPassed ?? "—"}/${oppGatesTotal ?? 5} gates). Re-evaluate current chart structure independently.`
+      : `Prior ${normPair} ${normTf} scan lacked directional metadata — assess current chart independently.`,
+  };
+}
+
+/**
+ * Detects whether AI-returned prospective order levels merely replicate an existing
+ * open position's own entry and stop-loss (or entry+TP) instead of assessing a new setup.
+ * Sharing a structural target TP with a distinct entry and SL remains permitted.
+ */
+export function detectReusedExistingPositionLevels(args: {
+  parsed: Record<string, any>;
+  pair: string;
+  market?: string | null;
+  userPositions?: readonly OpenPosition[] | null;
+  chartPositions?: readonly DetectedPositionItem[] | null;
+}): { reused: boolean; matchedDescription: string | null } {
+  const { parsed } = args;
+  const spec = resolveVerifiedInstrumentSpec(args.pair, args.market);
+  const { merged } = mergeExistingPositions(
+    args.userPositions,
+    args.chartPositions,
+    spec.spreadTolerancePrice || 5,
+  );
+  if (!merged.length) return { reused: false, matchedDescription: null };
+
+  const candidates: { entry: number | null; sl: number | null; tp: number | null }[] = [];
+  const pEntry = positiveNumOrNull(parsed.pending_entry);
+  const pSl = positiveNumOrNull(parsed.pending_stop_loss);
+  const pTp = positiveNumOrNull(parsed.pending_take_profit);
+  if (pEntry != null || pSl != null) {
+    candidates.push({ entry: pEntry, sl: pSl, tp: pTp });
+  }
+  const lEntry = positiveNumOrNull(parsed.entry);
+  const lSl = positiveNumOrNull(parsed.stop_loss);
+  const lTp = positiveNumOrNull(parsed.take_profit) ?? positiveNumOrNull(parsed.tp2);
+  if (lEntry != null || lSl != null) {
+    candidates.push({ entry: lEntry, sl: lSl, tp: lTp });
+  }
+
+  for (const cand of candidates) {
+    if (cand.entry == null) continue;
+    const tol = Math.max(spec.spreadTolerancePrice * 0.5, cand.entry * 0.00025);
+    for (const ex of merged) {
+      if (ex.entry == null) continue;
+      if (Math.abs(cand.entry - ex.entry) > tol) continue;
+      const slMatches = ex.sl != null && cand.sl != null && Math.abs(cand.sl - ex.sl) <= tol;
+      if (slMatches) {
+        return {
+          reused: true,
+          matchedDescription: `${ex.direction} @ ${ex.entry} (SL ${ex.sl})`,
+        };
+      }
+    }
+  }
+
+  return { reused: false, matchedDescription: null };
+}
+
 /**
  * Enforces automatic chart-position awareness & Master Prompt v39.0 POSITION
  * MARKER PRIORITY while keeping Market Opportunity Assessment separate from
@@ -2035,6 +2452,47 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
 
   // Case 3: Explicit Additional Entry
   if (ctx.requestContext === "additional_entry") {
+    const reusedLevels = detectReusedExistingPositionLevels({
+      parsed: out,
+      pair: ctx.pair,
+      userPositions: ctx.userPositions,
+      chartPositions: positions,
+    });
+    if (reusedLevels.reused) {
+      const blockMsg = `Prospective entry and stop-loss levels replicated the existing open position (${reusedLevels.matchedDescription}) rather than identifying an independent setup. Execution is withheld until a distinct prospective entry is verified.`;
+      clearOrderFieldsOnAdvisory(out);
+      out.trade_bias = "WAIT";
+      out.execution_authorization = "wait";
+      if (out.rationale && typeof out.rationale === "object") out.rationale.verdict = "WAIT";
+      if (out.confidence && typeof out.confidence === "object") out.confidence.verdict = "WAIT";
+      out.execution_authorized = false;
+      out.execution_status = "reused_position_levels_blocked";
+      out.no_entry_reason = blockMsg;
+      out.flags = addFlag(
+        removeFlagsMatching(out.flags, CONFIRMED_POSITION_FLAG_RE),
+        "existing_position_levels_reused",
+      );
+      const unverifiedContext = buildAdditionalEntryExposureContext({
+        pair: ctx.pair,
+        userPositions: ctx.userPositions,
+        chartPositions: positions,
+        intendedDirection: normDirection(marketOpportunity.bias),
+      });
+      unverifiedContext.exposure_summary = blockMsg;
+      out.additional_entry_context = unverifiedContext;
+      out.detected_position = detectionStatus !== "none" ? primary : null;
+      out.detected_positions = positions;
+      out.open_position_detected = false;
+      return {
+        result: out as T,
+        detectedPosition: primary,
+        detectedPositions: positions,
+        detectionStatus,
+        enforcedOpenPositionWait: true,
+        additionalEntryContext: unverifiedContext,
+      };
+    }
+
     const dir = normDirection(marketOpportunity.bias ?? out.pending_order_type);
     const hasPendingOrder =
       typeof out.pending_order_type === "string" && out.pending_order_type.trim().length > 0;
@@ -2157,7 +2615,8 @@ export function isOpenPositionAdvisoryResult(data: Record<string, any> | null | 
   if (
     execStatus === "existing_position_hold" ||
     execStatus === "clarification_required" ||
-    execStatus === "additional_entry_unverified_exposure"
+    execStatus === "additional_entry_unverified_exposure" ||
+    execStatus === "reused_position_levels_blocked"
   ) {
     return true;
   }
@@ -2198,7 +2657,10 @@ export function isOpenPositionAdvisoryResult(data: Record<string, any> | null | 
   }
 
   const flagBlob = extractFlagStrings(data.flags).join(" | ");
-  if (UNCERTAIN_POSITION_FLAG_RE.test(flagBlob) || /\badditional_entry_unverified_exposure\b/i.test(flagBlob)) {
+  if (
+    UNCERTAIN_POSITION_FLAG_RE.test(flagBlob) ||
+    /\b(?:additional_entry_unverified_exposure|existing_position_levels_reused)\b/i.test(flagBlob)
+  ) {
     return true;
   }
   if (CONFIRMED_POSITION_FLAG_RE.test(flagBlob) && data.request_context !== "additional_entry") {
