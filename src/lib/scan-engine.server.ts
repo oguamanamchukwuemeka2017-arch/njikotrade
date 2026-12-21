@@ -29,6 +29,11 @@ import {
 import type { AnalyzeInputT } from "@/lib/scan-schemas";
 import { tryParseJson } from "@/lib/json-utils";
 import { geminiChat, GRADING_MODELS } from "@/lib/gemini-fetch.server";
+import {
+  createScanExecutionBudget,
+  persistScanJobTelemetry,
+  type ScanAttemptTelemetryEntry,
+} from "@/lib/scan-durability.server";
 import { localDayStart, scanTimeLocal, summarizeDailyRealizedLoss } from "@/lib/scan-prompt-input";
 import {
   derivePendingRewardRatio,
@@ -230,6 +235,10 @@ export type EngineCtx = {
   scanJobId?: string | null;
   executionToken?: string | null;
   clientRequestId?: string | null;
+  claimStartedAtMs?: number;
+  claimLeaseExpiresAtMs?: number;
+  leaseMs?: number;
+  now?: () => number;
   onAnalysisPersisted?: (out: {
     trade_id: string;
     result: AnalyzeResult;
@@ -524,8 +533,28 @@ export async function runAnalysis(
   data: AnalyzeInputT,
   ctx: EngineCtx,
 ): Promise<{ trade_id: string; result: AnalyzeResult; scanned_at: string }> {
-    const scanStarted = Date.now();
+    const nowFn = ctx.now ?? Date.now;
+    const scanStarted = nowFn();
     const scannedAt = new Date(scanStarted).toISOString();
+    const authoritativeStart =
+      typeof ctx.claimStartedAtMs === "number" && Number.isFinite(ctx.claimStartedAtMs)
+        ? ctx.claimStartedAtMs
+        : scanStarted;
+    const authoritativeLeaseMs =
+      typeof ctx.claimLeaseExpiresAtMs === "number" &&
+      Number.isFinite(ctx.claimLeaseExpiresAtMs) &&
+      ctx.claimLeaseExpiresAtMs > authoritativeStart
+        ? ctx.claimLeaseExpiresAtMs - authoritativeStart
+        : ctx.leaseMs;
+    const executionBudget = createScanExecutionBudget({
+      scanStartedMs: authoritativeStart,
+      leaseMs: authoritativeLeaseMs,
+      now: nowFn,
+    });
+    const allAttemptTelemetry: ScanAttemptTelemetryEntry[] = [];
+    let overloadDetectedInRun = false;
+    let lastRespondingModel: string | null = null;
+    let lastFallbackUsed = false;
     let safetyDowngraded = false;
     let safetyRetryUsed = false;
     let safetyReason: string | null = null;
@@ -628,7 +657,14 @@ export async function runAnalysis(
           geminiKeys,
           clientDetection: (data as any).chart_position_detection,
           clientToken: (data as any).chart_position_detection_token,
+          budgetMs: executionBudget.allocateExtractionBudgetMs(),
         });
+    if (Array.isArray(rawChartPos?.attempts)) {
+      for (const a of rawChartPos.attempts) {
+        allAttemptTelemetry.push({ stage: "extract", ...a });
+        if (a.classification === "overload") overloadDetectedInRun = true;
+      }
+    }
     let verifiedChartPos = rawChartPos;
     if (verifiedChartPos && verifiedChartPos.detection.positions.length > 0) {
       const fxNeeded = new Map<string, { quote: string; pnlCcy: string }>();
@@ -1013,6 +1049,33 @@ export async function runAnalysis(
       });
     };
 
+    const emitRunTelemetry = async (finalStatus: "done" | "error", errorCode: string | null) => {
+      try {
+        let actorCohort: "customer" | "admin_or_owner" = "customer";
+        const { data: roleRow } = await supabaseAdmin
+          .from("user_roles")
+          .select("role")
+          .eq("user_id", ctx.userId)
+          .eq("role", "admin")
+          .maybeSingle();
+        if (roleRow?.role === "admin") actorCohort = "admin_or_owner";
+        await persistScanJobTelemetry({
+          supabaseAdmin,
+          scanJobId: ctx.scanJobId ?? null,
+          actorCohort,
+          finalStatus,
+          errorCode,
+          respondingModel: lastRespondingModel,
+          fallbackUsed: lastFallbackUsed,
+          overloadDetected: overloadDetectedInRun,
+          totalDurationMs: nowFn() - scanStarted,
+          attempts: allAttemptTelemetry,
+        });
+      } catch {
+        // Non-critical telemetry must never affect scan results or refunds.
+      }
+    };
+
     try {
     let parsed: AnalyzeResult | null = null;
     const requestedModel: string | null = GRADING_MODELS[0] ?? null;
@@ -1023,6 +1086,13 @@ export async function runAnalysis(
     let repairFallbackUsed = false;
     let rawTradeBias: string | null = null;
     try {
+      const gradingBudgetMs = executionBudget.allocateGradingBudgetMs();
+      if (gradingBudgetMs < 2_000) {
+        const ref = await refund("Scan execution budget exhausted before grading", "timeout");
+        const e = new Error("timeout");
+        Object.assign(e, ref);
+        throw e;
+      }
       const dataUrl = `data:${data.image_mime};base64,${data.image_base64}`;
       const call = await geminiChat(
         {
@@ -1054,18 +1124,23 @@ export async function runAnalysis(
           ],
           response_format: { type: "json_object" },
         },
-        // Retries + model fallback: Google returns bursts of 503 "high demand"
-        // on the flash-lite tier and a single unretried call surfaced those to
-        // the user as "Analysis failed". Total budget keeps retries bounded inside
-        // the scan job window while allowing slow 60s+ completions.
+        // Retries + model fallback: bounded strictly inside the shared execution deadline
+        // so extraction + grading + repair + persistence/refund fit inside the scan lease.
         {
           apiKey: geminiKeys,
           models: GRADING_MODELS,
-          timeoutMs: 60_000,
+          timeoutMs: Math.min(60_000, gradingBudgetMs),
           attemptsPerModel: 3,
-          totalBudgetMs: 120_000,
+          totalBudgetMs: gradingBudgetMs,
         },
       );
+      if (Array.isArray(call.attempts)) {
+        for (const a of call.attempts) {
+          allAttemptTelemetry.push({ stage: "grade", ...a });
+          if (a.classification === "overload") overloadDetectedInRun = true;
+        }
+      }
+      if (call.overloadDetected) overloadDetectedInRun = true;
 
       if (!call.ok && call.status === 402) {
         const ref = await refund("AI quota exhausted", "ai_credits_exhausted");
@@ -1082,7 +1157,7 @@ export async function runAnalysis(
       if (!call.ok) {
         console.error("Gemini API error after retries", call.status, call.detail);
         const code =
-          call.status === 0 || call.status === 408 || call.status >= 500
+          call.status === 0 || call.status === 408 || call.status >= 500 || call.overloadDetected
             ? "ai_overloaded"
             : "analysis_failed";
         const ref = await refund(`Gemini API ${call.status}`, code);
@@ -1098,6 +1173,8 @@ export async function runAnalysis(
         typeof call.fallbackUsed === "boolean"
           ? call.fallbackUsed
           : Boolean(geminiModel && requestedModel && geminiModel !== requestedModel);
+      lastRespondingModel = geminiModel;
+      lastFallbackUsed = fallbackUsed;
       const content = body?.choices?.[0]?.message?.content ?? "";
       parsed = tryParseJson(typeof content === "string" ? content : JSON.stringify(content));
       if (!parsed || typeof parsed !== "object") {
@@ -1133,6 +1210,7 @@ export async function runAnalysis(
       if (err?.message === "ai_credits_exhausted") throw err;
       if (err?.message === "ai_rate_limited") throw err;
       if (err?.message === "ai_overloaded") throw err;
+      if (err?.message === "timeout") throw err;
       if (err?.message === "analysis_failed") throw err;
       console.error("analyze exception", err);
       const ref = await refund("Unexpected error", "analysis_failed");
@@ -1220,11 +1298,9 @@ export async function runAnalysis(
       const safety = await repairScanSafety(parsed, normalizedPair || data.pair, cfg, async (issue) => {
         const repairModel = GRADING_MODELS[0];
         if (!repairModel) return null;
+        const remainingForRepair = executionBudget.allocateRepairBudgetMs();
+        if (remainingForRepair <= 0) return null;
         repairRequestedModel = repairModel;
-        const remainingForRepair = Math.max(
-          15_000,
-          Math.min(45_000, 165_000 - (Date.now() - scanStarted)),
-        );
         const repairCall = await geminiChat({
           messages: [
             { role: "system", content: promptRow.content },
@@ -1240,6 +1316,12 @@ export async function runAnalysis(
           timeoutMs: remainingForRepair,
           totalBudgetMs: remainingForRepair,
         });
+        if (Array.isArray(repairCall.attempts)) {
+          for (const a of repairCall.attempts) {
+            allAttemptTelemetry.push({ stage: "repair", ...a });
+            if (a.classification === "overload") overloadDetectedInRun = true;
+          }
+        }
         if (!repairCall.ok) return null;
         repairRespondingModel = repairCall.model ?? repairModel;
         repairFallbackUsed = Boolean(repairRespondingModel && repairRespondingModel !== repairModel);
@@ -1555,6 +1637,22 @@ export async function runAnalysis(
         management_next_check: parsed.next_check_trigger ?? null,
         image_url: data.image_path ?? null,
       };
+      if (ctx.scanJobId && !executionBudget.hasPersistenceReserve()) {
+        // Late completion after lease window: only persist if job is still actively running with our token.
+        const { data: liveJob } = await supabaseAdmin
+          .from("scan_jobs")
+          .select("status, execution_token")
+          .eq("id", ctx.scanJobId)
+          .eq("user_id", ctx.userId)
+          .maybeSingle();
+        if (
+          liveJob &&
+          (liveJob.status !== "running" ||
+            (ctx.executionToken && liveJob.execution_token && liveJob.execution_token !== ctx.executionToken))
+        ) {
+          throw new Error(liveJob.status === "error" ? "job_already_error_or_refunded" : "stale_execution_token");
+        }
+      }
       const persistedMgmt = await persistCompletedTradeAtomically({
         supabaseAdmin,
         jobId: ctx.scanJobId ?? null,
@@ -1565,6 +1663,7 @@ export async function runAnalysis(
         jobResult: parsed,
       });
       tradePersisted = true;
+      await emitRunTelemetry("done", null);
       if (ctx.onAnalysisPersisted) {
         await ctx.onAnalysisPersisted({
           trade_id: persistedMgmt.tradeId,
@@ -1866,6 +1965,21 @@ export async function runAnalysis(
           : null,
     };
 
+    if (ctx.scanJobId && !executionBudget.hasPersistenceReserve()) {
+      const { data: liveJob } = await supabaseAdmin
+        .from("scan_jobs")
+        .select("status, execution_token")
+        .eq("id", ctx.scanJobId)
+        .eq("user_id", ctx.userId)
+        .maybeSingle();
+      if (
+        liveJob &&
+        (liveJob.status !== "running" ||
+          (ctx.executionToken && liveJob.execution_token && liveJob.execution_token !== ctx.executionToken))
+      ) {
+        throw new Error(liveJob.status === "error" ? "job_already_error_or_refunded" : "stale_execution_token");
+      }
+    }
     const persistedEntry = await persistCompletedTradeAtomically({
       supabaseAdmin,
       jobId: ctx.scanJobId ?? null,
@@ -1876,6 +1990,7 @@ export async function runAnalysis(
       jobResult: parsed,
     });
     tradePersisted = true;
+    await emitRunTelemetry("done", null);
     const tradeId = persistedEntry.tradeId;
 
     // Remember this call so the next scan on the same pair can ask the user
@@ -1999,6 +2114,7 @@ export async function runAnalysis(
         throw postDebitErr;
       }
       const msg = typeof postDebitErr?.message === "string" ? postDebitErr.message : "analysis_failed";
+      await emitRunTelemetry("error", msg);
       if (!FENCING_ABORT_CODES.has(msg) && postDebitErr?.refundConfirmed === undefined) {
         const ref = await refund(`Scan failed (${msg})`, msg);
         Object.assign(postDebitErr, ref);
@@ -2131,15 +2247,35 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
   if (claimErr) throw claimErr;
   if (claimed !== true) return { status: "queued" as const };
 
-  const { data: claimedRow, error: tokErr } = await ctx.supabase
+  let claimedRow: {
+    execution_token?: string | null;
+    started_at?: string | null;
+    lease_expires_at?: string | null;
+  } | null = null;
+  const { data: fullClaimRow, error: tokErr } = await ctx.supabase
     .from("scan_jobs")
-    .select("execution_token")
+    .select("execution_token,started_at,lease_expires_at")
     .eq("id", jobId)
     .maybeSingle();
-  const executionToken =
-    tokErr && (tokErr.code === "42703" || /execution_token|schema cache/i.test(tokErr.message ?? ""))
-      ? null
-      : ((claimedRow?.execution_token as string | null) ?? null);
+  if (tokErr && (tokErr.code === "42703" || /execution_token|lease_expires_at|schema cache/i.test(tokErr.message ?? ""))) {
+    const { data: fbRow } = await ctx.supabase
+      .from("scan_jobs")
+      .select("execution_token,started_at")
+      .eq("id", jobId)
+      .maybeSingle();
+    claimedRow = (fbRow as any) ?? null;
+  } else {
+    claimedRow = (fullClaimRow as any) ?? null;
+  }
+  const executionToken = (claimedRow?.execution_token as string | null) ?? null;
+  const claimStartedAtMs =
+    claimedRow?.started_at && Number.isFinite(Date.parse(claimedRow.started_at))
+      ? Date.parse(claimedRow.started_at)
+      : undefined;
+  const claimLeaseExpiresAtMs =
+    claimedRow?.lease_expires_at && Number.isFinite(Date.parse(claimedRow.lease_expires_at))
+      ? Date.parse(claimedRow.lease_expires_at)
+      : undefined;
 
   type PersistedScanResult = { result: any; trade_id: string; scanned_at: string };
   let persistedDone = false;
@@ -2198,6 +2334,8 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
         ...ctx,
         scanJobId: jobId,
         executionToken,
+        claimStartedAtMs,
+        claimLeaseExpiresAtMs,
         onAnalysisPersisted: async (saved) => {
           const marked = await finish("done", saved.result as any, saved.trade_id, null);
           if (marked) {
@@ -2245,11 +2383,28 @@ export async function processScanJob(jobId: string, ctx: EngineCtx) {
           scanned_at: recovered.scanned_at,
         };
       }
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { data: chargeRow } = await supabaseAdmin
+        .from("scan_credit_charges")
+        .select("debit_status, refund_status, free_scan_restored")
+        .eq("scan_job_id", jobId)
+        .eq("user_id", ctx.userId)
+        .maybeSingle();
+      const verifiedRefundStatus =
+        chargeRow?.debit_status === "refunded" ? ((chargeRow.refund_status as string | null) ?? null) : null;
+      const verifiedRefundConfirmed = Boolean(
+        chargeRow?.debit_status === "refunded" &&
+          (chargeRow?.free_scan_restored ||
+            verifiedRefundStatus === "refunded" ||
+            verifiedRefundStatus === "free_scan_restored" ||
+            verifiedRefundStatus === "partial_wallet_only_sub_expired" ||
+            verifiedRefundStatus === "partial_sub_capped"),
+      );
       return {
         status: "error" as const,
         error_code: "timeout",
-        refund_confirmed: code === "job_already_refunded" || code === "charge_already_refunded",
-        refund_status: code === "job_already_refunded" || code === "charge_already_refunded" ? "refunded" : null,
+        refund_confirmed: verifiedRefundConfirmed,
+        refund_status: verifiedRefundStatus,
       };
     }
 

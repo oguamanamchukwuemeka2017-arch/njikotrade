@@ -15,6 +15,15 @@ const RETRYABLE = new Set([408, 429, 500, 502, 503, 504]);
 /** Statuses that mean "this key is bad/exhausted" — try the next key. */
 const KEY_FAILURE = new Set([400, 401, 403, 429]);
 
+export type ProviderAttemptLog = {
+  model: string;
+  attempt: number;
+  http_status: number;
+  duration_ms: number;
+  fallback_used: boolean;
+  classification: "ok" | "overload" | "rate_limit" | "timeout" | "auth_or_quota" | "error";
+};
+
 export type GeminiCallResult =
   | {
       ok: true;
@@ -22,8 +31,17 @@ export type GeminiCallResult =
       model?: string;
       requestedModel?: string;
       fallbackUsed?: boolean;
+      attempts?: ProviderAttemptLog[];
+      overloadDetected?: boolean;
     }
-  | { ok: false; status: number; detail: string; retryable: boolean };
+  | {
+      ok: false;
+      status: number;
+      detail: string;
+      retryable: boolean;
+      attempts?: ProviderAttemptLog[];
+      overloadDetected?: boolean;
+    };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -77,12 +95,15 @@ export async function geminiChat(
   const keys = (Array.isArray(apiKey) ? apiKey : [apiKey]).map((k) => k.trim()).filter(Boolean);
   if (keys.length === 0) return { ok: false, status: 0, detail: "no api key configured", retryable: false };
   let last: GeminiCallResult = { ok: false, status: 0, detail: "no attempt made", retryable: true };
+  const attemptLogs: ProviderAttemptLog[] = [];
+  let overloadedModelsInCall = 0;
 
   for (let k = 0; k < keys.length; k++) {
     if (deadline !== null && deadline - Date.now() <= 1_500) break;
     const key = keys[k]!;
     const isLastKey = k === keys.length - 1;
     const ordered = orderModels(models);
+    const requestedModel = models[0] ?? ordered[0] ?? "";
     for (let mi = 0; mi < ordered.length; mi++) {
       if (deadline !== null && deadline - Date.now() <= 1_500) break;
       const model = ordered[mi]!;
@@ -91,6 +112,7 @@ export async function geminiChat(
         const remaining = deadline !== null ? deadline - Date.now() : timeoutMs;
         if (deadline !== null && remaining <= 1_500) break;
         const effectiveTimeoutMs = deadline !== null ? Math.max(1_000, Math.min(timeoutMs, remaining)) : timeoutMs;
+        const attemptStart = Date.now();
         try {
           const res = await fetch(ENDPOINT, {
             method: "POST",
@@ -98,20 +120,55 @@ export async function geminiChat(
             body: JSON.stringify({ ...payload, model }),
             signal: AbortSignal.timeout(effectiveTimeoutMs),
           });
+          const durationMs = Date.now() - attemptStart;
           if (res.ok) {
             noteSuccess(model);
-            const requestedModel = models[0] ?? model;
+            attemptLogs.push({
+              model,
+              attempt,
+              http_status: res.status || 200,
+              duration_ms: durationMs,
+              fallback_used: Boolean(requestedModel && model !== requestedModel),
+              classification: "ok",
+            });
             return {
               ok: true,
               body: await res.json(),
               model,
               requestedModel,
               fallbackUsed: model !== requestedModel,
+              attempts: attemptLogs,
+              overloadDetected: overloadedModelsInCall > 0,
             };
           }
           const detail = (await res.text().catch(() => "")).slice(0, 500);
           const retryable = RETRYABLE.has(res.status);
-          last = { ok: false, status: res.status, detail, retryable };
+          const classification: ProviderAttemptLog["classification"] =
+            res.status === 503
+              ? "overload"
+              : res.status === 429
+                ? "rate_limit"
+                : res.status === 408 || res.status === 504
+                  ? "timeout"
+                  : res.status === 401 || res.status === 402 || res.status === 403
+                    ? "auth_or_quota"
+                    : "error";
+          attemptLogs.push({
+            model,
+            attempt,
+            http_status: res.status,
+            duration_ms: durationMs,
+            fallback_used: Boolean(requestedModel && model !== requestedModel),
+            classification,
+          });
+          last = {
+            ok: false,
+            status: res.status,
+            detail,
+            retryable,
+            attempts: attemptLogs,
+            overloadDetected: overloadedModelsInCall > 0 || res.status === 503,
+          };
           console.error(`gemini ${model} attempt ${attempt} -> ${res.status}: ${detail}`);
           // A rejected/expired key (400/401/403) or exhausted quota should hand
           // over to the next key rather than kill the request.
@@ -122,16 +179,35 @@ export async function geminiChat(
           if (!isLastKey && res.status === 429) break;
           if (res.status === 503) {
             noteOverload(model);
-            // Overloaded model: hand over to the next model straight away
-            // instead of burning more attempts on the same busy pool.
-            if (FAST_FAILOVER && hasNextModel) break;
+            overloadedModelsInCall += 1;
+            // Overloaded model: hand over to the next model straight away, and on the
+            // final sibling after earlier 503s stop instead of burning redundant retries.
+            if (FAST_FAILOVER && (hasNextModel || overloadedModelsInCall > 1)) break;
           }
         } catch (e: any) {
+          const durationMs = Date.now() - attemptStart;
           const detail = String(e?.message || e).slice(0, 300);
-          last = { ok: false, status: 0, detail, retryable: true };
+          const isTimeout = /timeout|abort/i.test(detail);
+          attemptLogs.push({
+            model,
+            attempt,
+            http_status: 0,
+            duration_ms: durationMs,
+            fallback_used: Boolean(requestedModel && model !== requestedModel),
+            classification: isTimeout ? "timeout" : "error",
+          });
+          last = {
+            ok: false,
+            status: 0,
+            detail,
+            retryable: true,
+            attempts: attemptLogs,
+            overloadDetected: overloadedModelsInCall > 0,
+          };
           console.error(`gemini ${model} attempt ${attempt} threw: ${detail}`);
           if (FAST_FAILOVER && hasNextModel) {
             noteOverload(model);
+            overloadedModelsInCall += 1;
             break;
           }
         }
@@ -153,7 +229,11 @@ export async function geminiChat(
     }
     break;
   }
-  return last;
+  return {
+    ...last,
+    attempts: attemptLogs,
+    overloadDetected: overloadedModelsInCall > 0 || last.status === 503,
+  };
 }
 
 /** Grading chain: primary, then progressively different capacity pools. */

@@ -1,5 +1,5 @@
 import { tryParseJson } from "@/lib/json-utils";
-import { geminiChat, DETECTION_MODELS } from "@/lib/gemini-fetch.server";
+import { geminiChat, DETECTION_MODELS, type ProviderAttemptLog } from "@/lib/gemini-fetch.server";
 import {
   parseChartPositionExtraction,
   reverifyChartPositionDetection,
@@ -175,10 +175,12 @@ export async function resolveVerifiedChartPositionDetection(args: {
   geminiKeys: string[];
   clientDetection?: unknown;
   clientToken?: unknown;
+  budgetMs?: number;
 }): Promise<{
   detection: ChartPositionDetectionResult;
   token: string | null;
   fallbackCalled: boolean;
+  attempts?: ProviderAttemptLog[];
 }> {
   const imageSha256 = await computeImageSha256(args.imageBase64);
 
@@ -232,6 +234,28 @@ export async function resolveVerifiedChartPositionDetection(args: {
     return { detection: res, token: tok, fallbackCalled: false };
   }
 
+  if (typeof args.budgetMs === "number" && args.budgetMs < 2_000) {
+    return {
+      detection: {
+        ...parseChartPositionExtraction(null, {
+          fallbackPair: args.pair,
+          source: "unavailable",
+          imageSha256,
+          verified: true,
+        }),
+        reason: "extraction_budget_reserved_for_grading",
+        clarification_needed: true,
+      },
+      token: null,
+      fallbackCalled: false,
+      attempts: [],
+    };
+  }
+
+  let capturedAttempts: ProviderAttemptLog[] = [];
+  const extractTotalBudget = Math.min(30_000, Math.max(2_000, args.budgetMs ?? 30_000));
+  const extractTimeout = Math.min(20_000, extractTotalBudget);
+
   const runPromise = (async (): Promise<ChartPositionDetectionResult> => {
     try {
       const dataUrl = `data:${args.imageMime};base64,${args.imageBase64}`;
@@ -257,11 +281,12 @@ export async function resolveVerifiedChartPositionDetection(args: {
         {
           apiKey: args.geminiKeys,
           models: DETECTION_MODELS,
-          timeoutMs: 20_000,
+          timeoutMs: extractTimeout,
           attemptsPerModel: 2,
-          totalBudgetMs: 30_000,
+          totalBudgetMs: extractTotalBudget,
         },
       );
+      if (Array.isArray(call.attempts)) capturedAttempts = call.attempts;
 
       if (!call.ok) {
         return parseChartPositionExtraction(null, {
@@ -313,5 +338,5 @@ export async function resolveVerifiedChartPositionDetection(args: {
     imageSha256,
     detection: result,
   });
-  return { detection: result, token, fallbackCalled: true };
+  return { detection: result, token, fallbackCalled: true, attempts: capturedAttempts };
 }
