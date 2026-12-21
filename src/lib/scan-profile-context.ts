@@ -1,9 +1,16 @@
 import { computeLotSize, pointValuePerLot } from "@/lib/lot-size";
+import {
+  applyOpenPositionAwarenessContract,
+  isOpenPositionAdvisoryResult,
+  sanitizeUnknownBrokerPositionsContext,
+  type RequestContext,
+} from "@/lib/open-position-detection";
 import { isNonActionableScanResult } from "@/lib/result-display";
 import {
   normalizePair,
   RISK_PROFILE_MULTIPLIER,
   resolveRiskProfile,
+  type OpenPosition,
   type RiskProfile,
 } from "@/lib/scan-shared";
 
@@ -666,6 +673,9 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
     throttleActive: boolean;
     dailyRealizedLossStatus?: "verified_logged_closes" | "missing_realized_pnl" | "unverified_no_logged_closes";
     openPositionsProvided?: boolean;
+    requestContext?: RequestContext;
+    pair?: string;
+    userPositions?: readonly OpenPosition[] | null;
   },
 ): T {
   const out: Record<string, any> = parsed;
@@ -697,6 +707,19 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
   if (ctx.isManagement) {
     return out as T;
   }
+
+  const effectiveRequestContext: RequestContext =
+    ctx.requestContext ??
+    (out.request_context === "additional_entry"
+      ? "additional_entry"
+      : "new_entry");
+  const openPosContract = applyOpenPositionAwarenessContract(out, {
+    isBinary: ctx.isBinary,
+    isManagement: ctx.isManagement,
+    requestContext: effectiveRequestContext,
+    pair: ctx.pair ?? String(out.detected_pair ?? ""),
+    userPositions: ctx.userPositions,
+  });
 
   enforceMandatoryConfirmationAndVerdictRules(out, {
     isBinary: ctx.isBinary,
@@ -781,6 +804,17 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
     }
   }
 
+  if (
+    effectiveRequestContext === "additional_entry" &&
+    openPosContract.additionalEntryContext?.exposure_summary
+  ) {
+    const summary = openPosContract.additionalEntryContext.exposure_summary;
+    const prevRisk = typeof out.risk_assessment === "string" ? out.risk_assessment.trim() : "";
+    if (!prevRisk.includes(summary)) {
+      out.risk_assessment = prevRisk ? `${summary} ${prevRisk}` : summary;
+    }
+  }
+
   const isConditionalSetup = /CONDITIONAL/i.test(String(out.trade_bias ?? ""));
   const executableOrder = hasPending || hasLive;
   const effPct = ctx.profile.effective_risk_pct;
@@ -827,15 +861,13 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
     };
   }
 
-  if (
-    !ctx.openPositionsProvided &&
-    typeof out.total_open_positions_context === "string" &&
-    /^\s*(?:no\s+(?:open|active)\s+positions?|none)\b/i.test(out.total_open_positions_context) &&
-    !getFlagStrings(out.flags).some((f) => /open_position_detected/i.test(f))
-  ) {
-    out.total_open_positions_context =
-      "Broker account not connected — open positions unknown unless visible on chart or entered manually.";
-  }
+  out.total_open_positions_context = sanitizeUnknownBrokerPositionsContext(
+    out.total_open_positions_context,
+    {
+      openPositionsProvided: Boolean(ctx.openPositionsProvided),
+      detectedPosition: openPosContract.detectedPosition,
+    },
+  );
 
   if (out.throttle && typeof out.throttle === "object" && !Array.isArray(out.throttle)) {
     out.throttle = {
@@ -862,6 +894,9 @@ export function canAutoPostScanResult(args: {
     return { live: false, pending: false };
   }
   if (args.parsed.invalidation_triggered || args.parsed.hard_block_triggered) {
+    return { live: false, pending: false };
+  }
+  if (isOpenPositionAdvisoryResult(args.parsed)) {
     return { live: false, pending: false };
   }
   if (isNonActionableScanResult(args.parsed)) {

@@ -4,6 +4,7 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { AnalyzeInput } from "@/lib/scan-schemas";
 import { isActionableBias, MANAGEMENT_SCAN_FEE, normalizePair, TRADE_TYPE_COSTS } from "@/lib/scan-shared";
 import { evaluateScanEntitlement } from "@/lib/scan-entitlement";
+import { isOpenPositionAdvisoryResult } from "@/lib/open-position-detection";
 import { tryParseJson } from "@/lib/json-utils";
 import { matchesIdempotentScanInput, selectReusableRecentJob } from "@/lib/scan-lifecycle";
 
@@ -127,6 +128,7 @@ export const enqueueScan = createServerFn({ method: "POST" })
         timeframe: data.timeframe,
         trade_type: data.trade_type,
         scan_mode: data.scan_mode,
+        request_context: data.request_context ?? null,
       });
 
       if (candidate.action === "reuse" && candidate.job) {
@@ -390,13 +392,19 @@ export const shareTradeToFeed = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { data: trade, error: readErr } = await context.supabase
       .from("trades")
-      .select("trade_bias, entry, sl, tp")
+      .select("trade_bias, entry, sl, tp, flags, detected_position, scan_audit")
       .eq("id", data.trade_id)
       .eq("user_id", context.userId)
       .maybeSingle();
     if (readErr) throw readErr;
     if (!trade) throw new Error("trade_not_found");
-    if (!isActionableBias(trade.trade_bias) || trade.entry == null || trade.sl == null || trade.tp == null) {
+    if (
+      isOpenPositionAdvisoryResult(trade as Record<string, any>) ||
+      !isActionableBias(trade.trade_bias) ||
+      trade.entry == null ||
+      trade.sl == null ||
+      trade.tp == null
+    ) {
       throw new Error("not_actionable");
     }
     const { error } = await context.supabase

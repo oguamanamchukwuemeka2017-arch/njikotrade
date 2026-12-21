@@ -45,6 +45,11 @@ import {
   resolveLotSizingForScan,
 } from "@/lib/scan-profile-context";
 import {
+  applyOpenPositionAwarenessContract,
+  buildAdditionalEntryExposureContext,
+  type RequestContext,
+} from "@/lib/open-position-detection";
+import {
   buildManagementCoachAndExposureSummary,
   buildManagementInstruction,
   computePositionManagementMetrics,
@@ -123,6 +128,9 @@ export type AnalyzeResult = {
   free_scans_used?: number;
   free_scans_limit?: number;
   mode?: "entry" | "trade_management" | "binary";
+  request_context?: RequestContext | null;
+  open_position_detected?: boolean;
+  additional_entry_context?: Record<string, any> | null;
   binary_direction?: "UP" | "DOWN" | null;
   binary_expiry?: string | null;
   binary_invest_pct?: number | null;
@@ -135,12 +143,16 @@ export type AnalyzeResult = {
   risk_breakdown?: Record<string, any> | null;
   elevated_risk_confirmed?: boolean;
   detected_position?: {
+    status?: string | null;
     direction?: string | null;
     entry?: number | null;
     sl?: number | null;
     tp?: number | null;
     lot_size?: number | null;
     source?: string | null;
+    label?: string | null;
+    reason?: string | null;
+    advisory_message?: string | null;
   } | null;
   open_position?: any;
   open_positions?: any[];
@@ -551,6 +563,11 @@ export async function runAnalysis(
           : "personal";
     // Binary options mode: applies when trade_type is Binary OR the saved account_type is binary.
     const isBinary = !isManagement && (data.trade_type === "Binary" || account_type === "binary");
+    const requestContext: RequestContext = isManagement
+      ? "manage_positions"
+      : !isBinary && data.request_context === "additional_entry"
+        ? "additional_entry"
+        : "new_entry";
     const binaryTimerMinutes = isBinary ? parseBinaryTimerMinutes(data.binary_timer) : null;
     const binaryTimerLabel = binaryTimerMinutes != null ? formatBinaryTimer(binaryTimerMinutes) : null;
     const binaryReadTimeframe =
@@ -777,9 +794,18 @@ export async function runAnalysis(
       throttle_active: throttleActive,
       throttle_reason: throttleReason,
       scan_mode: isManagement ? "trade_management" : "entry",
+      request_context: requestContext,
       open_positions_state: inputPositions.length > 0 ? "user_supplied" : "unknown_no_broker_connection",
       open_positions: isManagement || inputPositions.length > 0 ? inputPositions : "not provided",
       open_position: primaryInput,
+      ...(requestContext === "additional_entry"
+        ? {
+            existing_position_exposure: buildAdditionalEntryExposureContext({
+              pair: normalizedPair || data.pair,
+              userPositions: inputPositions,
+            }),
+          }
+        : {}),
       current_price: suppliedCurrentPrice,
       floating_check: isManagement
         ? inputPositions.map((p, i) => {
@@ -905,6 +931,9 @@ export async function runAnalysis(
                     "Analyze the attached chart against the master prompt above. Respond with STRICT JSON only, no markdown fences and no prose, using exactly the OUTPUT FORMAT defined in the master prompt (detected_pair, detected_timeframe, score, gates{trend_ema_sync,liquidity_sweep,candle_displacement,premium_discount,correlation_sync each {passed,detail}}, gates_passed, hard_block_triggered, hard_block_reason, confidence_pct, trade_bias, active_model, entry, stop_loss, take_profit, conditional_entry, no_entry_reason, risk_reward_ratio, risk_assessment, lot_size_recommendation, prop_firm_notes, key_levels_watch, what_would_flip_it, overall_rationale, youtube_hook, alert_text, flags). Additionally include these two numeric fields so the app can size positions: stop_loss_pips = distance from entry to stop in pips (null when entry/stop are null), and pip_value_per_lot = USD value per pip per 1.0 standard lot for this pair (e.g. 10 for most USD-quoted FX pairs; omit if unknown). Also include next_scan_suggestion = one short, specific recommendation for when to re-check this setup. key_levels_watch must always be populated and should be an array of 1-3 short price-zone strings (e.g. [\"4052-4055\",\"4071\"]). entry/stop_loss/take_profit must be numeric price levels or null — never a not-yet-reached level (use conditional_entry for that).\n" +
                     'PENDING ORDERS: when the setup is valid but price has not reached the entry zone yet, do NOT return a plain WAIT. Instead return these extra keys so the user can place a resting order: pending_order_type (one of "BUY LIMIT","SELL LIMIT","BUY STOP","SELL STOP"), pending_entry (number), pending_stop_loss (number), pending_take_profit (number), pending_lot_size (number|null) and pending_note (string). Leave entry/stop_loss/take_profit null in that case. Use them only for a genuinely tradable resting order; otherwise set all pending_* keys to null.\n' +
                     'MINIMUM R:R FOR PENDING ORDERS: pending_take_profit must be chosen so the reward:risk ratio is at least 1:1.3 — reward (pending_entry to pending_take_profit) >= 1.3x the risk distance (pending_entry to pending_stop_loss) — and it must sit on the next genuine structural target beyond entry: the next real swing high/low, range boundary, or untested liquidity level. Never pick an arbitrary round number just to hit the ratio. State the calculated R:R explicitly in pending_note, e.g. "R:R 1:1.6 — target is the prior swing high at 4328.40". If no structural target beyond entry offers at least 1:1.3, pending_order_type MUST be null and the result reverts to a plain WAIT — do not force a pending order with weak reward:risk math just to give the user something actionable. A pending setup with bad R:R is worse than no setup at all.\n' +
+                    (requestContext === "additional_entry"
+                      ? 'ADDITIONAL ENTRY CONTEXT: request_context is "additional_entry" — the trader explicitly requested evaluating an additional setup alongside their existing position(s) in open_positions (or visible on the chart). Preserve full 5-gate grading and incorporate combined exposure, same-direction stacking, or opposite-direction conflict into risk_assessment without inventing missing open-position fields.\n'
+                      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines). When request_context is not "additional_entry": (1) if a confirmed filled live position is visible, follow POSITION MARKER PRIORITY strictly: verdict WAIT, entry/stop_loss/take_profit/pending_* all null, flag "open_position_detected", set detected_position {"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"label":string|null}, and never copy platform SL/TP lines as plan levels or open an opposite/second trade; (2) if platform order/SL/TP lines appear ambiguous without clear confirmation of a filled trade, set detected_position {"status":"suspected","direction":null,"lot_size":null,"entry":null,"sl":null,"tp":null,"label":string|null,"reason":string}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify rather than inventing a position; (3) resting pending orders (BUY LIMIT/SELL LIMIT/BUY STOP/SELL STOP), historical closed-trade arrows/markers, and clean charts with no position lines are NOT open positions — grade those normally with detected_position: null.\n') +
                     "CONTEXT AWARENESS: the context includes prior_trade_outcome (how the user's last call on this pair actually resolved, or null), throttle_active with throttle_reason (true only when 3+ of the user's last 5 closed trades are losses or their drawdown has reached the account's max overall drawdown; otherwise false with reason null) and upcoming_news_events (null when no calendar data is available — handle that gracefully). Use prior_trade_outcome to adjust tone and risk, and when throttle_active is true add one short pacing note inside risk_assessment about stepping back after repeated losses or breached drawdown.\n\nContext:\n" +
                     JSON.stringify(structuredInput, null, 2),
                 },
@@ -1043,6 +1072,23 @@ export async function runAnalysis(
     }
     if (!parsed.next_scan_suggestion && parsed.alert_text) {
       parsed.next_scan_suggestion = parsed.alert_text;
+    }
+
+    // Enforce Master Prompt v39.0 POSITION MARKER PRIORITY contract BEFORE safety repair,
+    // sizing, billing, and auto-post so detected live positions never spawn silent opposite
+    // or duplicate entries or waste a safety repair pass on platform lines.
+    const openPosContract = applyOpenPositionAwarenessContract(parsed, {
+      isBinary,
+      isManagement,
+      requestContext,
+      pair: normalizedPair || data.pair,
+      userPositions: inputPositions,
+    });
+    if (openPosContract.enforcedOpenPositionWait && !safetyReason) {
+      safetyReason =
+        openPosContract.detectedPosition.status === "suspected"
+          ? "Possible open position marker requires clarification before entry"
+          : "Existing open position detected on chart (POSITION MARKER PRIORITY)";
     }
 
     // One semantic repair attempt, separate from transport retries and billing.
@@ -1548,6 +1594,9 @@ export async function runAnalysis(
       throttleActive,
       dailyRealizedLossStatus: dailyLossSummary.status,
       openPositionsProvided: inputPositions.length > 0,
+      requestContext,
+      pair: normalizedPair || data.pair,
+      userPositions: inputPositions,
     });
 
     // Section 5B reporting: what was ACTUALLY used for sizing this scan.
@@ -1607,11 +1656,14 @@ export async function runAnalysis(
         safety_downgraded: safetyDowngraded,
         confirmation_downgraded: confirmationCheck.blockedForConfirmation,
         reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
+        request_context: requestContext,
+        open_position_detected: Boolean((parsed as any).open_position_detected),
         scan_job_id: ctx.scanJobId ?? null,
         ...(!ctx.scanJobId && chargeId ? { direct_charge_id: chargeId } : {}),
         reminder_sources: buildReminderSourceSnapshot(parsed, isBinary ? "binary" : "entry"),
       },
       shared: false,
+      detected_position: (parsed as any).detected_position ?? null,
       entry: typeof parsed.entry === "number" ? parsed.entry : null,
       sl: typeof parsed.stop_loss === "number" ? parsed.stop_loss : null,
       tp: typeof parsed.take_profit === "number" ? parsed.take_profit : null,

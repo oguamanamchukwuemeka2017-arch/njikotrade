@@ -31,6 +31,8 @@ export const AnalyzeInput = z.object({
   strategy: z.enum(["SMC", "Price Action", "Retail", "Other"]).nullable().optional(),
   user_lot_size: z.number().nonnegative().max(1000).optional(),
   scan_mode: z.enum(["entry", "management"]).optional().default("entry"),
+  /** Prompt contract context per Master Prompt v39.0 ("new_entry" default for fresh entry scans). */
+  request_context: z.enum(["new_entry", "manage_positions", "additional_entry"]).optional(),
   open_position: OpenPositionInput.nullable().optional(),
   /** Multiple simultaneous open positions (trade-management mode). */
   open_positions: z.array(OpenPositionInput).max(10).nullable().optional(),

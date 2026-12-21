@@ -32,15 +32,22 @@ export function selectReusableRecentJob<
     timeframe: string;
     trade_type: string;
     scan_mode: string;
+    request_context?: string | null;
   },
 ): { action: "reuse" | "recover_then_reuse" | "new"; job: T | null } {
+  const defaultReqCtx = (mode: string) =>
+    mode === "management" ? "manage_positions" : "new_entry";
+  const expectedReqCtx = input.request_context || defaultReqCtx(input.scan_mode);
   const matching = recentJobs.find((j) => {
     const inp = (j?.input && typeof j.input === "object" ? j.input : {}) as Record<string, any>;
+    const inpMode = inp.scan_mode || "entry";
+    const inpReqCtx = inp.request_context || defaultReqCtx(inpMode);
     return (
       inp.pair === input.pair &&
       inp.timeframe === input.timeframe &&
       inp.trade_type === input.trade_type &&
-      inp.scan_mode === input.scan_mode
+      inpMode === input.scan_mode &&
+      inpReqCtx === expectedReqCtx
     );
   });
 
@@ -103,11 +110,16 @@ export function matchesIdempotentScanInput(
   const nx = nextInput as Record<string, any>;
   const normPair = (v: unknown) => String(v ?? "").trim().toUpperCase();
   const normStr = (v: unknown) => String(v ?? "").trim();
+  const exMode = normStr(ex.scan_mode || "entry");
+  const nxMode = normStr(nx.scan_mode || "entry");
+  const exReqCtx = normStr(ex.request_context || (exMode === "management" ? "manage_positions" : "new_entry"));
+  const nxReqCtx = normStr(nx.request_context || (nxMode === "management" ? "manage_positions" : "new_entry"));
   return (
     normPair(ex.pair) === normPair(nx.pair) &&
     normStr(ex.timeframe) === normStr(nx.timeframe) &&
     normStr(ex.trade_type) === normStr(nx.trade_type) &&
-    normStr(ex.scan_mode || "entry") === normStr(nx.scan_mode || "entry") &&
+    exMode === nxMode &&
+    exReqCtx === nxReqCtx &&
     normStr(ex.market) === normStr(nx.market) &&
     normStr(ex.image_path) === normStr(nx.image_path) &&
     normStr(ex.binary_timer) === normStr(nx.binary_timer)
@@ -300,6 +312,9 @@ export function buildSavedScanResultFromTradeRow(trade: Record<string, any>): Re
     tp3: audit.tp3 ?? trade.tp3 ?? null,
     direction: trade.direction ?? sources.direction ?? undefined,
     detected_position: trade.detected_position ?? sources.detected_position ?? undefined,
+    request_context: audit.request_context ?? sources.request_context ?? undefined,
+    open_position_detected: Boolean(audit.open_position_detected ?? sources.open_position_detected),
+    additional_entry_context: sources.additional_entry_context ?? undefined,
     pending_order_type: trade.pending_order_type,
     pending_entry: trade.pending_entry,
     pending_stop_loss: trade.pending_sl,

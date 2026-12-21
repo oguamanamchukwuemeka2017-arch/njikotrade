@@ -108,6 +108,10 @@ import {
   loadRiskAcknowledgement,
   saveRiskAcknowledgement,
 } from "@/lib/scan-profile-context";
+import {
+  isOpenPositionAdvisoryResult,
+  toPrefilledPositionDraft,
+} from "@/lib/open-position-detection";
 
 export const Route = createFileRoute("/scan")({
   validateSearch: (search: Record<string, unknown>): { trade?: string; job?: string } => ({
@@ -169,6 +173,7 @@ function Scan() {
   const [market, setMarket] = useState("Auto-Detect");
   const [type, setType] = useState<"Single" | "Scalp" | "Swing" | "Position" | "Binary">("Single");
   const [scanMode, setScanMode] = useState<"entry" | "management">("entry");
+  const [requestContext, setRequestContext] = useState<"new_entry" | "additional_entry">("new_entry");
   const [positions, setPositions] = useState<PosForm[]>([emptyPos()]);
   const [currentPrice, setCurrentPrice] = useState("");
   const [pair, setPair] = useState("");
@@ -242,6 +247,7 @@ function Scan() {
   const priorOutcomeRef = useRef<PriorOutcome | null>(null);
 
   const isManagement = scanMode === "management";
+  const isAdditionalEntry = !isManagement && type !== "Binary" && requestContext === "additional_entry";
   const cost = isManagement ? MANAGEMENT_SCAN_FEE : TRADE_TYPE_COSTS[type];
   const subActive = !!(profile as any)?.subscription_expires_at && new Date((profile as any).subscription_expires_at) > new Date();
   const credits = (profile?.credits ?? 0) + (subActive ? Number((profile as any)?.subscription_credits ?? 0) : 0);
@@ -367,19 +373,25 @@ function Scan() {
       if (!fileData) throw new Error("Please choose a chart screenshot first");
       if (!pair.trim()) throw new Error("Enter the pair (e.g. EURUSD)");
       const userLot = lotMode === "manual" && lotInput ? Number(lotInput) : undefined;
-      const openPositions = isManagement
-        ? positions
-            .map((p) => ({ p, entryNum: Number(p.entry) }))
-            .filter(({ entryNum }) => Number.isFinite(entryNum) && entryNum > 0)
-            .map(({ p, entryNum }) => ({
-              direction: p.dir,
-              entry: entryNum,
-              sl: p.sl ? Number(p.sl) : null,
-              original_sl: p.originalSl ? Number(p.originalSl) : null,
-              tp: p.tp ? Number(p.tp) : null,
-              lot_size: p.lot ? Number(p.lot) : null,
-            }))
-        : [];
+      const openPositions =
+        isManagement || isAdditionalEntry
+          ? positions
+              .map((p) => ({ p, entryNum: Number(p.entry) }))
+              .filter(({ entryNum }) => Number.isFinite(entryNum) && entryNum > 0)
+              .map(({ p, entryNum }) => ({
+                direction: p.dir,
+                entry: entryNum,
+                sl: p.sl ? Number(p.sl) : null,
+                original_sl: p.originalSl ? Number(p.originalSl) : null,
+                tp: p.tp ? Number(p.tp) : null,
+                lot_size: p.lot ? Number(p.lot) : null,
+              }))
+          : [];
+      const effectiveRequestContext = isManagement
+        ? ("manage_positions" as const)
+        : isAdditionalEntry
+          ? ("additional_entry" as const)
+          : ("new_entry" as const);
       const imagePath = (await uploadRef.current) ?? null;
       const common = {
         image_mime: fileData.mime,
@@ -388,6 +400,7 @@ function Scan() {
         timeframe,
         trade_type: type,
         scan_mode: scanMode,
+        request_context: effectiveRequestContext,
         binary_timer: type === "Binary" ? binaryTimer : null,
         platform,
         session_context: sessionCtx,
@@ -408,6 +421,7 @@ function Scan() {
         common.timeframe,
         common.trade_type,
         common.scan_mode,
+        common.request_context,
         common.binary_timer ?? "",
         imagePath ?? "",
         fileData.base64.slice(0, 64),
@@ -707,6 +721,8 @@ function Scan() {
     clearPendingScanRequest();
     pendingClientRequestIdRef.current = null;
     setRecoveredNotice(false);
+    setScanMode("entry");
+    setRequestContext("new_entry");
     dismissedUrlTradeRef.current = urlTradeId ?? result?.id ?? null;
     setResult(null);
     void navigate({ replace: true, search: {} });
@@ -716,6 +732,42 @@ function Scan() {
     setError(null);
     setDetected(false);
     setShowManual(false);
+  };
+
+  const redirectToModeWithDetectedPosition = (
+    target: "management" | "additional_entry",
+    detectedPos?: any,
+  ) => {
+    clearActiveScanJob();
+    clearPendingScanRequest();
+    pendingClientRequestIdRef.current = null;
+    setRecoveredNotice(false);
+    setError(null);
+    dismissedUrlTradeRef.current = urlTradeId ?? result?.id ?? null;
+    setResult(null);
+    void navigate({ replace: true, search: {} });
+    if (detectedPos && typeof detectedPos === "object") {
+      const draft = toPrefilledPositionDraft(detectedPos);
+      if (draft.entry || draft.sl || draft.tp || draft.lot) {
+        setPositions([
+          {
+            ...emptyPos(),
+            dir: draft.direction,
+            entry: draft.entry,
+            sl: draft.sl,
+            tp: draft.tp,
+            lot: draft.lot,
+          },
+        ]);
+      }
+    }
+    if (target === "management") {
+      setScanMode("management");
+      setRequestContext("new_entry");
+    } else {
+      setScanMode("entry");
+      setRequestContext("additional_entry");
+    }
   };
 
   if (outcomeAsk) {
@@ -808,6 +860,8 @@ function Scan() {
           timeframe={timeframe}
           hasPaidEntitlement={entitlement.hasPaidEntitlement}
           onUpgrade={() => setPaywallOpen(true)}
+          onReviewInManagement={(dp) => redirectToModeWithDetectedPosition("management", dp)}
+          onCheckAdditionalEntry={(dp) => redirectToModeWithDetectedPosition("additional_entry", dp)}
         />
         )}
         <SubscriptionPaywallSheet
@@ -952,7 +1006,10 @@ function Scan() {
           ].map((m) => (
             <button
               key={m.k}
-              onClick={() => setScanMode(m.k)}
+              onClick={() => {
+                setScanMode(m.k);
+                if (m.k === "management") setRequestContext("new_entry");
+              }}
               className={cn(
                 "rounded-xl border p-3 text-left",
                 scanMode === m.k ? "border-primary bg-primary/10" : "border-border/60 bg-card",
@@ -965,18 +1022,34 @@ function Scan() {
             </button>
           ))}
         </div>
+        {!isManagement && type !== "Binary" && (
+          <label className="mt-2.5 flex cursor-pointer items-start gap-2 rounded-xl border border-border/60 bg-card/70 p-2.5 text-[11px] text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={requestContext === "additional_entry"}
+              onChange={(e) => setRequestContext(e.target.checked ? "additional_entry" : "new_entry")}
+              className="mt-0.5 shrink-0 accent-primary"
+            />
+            <span>
+              Already holding an open position on this pair and explicitly checking for an{" "}
+              <strong className="text-foreground">additional entry</strong>? Enable to include
+              verified position exposure context.
+            </span>
+          </label>
+        )}
       </div>
 
-      {isManagement && (
+      {(isManagement || isAdditionalEntry) && (
         <div className="mt-4 rounded-2xl border border-border/60 bg-card p-4">
           <div className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
-            Your open positions
+            {isAdditionalEntry ? "Existing open position context (Additional Entry)" : "Your open positions"}
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            Optional — if your screenshot shows several position lines and SL/TP markers (MT4/MT5
-            multi-position view), {AI_NAME} will read them all off the chart. Add them manually below
-            for a precise call on each one.
+            {isAdditionalEntry
+              ? `Add your live position details below so ${AI_NAME} checks combined stacking and drawdown exposure alongside the new setup.`
+              : `Optional — if your screenshot shows several position lines and SL/TP markers (MT4/MT5 multi-position view), ${AI_NAME} will read them all off the chart. Add them manually below for a precise call on each one.`}
           </p>
+          {isManagement && (
           <div className="mt-3 rounded-xl border border-primary/40 bg-primary/5 p-3">
             <label className="text-[10px] font-bold uppercase tracking-widest text-primary">
               Current price on the chart
@@ -996,6 +1069,7 @@ function Scan() {
               chart instead.
             </p>
           </div>
+          )}
           <div className="mt-3 space-y-3">
             {positions.map((p, idx) => {
               const set = (patch: Partial<PosForm>) =>
@@ -1549,6 +1623,8 @@ export function ScanResultView({
   autoScanReminders = true,
   hasPaidEntitlement = false,
   onUpgrade,
+  onReviewInManagement,
+  onCheckAdditionalEntry,
 }: {
   tradeId: string;
   scanJobId?: string | null;
@@ -1562,6 +1638,8 @@ export function ScanResultView({
   autoScanReminders?: boolean;
   hasPaidEntitlement?: boolean;
   onUpgrade?: () => void;
+  onReviewInManagement?: (detected?: any) => void;
+  onCheckAdditionalEntry?: (detected?: any) => void;
 }) {
   const [gatesOpen, setGatesOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -1628,6 +1706,17 @@ export function ScanResultView({
     typeof data?.take_profit === "number";
   const refunded = Number(data?.refunded_credits ?? 0);
   const isWait = !isActionableBias(data?.trade_bias);
+  const openPosAdvisory = !sample && isOpenPositionAdvisoryResult(data as any);
+  const detectedPos =
+    (data as any)?.detected_position && typeof (data as any).detected_position === "object"
+      ? ((data as any).detected_position as Record<string, any>)
+      : null;
+  const additionalEntryContext =
+    (data as any)?.request_context === "additional_entry" &&
+    (data as any)?.additional_entry_context &&
+    typeof (data as any).additional_entry_context === "object"
+      ? ((data as any).additional_entry_context as Record<string, any>)
+      : null;
   const noEntryReason = sanitizeSafetyUserMessage((data as any)?.no_entry_reason);
   const pendingType = showPendingResult(data?.trade_bias) &&
     typeof data?.pending_order_type === "string" && hasResultValue(data.pending_order_type)
@@ -1842,7 +1931,87 @@ export function ScanResultView({
         onUpgrade={onUpgrade}
       />
 
-      {isWait && (
+      {openPosAdvisory && (
+        <div className="rounded-2xl border border-warning/50 bg-warning/10 p-4">
+          <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-warning">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            {detectedPos?.status === "suspected"
+              ? "Possible open trade requires clarification"
+              : "Existing open position detected on chart"}
+          </div>
+          {detectedPos && (detectedPos.direction || detectedPos.entry != null || detectedPos.sl != null || detectedPos.tp != null || detectedPos.lot_size != null) && (
+            <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
+              {detectedPos.direction && (
+                <span className="rounded-full border border-warning/40 bg-background px-2 py-0.5 font-semibold">
+                  {String(detectedPos.direction)}
+                </span>
+              )}
+              {detectedPos.lot_size != null && (
+                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5 font-semibold">
+                  {String(detectedPos.lot_size)} lots
+                </span>
+              )}
+              {detectedPos.entry != null && (
+                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                  Entry {String(detectedPos.entry)}
+                </span>
+              )}
+              {detectedPos.sl != null && (
+                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                  SL {String(detectedPos.sl)}
+                </span>
+              )}
+              {detectedPos.tp != null && (
+                <span className="rounded-full border border-border/60 bg-background px-2 py-0.5">
+                  TP {String(detectedPos.tp)}
+                </span>
+              )}
+            </div>
+          )}
+          <p className="mt-2 text-xs leading-relaxed text-foreground">
+            {noEntryReason ||
+              detectedPos?.advisory_message ||
+              "An active trade was spotted on this chart, so no duplicate or conflicting entry was graded."}
+          </p>
+          {(onReviewInManagement || onCheckAdditionalEntry) && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {onReviewInManagement && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="hero"
+                  onClick={() => onReviewInManagement(detectedPos)}
+                >
+                  Review in &quot;I&apos;m already in a trade&quot;
+                </Button>
+              )}
+              {onCheckAdditionalEntry && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onCheckAdditionalEntry(detectedPos)}
+                >
+                  Check explicit additional entry
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {additionalEntryContext && (
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
+          <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
+            Additional-entry exposure check
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-foreground">
+            {String(additionalEntryContext.exposure_summary ?? "")}
+          </p>
+        </div>
+      )}
+
+      {isWait && !openPosAdvisory && (
         <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
           <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
             <ShieldCheck className="h-3 w-3" /> Disciplined Verdict
@@ -2256,7 +2425,11 @@ export function ScanResultView({
         />
       )}
 
-      {sample ? null : (data as any)?.auto_posted ? (
+      {sample ? null : openPosAdvisory ? (
+        <div className="rounded-2xl border border-border/60 bg-card p-3 text-center text-xs text-muted-foreground">
+          Position-detection advisories stay private and cannot be published to the community feed.
+        </div>
+      ) : (data as any)?.auto_posted ? (
         <div className="rounded-2xl border border-success/40 bg-success/10 p-3 text-center text-xs font-semibold text-success">
           ✓ Auto-posted to your profile and the community feed ({(data as any).auto_post_unlock_cost ?? 50} CR
           to unlock). You can turn auto-posting off in Settings.

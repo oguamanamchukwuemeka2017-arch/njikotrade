@@ -325,6 +325,10 @@ export function buildReminderSourceSnapshot(
     hard_block_reason: (parsed as any).hard_block_reason ?? null,
     reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
     execution_authorization: (parsed as any).execution_authorization ?? null,
+    request_context: (parsed as any).request_context ?? null,
+    open_position_detected: Boolean((parsed as any).open_position_detected),
+    detected_position: (parsed as any).detected_position ?? null,
+    additional_entry_context: (parsed as any).additional_entry_context ?? null,
   };
 }
 
