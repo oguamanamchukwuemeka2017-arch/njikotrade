@@ -225,7 +225,7 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
     resetMetaPixelRuntimeForTests();
   });
 
-  it("removes obsolete Pixel ID 1370360264665101 everywhere in src/ and removes unconsented inline script from __root.tsx", () => {
+  it("removes retired Pixel IDs (1167574149077800, 1370360264665101) everywhere in src/ and removes unconsented inline script from __root.tsx", () => {
     const srcDir = path.resolve(process.cwd(), "src");
     const matches: string[] = [];
 
@@ -238,7 +238,7 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
         }
         if (full === path.resolve(srcDir, "lib/__tests__/phase9c2-meta-pixel.test.tsx")) continue;
         const text = fs.readFileSync(full, "utf8");
-        if (text.includes("1370360264665101")) {
+        if (text.includes("1370360264665101") || text.includes("1167574149077800")) {
           matches.push(path.relative(srcDir, full));
         }
       }
@@ -254,7 +254,7 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
     expect(rootSource).toContain("MetaConsentBanner");
   });
 
-  it("enforces marketing consent before script load, initializes Pixel 1167574149077800 once with autoConfig=false & no advanced matching, and cleans up on withdrawal", () => {
+  it("enforces marketing consent before script load, initializes Pixel 1151175850877803 once with autoConfig=false & no advanced matching, and cleans up on withdrawal", () => {
     const dom = installDomHarness({ hostname: "njikotrade.com", pathname: "/", preinstallFbq: false });
 
     // Before consent decision: null consent -> zero script loads, zero fbq installed, banner renders
@@ -285,10 +285,10 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
       ["consent", "grant"],
       ["init", META_PIXEL_ID],
     ]);
-    // Verify init takes ONLY ("init", "1167574149077800") with zero 3rd advanced-matching argument
+    // Verify init takes ONLY ("init", "1151175850877803") with zero 3rd advanced-matching argument
     const initCall = fbqQueue.find((c) => c[0] === "init");
     expect(initCall).toHaveLength(2);
-    expect(initCall?.[1]).toBe("1167574149077800");
+    expect(initCall?.[1]).toBe("1151175850877803");
 
     dom.setLocation("njikotrade.com", "/leaderboard", "https:", "?utm_source=meta");
     expect(trackMetaPageView("/leaderboard")).toBe(true);
@@ -410,37 +410,34 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
     });
   });
 
-  it("keeps FirstScanCompleted disabled, enforces registration eligibility & dedup, converts USDT to USD, excludes non-subscriptions, and strips all PII/trading fields", () => {
+  it("keeps FirstScanCompleted and unverified Financial-service lower-funnel events disabled while preserving signup guards, sanitization, and PageView consent gating", () => {
     const dom = installDomHarness({ hostname: "njikotrade.com", pathname: "/auth" });
     setMarketingConsent("granted");
 
-    // 1. FirstScanCompleted stays disabled for Meta transmission
+    // 1. Restricted / unverified Financial-service events stay disabled for Meta transmission
     expect(trackMetaFirstScanCompleted()).toBe(false);
     expect(buildMetaPixelEventPayload("first_scan_completed", { pair: "XAUUSD" }).permitted).toBe(false);
+    expect(buildMetaPixelEventPayload("registration_completed", { content_name: "email_signup" }).permitted).toBe(false);
+    expect(buildMetaPixelEventPayload("checkout_initiated", { plan_id: "monthly", value: 12950 }).permitted).toBe(false);
+    expect(buildMetaPixelEventPayload("purchase_completed", { plan_id: "monthly", value: 12950 }).permitted).toBe(false);
+    expect(buildMetaPixelEventPayload("page_view").permitted).toBe(true);
 
-    // 2. CompleteRegistration eligibility & per-user deduplication with opaque hashed eventID (never raw UUID)
+    // 2. CompleteRegistration eligibility guards remain verified & dispatch stays blocked under Financial service policy
     const now = Date.now();
     expect(isEligibleNewRegistration(new Date(now - 5 * 60_000).toISOString(), now)).toBe(true);
     expect(isEligibleNewRegistration(new Date(now - 2 * 60 * 60_000).toISOString(), now)).toBe(false);
 
     const rawUid = "11111111-1111-4111-8111-111111111111";
-    expect(trackMetaCompleteRegistration({ userId: rawUid, method: "email" })).toBe(true);
+    expect(trackMetaCompleteRegistration({ userId: rawUid, method: "email" })).toBe(false);
     expect(trackMetaCompleteRegistration({ userId: rawUid, method: "oauth" })).toBe(false);
+    expect(dom.fbqCalls.some((c) => c[0] === "track" && c[1] === "CompleteRegistration")).toBe(false);
 
-    const regCall = dom.fbqCalls.find((c) => c[0] === "track" && c[1] === "CompleteRegistration");
-    expect(regCall).toBeDefined();
-    expect(regCall?.[2]).toEqual({ content_name: "email_signup", status: true });
-    const regEventId = (regCall?.[3] as { eventID?: string })?.eventID ?? "";
-    expect(regEventId).toBe(buildOpaqueEventId("reg", rawUid));
-    expect(regEventId).not.toContain(rawUid);
-
-    // 2b. Google OAuth genuine signup vs existing account < 15 minutes old re-login
+    // 2b. Google OAuth genuine signup vs existing account < 15 minutes old re-login guards
     const oauthUid = "22222222-2222-4222-8222-222222222222";
     const recentCreatedIso = new Date(now - 2 * 60_000).toISOString();
     const firstSignInIso = new Date(Date.parse(recentCreatedIso) + 120).toISOString();
     const reloginSignInIso = new Date(Date.parse(recentCreatedIso) + 28_000).toISOString();
 
-    // Suppresses accounts < 15m old that lack last_sign_in_at, aren't Google OAuth, or re-logged in 28s later
     expect(
       isGenuineNewOAuthSignupUser(
         { id: oauthUid, created_at: recentCreatedIso, last_sign_in_at: null, app_metadata: { provider: "google" } },
@@ -460,7 +457,6 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
       ),
     ).toBe(false);
 
-    // Without a pending callback marker, even a fresh account does not have OAuth callback evidence
     expect(hasPendingOAuthRegistration(oauthUid)).toBe(false);
 
     const genuineGoogleUser = {
@@ -474,11 +470,7 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
     expect(hasPendingOAuthRegistration(oauthUid)).toBe(true);
 
     dom.setLocation("njikotrade.com", "/");
-    expect(trackMetaCompleteRegistration({ userId: oauthUid, method: "oauth" })).toBe(true);
-    // Consuming CompleteRegistration clears the pending marker so it cannot re-fire
-    expect(hasPendingOAuthRegistration(oauthUid)).toBe(false);
-    const oauthRegCall = dom.fbqCalls.filter((c) => c[0] === "track" && c[1] === "CompleteRegistration")[1];
-    expect(oauthRegCall?.[2]).toEqual({ content_name: "google_oauth_signup", status: true });
+    expect(trackMetaCompleteRegistration({ userId: oauthUid, method: "oauth" })).toBe(false);
 
     // Denying consent clears any pending OAuth marker
     markPendingOAuthRegistration("33333333-3333-4333-8333-333333333333");
@@ -491,13 +483,10 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
     clearPendingEmailConfirmation();
     expect(hasPendingEmailConfirmation(now)).toBe(false);
 
-    // Password reset (type=recovery) or magiclink never sets pending email confirmation
     expect(captureAuthCallbackFlowFromLocation("#access_token=secret&type=recovery", "")).toBe(false);
     expect(captureAuthCallbackFlowFromLocation("#access_token=secret&type=magiclink", "")).toBe(false);
     expect(hasPendingEmailConfirmation(now)).toBe(false);
 
-    // Cross-device/browser confirmation link (#access_token=...&type=signup) sets callback marker
-    // WITHOUT storing access tokens, while Meta SDK stays blocked until hash is stripped.
     (globalThis as any).window.location.hash = "#access_token=secret_jwt&refresh_token=secret_rt&type=signup";
     expect(captureAuthCallbackFlowFromLocation()).toBe(true);
     expect(hasPendingEmailConfirmation(now)).toBe(true);
@@ -512,7 +501,6 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
     const emailLaterLoginIso = new Date(now - 5_000).toISOString();
     const legacyCreatedIso = new Date(now - 5 * 24 * 60 * 60_000).toISOString();
 
-    // Unconfirmed, ordinary later sign-in, and legacy account confirming late must be suppressed
     expect(
       isGenuineConfirmedEmailSignupUser(
         { id: emailUid, created_at: emailCreatedIso, last_sign_in_at: emailSignInAtConfirmIso, email_confirmed_at: null, app_metadata: { provider: "email" } },
@@ -532,7 +520,6 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
       ),
     ).toBe(false);
 
-    // Genuine newly confirmed email user triggers CompleteRegistration once and clears pending marker
     const genuineEmailConfirmedUser = {
       id: emailUid,
       created_at: emailCreatedIso,
@@ -541,11 +528,8 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
       app_metadata: { provider: "email" },
     };
     expect(isGenuineConfirmedEmailSignupUser(genuineEmailConfirmedUser, now)).toBe(true);
-    expect(trackMetaCompleteRegistration({ userId: emailUid, method: "email" })).toBe(true);
-    expect(hasPendingEmailConfirmation(now)).toBe(false);
     expect(trackMetaCompleteRegistration({ userId: emailUid, method: "email" })).toBe(false);
 
-    // Denying consent clears pending email confirmation marker
     captureAuthCallbackFlowFromLocation("#type=signup", "");
     expect(hasPendingEmailConfirmation(now)).toBe(true);
     setMarketingConsent("denied");
@@ -587,7 +571,7 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
       status: 400,
     });
 
-    // 3. InitiateCheckout & Purchase deduplication + currency handling (USDT -> catalogue USD) + exclusions
+    // 3. InitiateCheckout & Purchase stay disabled under Financial service policy (fail-closed)
     dom.setLocation("njikotrade.com", "/wallet");
     expect(
       trackMetaInitiateCheckout({
@@ -596,60 +580,7 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
         currency: "USDT",
         amount: 9.99,
       }),
-    ).toBe(true);
-    // Duplicate same reference is ignored
-    expect(
-      trackMetaInitiateCheckout({
-        reference: "sub_bb_1",
-        planId: "monthly",
-        currency: "USDT",
-        amount: 9.99,
-      }),
     ).toBe(false);
-
-    const icCall = dom.fbqCalls.find((c) => c[0] === "track" && c[1] === "InitiateCheckout");
-    expect(icCall).toEqual([
-      "track",
-      "InitiateCheckout",
-      {
-        content_type: "product",
-        content_ids: ["monthly"],
-        content_category: "subscription",
-        plan_id: "monthly",
-        currency: "USD",
-        value: 10,
-      },
-      { eventID: buildOpaqueEventId("ic", "sub_bb_1") },
-    ]);
-
-    // Excludes non-subscription records: topup / usd_deposit / unknown planName
-    expect(
-      trackMetaPurchase({
-        reference: "topup_ref_1",
-        planName: null,
-        planId: null,
-        currency: "NGN",
-        amount: 5000,
-      }),
-    ).toBe(false);
-    expect(
-      trackMetaPurchase({
-        reference: "dep_ref_1",
-        planName: "usd_deposit",
-        currency: "USDT",
-        amount: 25,
-      }),
-    ).toBe(false);
-
-    // Server-confirmed NGN Yearly Pro purchase fires once & deduplicates across reload/reconcile/callback
-    expect(
-      trackMetaPurchase({
-        reference: "sub_kora_99",
-        planName: "Yearly Pro",
-        currency: "NGN",
-        amount: 79950,
-      }),
-    ).toBe(true);
     expect(
       trackMetaPurchase({
         reference: "sub_kora_99",
@@ -658,8 +589,6 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
         amount: 79950,
       }),
     ).toBe(false);
-
-    // BlockBee confirmed USDT purchase uses USD ISO currency and server catalogue USD price
     expect(
       trackMetaPurchase({
         reference: "sub_bb_1",
@@ -667,36 +596,10 @@ describe("Phase 9C-2 — Njikotrade Meta Pixel Integration", () => {
         currency: "USDT",
         amount: 3.01,
       }),
-    ).toBe(true);
+    ).toBe(false);
 
-    const purchaseCalls = dom.fbqCalls.filter((c) => c[0] === "track" && c[1] === "Purchase");
-    expect(purchaseCalls).toHaveLength(2);
-    expect(purchaseCalls[0]).toEqual([
-      "track",
-      "Purchase",
-      {
-        content_type: "product",
-        content_ids: ["yearly"],
-        content_category: "subscription",
-        plan_id: "yearly",
-        currency: "NGN",
-        value: 79950,
-      },
-      { eventID: buildOpaqueEventId("pur", "sub_kora_99") },
-    ]);
-    expect(purchaseCalls[1]).toEqual([
-      "track",
-      "Purchase",
-      {
-        content_type: "product",
-        content_ids: ["weekly"],
-        content_category: "subscription",
-        plan_id: "weekly",
-        currency: "USD",
-        value: 3,
-      },
-      { eventID: buildOpaqueEventId("pur", "sub_bb_1") },
-    ]);
+    expect(dom.fbqCalls.filter((c) => c[0] === "track" && c[1] === "InitiateCheckout")).toHaveLength(0);
+    expect(dom.fbqCalls.filter((c) => c[0] === "track" && c[1] === "Purchase")).toHaveLength(0);
 
     // Verify no raw userId, payment reference, email, token, or trading intel leaked into any fbq call
     const serializedCalls = JSON.stringify(dom.fbqCalls);

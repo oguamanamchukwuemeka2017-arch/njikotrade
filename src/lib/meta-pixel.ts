@@ -515,7 +515,7 @@ function canLoadOrDispatch(mode: "pageview" | "checkout" = "pageview"): boolean 
 }
 
 /**
- * Loads `fbevents.js` and initializes Pixel `1167574149077800` at most once, strictly
+ * Loads `fbevents.js` and initializes Pixel `1151175850877803` at most once, strictly
  * with `autoConfig = false`, zero automatic/advanced matching, and after marketing consent.
  */
 export function ensureMetaPixelInitialized(mode: "pageview" | "checkout" = "pageview"): boolean {
@@ -541,7 +541,9 @@ export function ensureMetaPixelInitialized(mode: "pageview" | "checkout" = "page
   }
 
   if (typeof document !== "undefined") {
-    const existing = document.querySelector(`script[data-meta-pixel="${META_PIXEL_ID}"]`);
+    const existing =
+      document.querySelector(`script[data-meta-pixel="${META_PIXEL_ID}"]`) ??
+      document.querySelector(`script[src="${META_SCRIPT_SRC}"]`);
     if (!existing && document.head) {
       const script = document.createElement("script");
       script.async = true;
@@ -593,8 +595,9 @@ export function trackMetaPageView(pathname?: string | null): boolean {
   const mapped = buildMetaPixelEventPayload("page_view");
   if (!mapped.permitted) return false;
 
-  lastTrackedPagePath = cleanPath;
-  return dispatchToFbq(mapped.metaEvent, mapped.params);
+  const ok = dispatchToFbq(mapped.metaEvent, mapped.params);
+  if (ok) lastTrackedPagePath = cleanPath;
+  return ok;
 }
 
 /**

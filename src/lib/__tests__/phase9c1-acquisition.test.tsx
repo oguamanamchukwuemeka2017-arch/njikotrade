@@ -142,16 +142,16 @@ describe("Phase 9C-1 — UTM Attribution, Sanitizing & Meta Pixel Mapping", () =
     });
   });
 
-  it("configures Njikotrade Pixel 1167574149077800 safely, disables FirstScanCompleted, and strips all sensitive & PII fields", () => {
+  it("configures NjikoTrade Official Pixel 1151175850877803 safely, disables FirstScanCompleted, and strips all sensitive & PII fields", () => {
     expect(META_PIXEL_INTEGRATION_STATUS).toEqual({
-      pixelId: "1167574149077800",
+      pixelId: "1151175850877803",
       pixelIdConfigured: true,
       consentRequired: true,
       autoConfigDisabled: true,
       advancedMatchingDisabled: true,
       conversionsApiEnabled: false,
     });
-    expect(META_PIXEL_ID).toBe("1167574149077800");
+    expect(META_PIXEL_ID).toBe("1151175850877803");
     expect(Object.keys(INTERNAL_TO_META_EVENT_MAP)).toEqual([
       "page_view",
       "registration_completed",
@@ -166,7 +166,7 @@ describe("Phase 9C-1 — UTM Attribution, Sanitizing & Meta Pixel Mapping", () =
       score: 75,
     });
     expect(firstScanBlocked).toEqual({
-      pixelId: "1167574149077800",
+      pixelId: "1151175850877803",
       sourceEvent: "first_scan_completed",
       metaEvent: "FirstScanCompleted",
       standard: false,
@@ -202,19 +202,26 @@ describe("Phase 9C-1 — UTM Attribution, Sanitizing & Meta Pixel Mapping", () =
     });
 
     expect(mapped).toEqual({
-      pixelId: "1167574149077800",
+      pixelId: "1151175850877803",
       sourceEvent: "purchase_completed",
       metaEvent: "Purchase",
       standard: true,
+      permitted: false,
+      params: {},
+    });
+
+    const pageViewMapped = buildMetaPixelEventPayload("page_view", {
+      screenshot: "base64...",
+      account_balance: 50000,
+      email: "trader@example.com",
+    });
+    expect(pageViewMapped).toEqual({
+      pixelId: "1151175850877803",
+      sourceEvent: "page_view",
+      metaEvent: "PageView",
+      standard: true,
       permitted: true,
-      params: {
-        content_type: "product",
-        content_ids: ["njikotrade_monthly"],
-        content_category: "subscription",
-        plan_id: "monthly",
-        currency: "NGN",
-        value: 12950,
-      },
+      params: {},
     });
   });
 
@@ -284,8 +291,9 @@ describe("Phase 9C-1 — UTM Attribution, Sanitizing & Meta Pixel Mapping", () =
     expect(onboardingHtml).toContain("Completed current 3-free-scan onboarding");
     expect(onboardingHtml).toContain("Completed legacy ad-scan onboarding (no timestamps)");
     expect(onboardingHtml).toContain("Users with 3+ AI scans (any funding source)");
-    expect(onboardingHtml).toContain("1167574149077800");
+    expect(onboardingHtml).toContain("1151175850877803");
     expect(onboardingHtml).toContain("Disabled (Financial Services / Core Setup policy)");
+    expect(onboardingHtml).toContain("Standard · Permitted with consent");
   });
 });
 

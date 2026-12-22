@@ -1,14 +1,14 @@
 /**
  * Meta Pixel event specification, compliance gating, and privacy sanitizer.
  *
- * Authorized configuration (Phase 9C-2):
- * - Pixel ID: `1167574149077800` (Njikotrade Pixel)
- * - Legacy Pixel initialization and event calls removed completely.
+ * Authorized configuration (NjikoTrade Dedicated Pixel):
+ * - Pixel ID: `1151175850877803` (NjikoTrade Official Pixel · Financial service dataset)
+ * - Previous mixed-use and legacy Pixel initializations removed completely.
  * - FirstScanCompleted remains DISABLED for Meta transmission under Meta Business Tools
  *   Financial Services / Core Setup data restrictions; internal analytics remain active.
  */
 
-export const META_PIXEL_ID = "1167574149077800" as const;
+export const META_PIXEL_ID = "1151175850877803" as const;
 
 export const META_PIXEL_INTEGRATION_STATUS = {
   pixelId: META_PIXEL_ID,
@@ -48,44 +48,46 @@ export const INTERNAL_TO_META_EVENT_MAP: Record<
     metaEvent: "PageView",
     standard: true,
     metaPermitted: true,
-    complianceNote: "Permitted after marketing consent on approved public njikotrade.com routes (query params stripped).",
+    complianceNote:
+      "Permitted after marketing consent on approved public njikotrade.com routes (upper-funnel baseline under Financial service / Core Setup; query params stripped).",
     description: "Consented visit to an approved public page.",
     allowedFields: [],
   },
   registration_completed: {
     metaEvent: "CompleteRegistration",
     standard: true,
-    metaPermitted: true,
-    complianceNote: "Permitted after consent on confirmed new signup/OAuth registration; uses opaque derived eventID.",
-    description: "Confirmed new account registration (email or eligible OAuth).",
-    allowedFields: ["content_name", "status"],
+    metaPermitted: false,
+    complianceNote:
+      "DISABLED pending Meta Events Manager verification: Financial service datasets may restrict mid/lower-funnel standard events. Tracked in internal analytics only.",
+    description: "Confirmed new account registration (internal analytics active; disabled on Meta Pixel pending verification).",
+    allowedFields: [],
   },
   first_scan_completed: {
     metaEvent: "FirstScanCompleted",
     standard: false,
     metaPermitted: false,
     complianceNote:
-      "DISABLED for Meta transmission: custom trading-analysis activity event carries Financial Services / Core Setup categorization risk. Tracked in internal analytics only.",
+      "DISABLED for Meta transmission: custom trading-analysis activity event prohibited/restricted under Financial Services / Core Setup. Tracked in internal analytics only.",
     description: "First successful AI scan (internal analytics only; disabled on Meta Pixel).",
     allowedFields: [],
   },
   checkout_initiated: {
     metaEvent: "InitiateCheckout",
     standard: true,
-    metaPermitted: true,
+    metaPermitted: false,
     complianceNote:
-      "Permitted after consent for genuine subscription checkout initiation with catalogue currency & price only.",
-    description: "Genuine subscription checkout initiation.",
-    allowedFields: ["content_type", "content_ids", "content_category", "plan_id", "currency", "value"],
+      "DISABLED pending Meta Events Manager verification: Financial service datasets may restrict lower-funnel checkout events & custom parameters. Tracked internally only.",
+    description: "Subscription checkout initiation (internal analytics active; disabled on Meta Pixel pending verification).",
+    allowedFields: [],
   },
   purchase_completed: {
     metaEvent: "Purchase",
     standard: true,
-    metaPermitted: true,
+    metaPermitted: false,
     complianceNote:
-      "Permitted after consent strictly on server-confirmed subscription payment (excludes wallet deposits, topups, pending/failed, and credits).",
-    description: "Server-confirmed successful subscription payment.",
-    allowedFields: ["content_type", "content_ids", "content_category", "plan_id", "currency", "value"],
+      "DISABLED pending Meta Events Manager verification: Financial service datasets may restrict lower-funnel Purchase events & custom parameters. Tracked internally only.",
+    description: "Server-confirmed subscription payment (internal analytics active; disabled on Meta Pixel pending verification).",
+    allowedFields: [],
   },
 };
 
