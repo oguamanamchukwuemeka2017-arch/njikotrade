@@ -8,7 +8,9 @@ import {
   buildTradeProofObjectPath,
   getAvailableTradeTargets,
   isDidNotTakeOutcome,
+  isEligibleEntryForSettlement,
   isFinalUserOutcome,
+  isPendingSetupConfirmed,
   isValidLegacyUploadObjectPath,
   isValidTradeProofObjectPath,
   normalizeOutcomePlatform,
@@ -74,6 +76,19 @@ export type ReportOutcomeDeps = {
     tp?: number | null;
     pending_tp?: number | null;
     scan_audit?: unknown;
+    scan_mode?: string | null;
+    trade_bias?: string | null;
+    invalidation_triggered?: boolean | null;
+    source?: string | null;
+    trade_type?: string | null;
+    direction?: string | null;
+    entry?: number | null;
+    sl?: number | null;
+    pending_order_type?: string | null;
+    pending_entry?: number | null;
+    pending_sl?: number | null;
+    triggered_at?: string | null;
+    trigger_verified?: boolean | null;
   } | null>;
   callReportOutcomeRpc: (args: {
     _trade_id: string;
@@ -107,6 +122,10 @@ const OUTCOME_ERROR_MESSAGES: Record<string, string> = {
     "Proof screenshots can only be attached when reporting a final outcome.",
   invalid_proof_path: "Proof screenshot must belong to your account and this exact trade.",
   proof_already_used: "This proof screenshot is already attached to another trade.",
+  non_entry_trade_not_settleable:
+    "WAIT, management, invalidated, or incomplete scans cannot be settled as an executed WIN, LOSS, or BREAK-EVEN trade.",
+  pending_execution_unconfirmed:
+    "Confirm that this pending setup filled (Still Running / trigger verification) before recording WIN, LOSS, or BREAK-EVEN.",
 };
 
 function friendlyOutcomeError(raw: string): string {
@@ -137,6 +156,29 @@ export async function reportTradeOutcomeWithDeps(
     ["WIN", "LOSS", "BE", "VOID"].includes(trade.status)
   ) {
     return { ok: false, reason: OUTCOME_ERROR_MESSAGES.already_settled };
+  }
+
+  if (
+    data.action === "IN_TRADE" ||
+    data.action === "WIN" ||
+    data.action === "LOSS" ||
+    data.action === "BE"
+  ) {
+    const hasEntryShape =
+      "scan_mode" in trade ||
+      "trade_bias" in trade ||
+      "invalidation_triggered" in trade ||
+      "entry" in trade ||
+      "trade_type" in trade;
+    if (hasEntryShape && !isEligibleEntryForSettlement(trade)) {
+      return { ok: false, reason: OUTCOME_ERROR_MESSAGES.non_entry_trade_not_settleable };
+    }
+  }
+
+  if (data.action === "WIN" || data.action === "LOSS" || data.action === "BE") {
+    if (trade.pending_order_type != null && !isPendingSetupConfirmed(trade)) {
+      return { ok: false, reason: OUTCOME_ERROR_MESSAGES.pending_execution_unconfirmed };
+    }
   }
 
   if (
@@ -255,7 +297,9 @@ export const reportTradeOutcome = createServerFn({ method: "POST" })
       async loadTradeOwnerAndState(tradeId) {
         const { data: row, error } = await supabaseAdmin
           .from("trades")
-          .select("id,user_id,status,execution_state,settled_at,user_outcome,tp1,tp2,tp3,tp,pending_tp,scan_audit")
+          .select(
+            "id,user_id,status,execution_state,settled_at,user_outcome,tp1,tp2,tp3,tp,pending_tp,scan_audit,scan_mode,trade_bias,invalidation_triggered,source,trade_type,direction,entry,sl,pending_order_type,pending_entry,pending_sl,triggered_at,trigger_verified",
+          )
           .eq("id", tradeId)
           .maybeSingle();
         if (error) throw error;
@@ -830,13 +874,24 @@ export const settleTrade = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { data: trade, error: tradeErr } = await context.supabase
       .from("trades")
-      .select("id,user_id,pair,timeframe,direction,entry,tp,settled_at")
+      .select(
+        "id,user_id,pair,timeframe,direction,entry,sl,tp,tp1,tp2,settled_at,scan_mode,trade_bias,invalidation_triggered,source,trade_type,pending_order_type,pending_entry,pending_sl,pending_tp,execution_state,triggered_at,trigger_verified,scan_audit",
+      )
       .eq("id", data.tradeId)
       .maybeSingle();
     if (tradeErr) throw tradeErr;
     if (!trade) return { ok: false as const, reason: "Trade not found." };
     if (trade.user_id !== context.userId) return { ok: false as const, reason: "Only the creator can settle this trade." };
     if (trade.settled_at) return { ok: false as const, reason: "This trade is already settled." };
+
+    if (data.result === "WIN" || data.result === "LOSS" || data.result === "BE") {
+      if (!isEligibleEntryForSettlement(trade)) {
+        return { ok: false as const, reason: OUTCOME_ERROR_MESSAGES.non_entry_trade_not_settleable };
+      }
+      if (!isPendingSetupConfirmed(trade)) {
+        return { ok: false as const, reason: OUTCOME_ERROR_MESSAGES.pending_execution_unconfirmed };
+      }
+    }
 
     let verified = false;
     if (data.result === "WIN") {

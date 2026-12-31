@@ -379,12 +379,28 @@ export function TradeCard({
               User-reported in trade
             </span>
           )}
-          {outcomeDisplay.isVerified && outcomeDisplay.badgeKey === "WIN" && (
+          {outcomeDisplay.isScreenshotVerified && outcomeDisplay.badgeKey === "WIN" && (
             <span
-              title="Independently verified outcome"
+              title="Independently screenshot-verified outcome"
               className="rounded-full border border-success/40 bg-success/10 px-1.5 py-0.5 text-[9px] font-bold uppercase text-success"
             >
               Verified
+            </span>
+          )}
+          {outcomeDisplay.isLegacyEligible && (
+            <span
+              title="Eligible historical admin-review outcome (not screenshot-verified)"
+              className="rounded-full border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-primary"
+            >
+              Legacy record
+            </span>
+          )}
+          {outcomeDisplay.isAdminReviewed && (
+            <span
+              title="Admin-reviewed outcome — excluded from verified screenshot performance"
+              className="rounded-full border border-border/70 bg-secondary px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-secondary-foreground"
+            >
+              Admin reviewed
             </span>
           )}
           {outcomeDisplay.isUserReported && (
@@ -724,7 +740,13 @@ export function TradeCard({
                 )}
               </div>
               <p className="truncate text-[10px] text-muted-foreground">
-                {outcomeDisplay.isVerified ? "Verified outcome screenshot" : "User-reported evidence"}
+                {outcomeDisplay.isScreenshotVerified
+                  ? "Verified outcome screenshot"
+                  : outcomeDisplay.isLegacyEligible
+                    ? "Historical admin-review record"
+                    : outcomeDisplay.isAdminReviewed
+                      ? "Admin-reviewed evidence"
+                      : "User-reported evidence"}
               </p>
             </div>
           </div>
@@ -769,7 +791,7 @@ export function TradeCard({
           timeframe={trade.timeframe}
           badgeLabel={outcomeDisplay.badgeLabel}
           platform={outcomeDisplay.outcomePlatform}
-          isVerified={outcomeDisplay.isVerified}
+          isVerified={outcomeDisplay.isScreenshotVerified}
           open={evidenceOpen}
           onOpenChange={(v) => {
             setEvidenceOpen(v);

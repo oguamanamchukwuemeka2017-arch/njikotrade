@@ -222,8 +222,199 @@ export function buildTradeProofObjectPath(
 }
 
 /**
- * Mirrors SQL `public.is_trade_verified_for_stats` so client/server TypeScript and Postgres
- * apply identical verified-performance eligibility rules.
+ * Checks whether a trade row represents an actionable entry setup eligible for
+ * `WIN`, `LOSS`, `BE`, or `IN_TRADE` settlement (mirrors SQL
+ * `public.is_trade_eligible_for_entry_settlement`).
+ * Blocks management reviews, WAIT/CONDITIONAL/NEUTRAL scans, invalidated setups,
+ * execution-withheld advisories, and missing-level AI scans.
+ * Preserves Binary options and manual journal trades.
+ */
+export function isEligibleEntryForSettlement(trade: {
+  scan_mode?: string | null;
+  trade_bias?: string | null;
+  invalidation_triggered?: boolean | null;
+  source?: string | null;
+  trade_type?: string | null;
+  direction?: string | null;
+  entry?: number | null;
+  sl?: number | null;
+  tp?: number | null;
+  tp1?: number | null;
+  tp2?: number | null;
+  pending_order_type?: string | null;
+  pending_entry?: number | null;
+  pending_sl?: number | null;
+  pending_tp?: number | null;
+  scan_audit?: unknown;
+  has_entry_levels?: boolean | null;
+  has_sl_level?: boolean | null;
+  has_tp_level?: boolean | null;
+}): boolean {
+  const mode = String(trade.scan_mode ?? "").trim().toLowerCase();
+  if (mode === "management") return false;
+  if (trade.invalidation_triggered === true) return false;
+
+  const bias = String(trade.trade_bias ?? "").trim().toUpperCase();
+  if (/^(WAIT|NO[_ ]?TRADE|CONDITIONAL|NEUTRAL)(?:$|[^A-Z])/.test(bias)) {
+    return false;
+  }
+
+  const auditObj =
+    trade.scan_audit && typeof trade.scan_audit === "object"
+      ? (trade.scan_audit as Record<string, unknown>)
+      : null;
+  const decisionObj =
+    auditObj?.decision && typeof auditObj.decision === "object"
+      ? (auditObj.decision as Record<string, unknown>)
+      : null;
+  const execStatus = String(
+    auditObj?.execution_status ?? decisionObj?.execution_status ?? "",
+  ).toUpperCase();
+  if (/(WITHHELD|BLOCKED|ADVISORY|WAIT|NO_TRADE)/.test(execStatus)) {
+    return false;
+  }
+
+  const tradeType = String(trade.trade_type ?? "").trim().toLowerCase();
+  if (tradeType === "binary") {
+    return Boolean(String(trade.direction ?? "").trim());
+  }
+
+  const src = String(trade.source ?? "ai").trim().toLowerCase();
+  if (src.includes("manual") || mode === "manual") {
+    return true;
+  }
+
+  const hasEntryLevels =
+    positiveNum(trade.entry) !== null &&
+    positiveNum(trade.sl) !== null &&
+    (positiveNum(trade.tp) !== null ||
+      positiveNum(trade.tp1) !== null ||
+      positiveNum(trade.tp2) !== null);
+
+  const hasPendingLevels =
+    Boolean(String(trade.pending_order_type ?? "").trim()) &&
+    positiveNum(trade.pending_entry) !== null &&
+    positiveNum(trade.pending_sl) !== null &&
+    (positiveNum(trade.pending_tp) !== null ||
+      positiveNum(trade.tp2) !== null ||
+      positiveNum(trade.tp) !== null);
+
+  const hasPublicBooleanLevels =
+    trade.has_entry_levels === true &&
+    trade.has_sl_level === true &&
+    trade.has_tp_level === true;
+
+  return hasEntryLevels || hasPendingLevels || hasPublicBooleanLevels;
+}
+
+/**
+ * Checks whether a pending setup has confirmed execution before allowing final
+ * `WIN`, `LOSS`, or `BE` settlement (mirrors SQL `public.is_pending_setup_confirmed`).
+ */
+export function isPendingSetupConfirmed(trade: {
+  source?: string | null;
+  pending_order_type?: string | null;
+  entry?: number | null;
+  sl?: number | null;
+  tp?: number | null;
+  tp1?: number | null;
+  tp2?: number | null;
+  execution_state?: string | null;
+  triggered_at?: string | null;
+  trigger_verified?: boolean | null;
+}): boolean {
+  const src = String(trade.source ?? "ai").trim().toLowerCase();
+  if (src.includes("manual")) return true;
+  if (!String(trade.pending_order_type ?? "").trim()) return true;
+  if (trade.triggered_at != null) return true;
+  if (String(trade.execution_state ?? "").trim().toUpperCase() === "IN_TRADE") return true;
+  if (trade.trigger_verified === true) return true;
+  if (
+    positiveNum(trade.entry) !== null &&
+    positiveNum(trade.sl) !== null &&
+    (positiveNum(trade.tp2) !== null ||
+      positiveNum(trade.tp1) !== null ||
+      positiveNum(trade.tp) !== null)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export type ProvenanceBucket =
+  | "verified"
+  | "eligible_legacy"
+  | "admin_reviewed"
+  | "user_reported"
+  | "unverified"
+  | "invalid_non_entry";
+
+/**
+ * Classifies a trade into one of the five explicit verification/eligibility tiers.
+ */
+export function classifyTradeOutcomeBucket(trade: {
+  settled_at?: string | null;
+  settlement_verified?: boolean | null;
+  outcome_provenance?: string | null;
+  verification_method?: string | null;
+  status?: string | null;
+  scan_mode?: string | null;
+  trade_bias?: string | null;
+  invalidation_triggered?: boolean | null;
+  source?: string | null;
+  trade_type?: string | null;
+  direction?: string | null;
+  entry?: number | null;
+  sl?: number | null;
+  tp?: number | null;
+  tp1?: number | null;
+  tp2?: number | null;
+  pending_order_type?: string | null;
+  pending_entry?: number | null;
+  pending_sl?: number | null;
+  pending_tp?: number | null;
+  scan_audit?: unknown;
+  execution_state?: string | null;
+  triggered_at?: string | null;
+  trigger_verified?: boolean | null;
+}): ProvenanceBucket {
+  const hasEntryMetadata =
+    "entry" in trade ||
+    "scan_mode" in trade ||
+    "trade_bias" in trade ||
+    "invalidation_triggered" in trade;
+
+  if (
+    hasEntryMetadata &&
+    (!isEligibleEntryForSettlement(trade) || !isPendingSetupConfirmed(trade))
+  ) {
+    return "invalid_non_entry";
+  }
+
+  const provenance = trade.outcome_provenance ?? null;
+  const method = trade.verification_method ?? null;
+  const verified = Boolean(trade.settlement_verified);
+
+  if (provenance === "user_reported" || method === "self_reported" || method === "user_reported") {
+    return "user_reported";
+  }
+  if (verified && (provenance === "screenshot_verified" || (provenance == null && method === "screenshot"))) {
+    return "verified";
+  }
+  if (verified && provenance == null && method === "admin_review") {
+    return "eligible_legacy";
+  }
+  if (verified && provenance === "admin_reviewed") {
+    return "admin_reviewed";
+  }
+  return "unverified";
+}
+
+/**
+ * Mirrors SQL `public.is_trade_verified_for_stats` (Option B2-B) so client/server TypeScript
+ * and Postgres apply identical leaderboard performance eligibility rules:
+ * includes screenshot-verified and eligible pre-0018 legacy admin_review records, while
+ * excluding user_reported, post-0018 admin_reviewed overrides, unverified, and non-entry rows.
  */
 export function isVerifiedPerformanceTrade(trade: {
   settled_at?: string | null;
@@ -231,23 +422,31 @@ export function isVerifiedPerformanceTrade(trade: {
   outcome_provenance?: string | null;
   verification_method?: string | null;
   status?: string | null;
+  scan_mode?: string | null;
+  trade_bias?: string | null;
+  invalidation_triggered?: boolean | null;
+  source?: string | null;
+  trade_type?: string | null;
+  direction?: string | null;
+  entry?: number | null;
+  sl?: number | null;
+  tp?: number | null;
+  tp1?: number | null;
+  tp2?: number | null;
+  pending_order_type?: string | null;
+  pending_entry?: number | null;
+  pending_sl?: number | null;
+  pending_tp?: number | null;
+  scan_audit?: unknown;
+  execution_state?: string | null;
+  triggered_at?: string | null;
+  trigger_verified?: boolean | null;
 }): boolean {
   if (!trade.settled_at) return false;
   if (!trade.status || !["WIN", "LOSS", "BE"].includes(trade.status)) return false;
   if (!trade.settlement_verified) return false;
-  if (trade.outcome_provenance === "user_reported") return false;
-  if (
-    trade.verification_method === "self_reported" ||
-    trade.verification_method === "user_reported"
-  ) {
-    return false;
-  }
-  return (
-    trade.outcome_provenance === "screenshot_verified" ||
-    trade.outcome_provenance === "admin_reviewed" ||
-    trade.verification_method === "screenshot" ||
-    trade.verification_method === "admin_review"
-  );
+  const bucket = classifyTradeOutcomeBucket(trade);
+  return bucket === "verified" || bucket === "eligible_legacy";
 }
 
 export type TradeOutcomeBadgeKey =
@@ -265,6 +464,12 @@ export type TradeOutcomeDisplay = {
   executionState: ExecutionState;
   isUserReported: boolean;
   isVerified: boolean;
+  /** Strictly true only for screenshot-verified outcomes; never true for admin_review records. */
+  isScreenshotVerified: boolean;
+  /** Eligible historical pre-0018 admin_review records preserved under Option B2-B transition. */
+  isLegacyEligible: boolean;
+  /** Post-0018 admin_reviewed overrides, displayed explicitly as Admin reviewed. */
+  isAdminReviewed: boolean;
   didNotTake: boolean;
   isExecutedTrade: boolean;
   outcomeTarget: OutcomeTarget | null;
@@ -313,14 +518,23 @@ export function resolveTradeOutcomeDisplay(trade: {
       provenance === "user_reported" ||
       method === "user_reported" ||
       method === "self_reported";
-    const isVerified =
+    const isScreenshotVerified =
       !isExplicitUserReported &&
       Boolean(trade.settlement_verified) &&
       (provenance === "screenshot_verified" ||
-        provenance === "admin_reviewed" ||
-        method === "screenshot" ||
-        method === "admin_review" ||
-        resolvedFinal === "WIN");
+        (provenance == null && method === "screenshot"));
+    const isLegacyEligible =
+      !isExplicitUserReported &&
+      !isScreenshotVerified &&
+      Boolean(trade.settlement_verified) &&
+      provenance == null &&
+      method === "admin_review";
+    const isAdminReviewed =
+      !isExplicitUserReported &&
+      !isScreenshotVerified &&
+      Boolean(trade.settlement_verified) &&
+      provenance === "admin_reviewed";
+    const isVerified = isScreenshotVerified || isLegacyEligible || isAdminReviewed;
     const isUserReported =
       !isVerified && (isExplicitUserReported || Boolean(trade.user_outcome));
     const outcomeTarget =
@@ -342,6 +556,9 @@ export function resolveTradeOutcomeDisplay(trade: {
       executionState: resolvedFinal === "VOID" && trade.execution_state !== "IN_TRADE" ? "OPEN" : "IN_TRADE",
       isUserReported,
       isVerified,
+      isScreenshotVerified,
+      isLegacyEligible,
+      isAdminReviewed,
       didNotTake,
       isExecutedTrade: resolvedFinal !== "VOID" || trade.execution_state === "IN_TRADE",
       outcomeTarget,
@@ -361,6 +578,9 @@ export function resolveTradeOutcomeDisplay(trade: {
     executionState,
     isUserReported: false,
     isVerified: false,
+    isScreenshotVerified: false,
+    isLegacyEligible: false,
+    isAdminReviewed: false,
     didNotTake: false,
     isExecutedTrade: executionState === "IN_TRADE",
     outcomeTarget: null,

@@ -9,7 +9,12 @@ import { CommunitySection } from "@/components/CommunityLinks";
 import { supabase } from "@/integrations/supabase/client";
 import { useSession, useMyProfile } from "@/lib/session";
 import { avatarFor } from "@/lib/mock";
-import { FEED_TRADE_COLUMNS, useTraderAccountabilityBatch, type FeedTrade } from "@/lib/feed";
+import {
+  FEED_TRADE_COLUMNS,
+  fetchCreatorOutcomeBreakdown,
+  useTraderAccountabilityBatch,
+  type FeedTrade,
+} from "@/lib/feed";
 import { AccountabilityBadgePill } from "@/components/AccountabilityBadgePill";
 import { AccountabilityStatsCard } from "@/components/AccountabilityStatsCard";
 import { OfficialVerifiedBadge } from "@/components/OfficialVerifiedBadge";
@@ -38,6 +43,13 @@ function Profile() {
   const { data: profile, isLoading } = useMyProfile();
   const accountabilityQ = useTraderAccountabilityBatch(profile?.id ? [profile.id] : []);
   const accountability = profile?.id ? accountabilityQ.data?.get(profile.id) : undefined;
+  const breakdownQ = useQuery({
+    queryKey: ["creator", "outcome-breakdown", profile?.id],
+    enabled: !!profile?.id,
+    staleTime: 60_000,
+    queryFn: () => fetchCreatorOutcomeBreakdown(profile!.id),
+  });
+  const breakdown = breakdownQ.data;
   const [signalOpen, setSignalOpen] = useState(false);
   // Shared and private trades are fetched separately: a single limited query over
   // all trades let a busy scanner's private scans push shared posts past the cutoff.
@@ -146,11 +158,29 @@ function Profile() {
               settled === 0
                 ? "no settled trades"
                 : settled < 10
-                  ? `not enough yet (${settled}/10 settled)`
-                  : `${wins}/${settled} verified wins`,
+                  ? `not enough yet (${settled}/10 eligible)`
+                  : `${wins}/${settled} eligible wins`,
             tone: "text-success",
           },
-          { k: "ROI", v: `${Number(profile.roi).toFixed(1)}%`, tone: Number(profile.roi) >= 0 ? "text-success" : "text-destructive" },
+          {
+            k: "ROI",
+            v:
+              breakdown?.roi_reliability === "excluded_invalid_risk"
+                ? "Excluded"
+                : `${Number(profile.roi).toFixed(1)}%`,
+            sub:
+              breakdown?.roi_reliability === "excluded_invalid_risk"
+                ? `Invalid risk (${breakdown.stored_risk_per_trade_pct ?? "?"}%) · Est @ 1%: ${breakdown.normalized_1pct_roi_pct >= 0 ? "+" : ""}${Number(breakdown.normalized_1pct_roi_pct).toFixed(1)}%`
+                : breakdown?.roi_reliability === "default_unconfigured"
+                  ? "Assumed 1% risk"
+                  : undefined,
+            tone:
+              breakdown?.roi_reliability === "excluded_invalid_risk"
+                ? "text-warning"
+                : Number(profile.roi) >= 0
+                  ? "text-success"
+                  : "text-destructive",
+          },
           { k: "Max DD", v: `${Number(profile.max_drawdown).toFixed(1)}%`, tone: "text-destructive" },
         ].map((s) => (
           <div key={s.k} className="rounded-2xl border border-border/60 bg-card p-3">
@@ -162,6 +192,17 @@ function Profile() {
           </div>
         ))}
       </div>
+
+      {breakdown && (
+        <div className="mt-2 rounded-2xl border border-border/60 bg-card/70 px-3 py-2 text-[10px] text-muted-foreground">
+          <span className="font-semibold text-foreground">Outcome provenance:</span>{" "}
+          {breakdown.verified_wins + breakdown.verified_losses + breakdown.verified_bes} screenshot-verified ·{" "}
+          {breakdown.legacy_wins + breakdown.legacy_losses + breakdown.legacy_bes} eligible legacy ·{" "}
+          {breakdown.user_reported_wins + breakdown.user_reported_losses + breakdown.user_reported_bes} user-reported ·{" "}
+          {breakdown.admin_reviewed_count} admin-reviewed ·{" "}
+          {breakdown.invalid_non_entry_count + breakdown.unverified_other_count} excluded/unverified
+        </div>
+      )}
 
       <AccountabilityStatsCard summary={accountability} isOwnProfile />
 

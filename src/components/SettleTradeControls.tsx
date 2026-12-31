@@ -43,6 +43,8 @@ import {
   OUTCOME_PLATFORM_LABELS,
   OUTCOME_TARGET_BADGE_LABELS,
   getAvailableTradeTargets,
+  isEligibleEntryForSettlement,
+  isPendingSetupConfirmed,
   resolveTradeOutcomeDisplay,
   type FinalUserOutcome,
   type OutcomePlatform,
@@ -239,6 +241,9 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
   const busy = mut.isPending;
   const isInTrade = display.executionState === "IN_TRADE";
   const isStillOpen = display.executionState === "OPEN";
+  const isEligibleEntry = isEligibleEntryForSettlement(trade);
+  const isPendingConfirmed = isPendingSetupConfirmed(trade);
+  const canRecordFinalResult = isEligibleEntry && isPendingConfirmed;
 
   return (
     <div className="mt-3 rounded-xl border border-border/60 bg-background/50 p-3">
@@ -247,43 +252,55 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
           Update trade outcome
         </span>
         <span className="text-[10px] font-semibold text-muted-foreground">
-          {isInTrade ? "Status: Running (entered)" : "Status: Still open (not entered)"}
+          {!isEligibleEntry
+            ? "Non-entry scan · settlement locked"
+            : !isPendingConfirmed
+              ? "Pending order · confirm fill before WIN/LOSS"
+              : isInTrade
+                ? "Status: Running (entered)"
+                : "Status: Still open (not entered)"}
         </span>
       </div>
 
       {/* Execution-state controls: OPEN vs IN_TRADE */}
-      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-        <button
-          type="button"
-          disabled={busy || isInTrade}
-          onClick={() => submitOutcome({ action: "OPEN" })}
-          className={cn(
-            "flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition disabled:opacity-50",
-            isStillOpen
-              ? "border-primary/50 bg-primary/10 text-primary"
-              : "border-border/60 bg-card text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <Clock className="h-3.5 w-3.5 shrink-0" />
-          <span>STILL RUNNING</span>
-          <span className="text-[9px] font-medium opacity-80">· not entered</span>
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => submitOutcome({ action: "IN_TRADE" })}
-          className={cn(
-            "flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition disabled:opacity-50",
-            isInTrade
-              ? "border-primary bg-primary/15 text-primary"
-              : "border-primary/40 bg-card text-foreground hover:border-primary/70",
-          )}
-        >
-          <Play className="h-3.5 w-3.5 shrink-0" />
-          <span>I&apos;M ALREADY ON THE TRADE</span>
-          <span className="text-[9px] font-medium opacity-80">· Still Running</span>
-        </button>
-      </div>
+      {isEligibleEntry ? (
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          <button
+            type="button"
+            disabled={busy || isInTrade}
+            onClick={() => submitOutcome({ action: "OPEN" })}
+            className={cn(
+              "flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition disabled:opacity-50",
+              isStillOpen
+                ? "border-primary/50 bg-primary/10 text-primary"
+                : "border-border/60 bg-card text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <Clock className="h-3.5 w-3.5 shrink-0" />
+            <span>STILL RUNNING</span>
+            <span className="text-[9px] font-medium opacity-80">· not entered</span>
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => submitOutcome({ action: "IN_TRADE" })}
+            className={cn(
+              "flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition disabled:opacity-50",
+              isInTrade
+                ? "border-primary bg-primary/15 text-primary"
+                : "border-primary/40 bg-card text-foreground hover:border-primary/70",
+            )}
+          >
+            <Play className="h-3.5 w-3.5 shrink-0" />
+            <span>{trade.pending_order_type && !isPendingConfirmed ? "MARK ORDER FILLED" : "I'M ALREADY ON THE TRADE"}</span>
+            <span className="text-[9px] font-medium opacity-80">· Still Running</span>
+          </button>
+        </div>
+      ) : (
+        <p className="rounded-lg border border-border/60 bg-card/60 px-2.5 py-2 text-[11px] text-muted-foreground">
+          Non-entry scan (WAIT, management, invalidated, or missing levels) cannot be settled as an executed WIN, LOSS, or BREAK-EVEN trade.
+        </p>
+      )}
 
       {/* Final user-reported outcome choices */}
       <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-5">
@@ -291,21 +308,21 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
           label="WIN"
           icon={<CheckCircle2 className="h-3.5 w-3.5" />}
           tone="border-success/50 bg-success/10 text-success"
-          disabled={busy}
+          disabled={busy || !canRecordFinalResult}
           onClick={() => openOutcomeDialog("WIN")}
         />
         <OutcomeButton
           label="LOSS"
           icon={<TrendingDown className="h-3.5 w-3.5" />}
           tone="border-destructive/50 bg-destructive/10 text-destructive"
-          disabled={busy}
+          disabled={busy || !canRecordFinalResult}
           onClick={() => openOutcomeDialog("LOSS")}
         />
         <OutcomeButton
           label="BREAK-EVEN"
           icon={<Minus className="h-3.5 w-3.5" />}
           tone="border-border bg-secondary text-secondary-foreground"
-          disabled={busy}
+          disabled={busy || !canRecordFinalResult}
           onClick={() => openOutcomeDialog("BE")}
         />
         <OutcomeButton
@@ -324,8 +341,9 @@ export function SettleTradeControls({ trade }: { trade: FeedTrade }) {
         />
       </div>
       <p className="mt-2 text-[10px] text-muted-foreground">
-        Optional — shown as User-reported without altering verified stats. Unfilled or skipped setups
-        are never classified as losses.
+        {!isPendingConfirmed && isEligibleEntry
+          ? "Pending order setup: confirm fill (Mark Order Filled) before recording WIN, LOSS, or BREAK-EVEN, or dismiss as VOID if unfilled."
+          : "Optional — shown as User-reported without altering verified stats. Unfilled or skipped setups are never classified as losses."}
       </p>
 
       <Dialog

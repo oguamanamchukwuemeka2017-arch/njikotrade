@@ -38,14 +38,14 @@ export function getLeaderboardRoiCaveat(input: {
     return {
       flagged: true,
       badge: "Risk % review",
-      reason: `Risk per trade (${input.riskPerTradePct}%) is outside the normal 0.1%–10% range and inflates compounded historical ROI.`,
+      reason: `Risk per trade (${input.riskPerTradePct}%) is outside 0.1%–10%; excluded from realized ROI and shown separately if normalized.`,
     };
   }
   return {
     flagged: true,
     badge: "Anomalous ROI · review",
     reason:
-      "Historical compounded ROI exceeds 500% (sensitive to legacy unverified settlements or unconstrained risk-per-trade settings).",
+      "Historical ROI exceeds 500% review threshold (sensitive to unverified or legacy outlier settlements).",
   };
 }
 

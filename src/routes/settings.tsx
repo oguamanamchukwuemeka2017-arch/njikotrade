@@ -926,6 +926,12 @@ function TradingProfileSection() {
     setErr(null);
     setSaved(false);
     const isProp = accountType === "prop_firm";
+    const parsedRisk = risk.trim() ? Number(risk) : null;
+    if (parsedRisk !== null && (!Number.isFinite(parsedRisk) || parsedRisk < 0.1 || parsedRisk > 10)) {
+      setErr("Risk / trade % must be between 0.1% and 10%.");
+      setSaving(false);
+      return;
+    }
     const { error } = await supabase
       .from("profiles")
       .update({
@@ -1250,6 +1256,8 @@ function TradingProfileSection() {
             <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Risk / trade %</label>
             <input
               type="number"
+              min="0.1"
+              max="10"
               step="0.1"
               inputMode="decimal"
               value={risk}
@@ -1257,6 +1265,7 @@ function TradingProfileSection() {
               placeholder="1.0"
               className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
             />
+            <div className="mt-1 text-[10px] text-muted-foreground">Allowed range: 0.1% – 10%.</div>
           </div>
         </div>
 

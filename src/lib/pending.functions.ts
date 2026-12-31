@@ -124,6 +124,7 @@ export const markPendingTriggered = createServerFn({ method: "POST" })
       };
     }
 
+    const nowIso = new Date().toISOString();
     const { error } = await context.supabase
       .from("trades")
       .update({
@@ -132,10 +133,12 @@ export const markPendingTriggered = createServerFn({ method: "POST" })
         tp: trade.pending_tp,
         pending_order_type: null,
         unlock_cost: LIVE_UNLOCK_COST,
+        execution_state: "IN_TRADE",
+        execution_updated_at: nowIso,
         trigger_verified: verified,
         trigger_proof_path: verified ? (data.proof_path ?? null) : null,
         trigger_note: note,
-        triggered_at: new Date().toISOString(),
+        triggered_at: nowIso,
       })
       .eq("id", data.trade_id)
       .eq("user_id", context.userId);

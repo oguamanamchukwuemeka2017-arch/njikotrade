@@ -10,7 +10,12 @@ import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
 import { useDmFeatureEnabled } from "@/lib/dm-client";
 import { useSession } from "@/lib/session";
-import { PUBLIC_FEED_TRADE_COLUMNS, useFollowing, useTraderAccountabilityBatch } from "@/lib/feed";
+import {
+  PUBLIC_FEED_TRADE_COLUMNS,
+  fetchCreatorOutcomeBreakdown,
+  useFollowing,
+  useTraderAccountabilityBatch,
+} from "@/lib/feed";
 import { useFollowMutation } from "@/lib/follow";
 import { avatarFor } from "@/lib/mock";
 import type { Creator, FeedTrade } from "@/lib/feed";
@@ -65,6 +70,13 @@ function PublicProfile() {
   const creatorId = profileQ.data?.id;
   const accountabilityQ = useTraderAccountabilityBatch(creatorId ? [creatorId] : []);
   const accountability = creatorId ? accountabilityQ.data?.get(creatorId) : undefined;
+  const breakdownQ = useQuery({
+    queryKey: ["creator", "outcome-breakdown", creatorId],
+    enabled: !!creatorId,
+    staleTime: 60_000,
+    queryFn: () => fetchCreatorOutcomeBreakdown(creatorId!),
+  });
+  const breakdown = breakdownQ.data;
   const tradesQ = useQuery({
     queryKey: ["publicProfile", "trades", creatorId],
     enabled: !!creatorId,
@@ -189,13 +201,30 @@ function PublicProfile() {
         <Stat
           k="Win rate"
           v={settled > 0 ? `${Number(profile.win_rate ?? 0).toFixed(0)}%` : "—"}
-          sub={settled > 0 ? `${wins}/${settled} settled` : "no settled trades"}
+          sub={settled > 0 ? `${wins}/${settled} eligible` : "no eligible trades"}
           tone="text-success"
         />
         <Stat
           k="ROI"
-          v={`${Number(profile.roi ?? 0).toFixed(1)}%`}
-          tone={Number(profile.roi ?? 0) >= 0 ? "text-success" : "text-destructive"}
+          v={
+            breakdown?.roi_reliability === "excluded_invalid_risk"
+              ? "Excluded"
+              : `${Number(profile.roi ?? 0).toFixed(1)}%`
+          }
+          sub={
+            breakdown?.roi_reliability === "excluded_invalid_risk"
+              ? `Invalid risk · Est @ 1%: ${breakdown.normalized_1pct_roi_pct >= 0 ? "+" : ""}${Number(breakdown.normalized_1pct_roi_pct).toFixed(1)}%`
+              : breakdown?.roi_reliability === "default_unconfigured"
+                ? "Assumed 1% risk"
+                : undefined
+          }
+          tone={
+            breakdown?.roi_reliability === "excluded_invalid_risk"
+              ? "text-warning"
+              : Number(profile.roi ?? 0) >= 0
+                ? "text-success"
+                : "text-destructive"
+          }
         />
         <Stat k="Max DD" v={`${Number(profile.max_drawdown ?? 0).toFixed(1)}%`} tone="text-destructive" />
         <Stat
@@ -205,6 +234,17 @@ function PublicProfile() {
           tone={Number(profile.unresolved_trades ?? 0) > 0 ? "text-warning" : "text-muted-foreground"}
         />
       </div>
+
+      {breakdown && (
+        <div className="mt-2 rounded-2xl border border-border/60 bg-card/70 px-3 py-2 text-[10px] text-muted-foreground">
+          <span className="font-semibold text-foreground">Outcome provenance:</span>{" "}
+          {breakdown.verified_wins + breakdown.verified_losses + breakdown.verified_bes} screenshot-verified ·{" "}
+          {breakdown.legacy_wins + breakdown.legacy_losses + breakdown.legacy_bes} eligible legacy ·{" "}
+          {breakdown.user_reported_wins + breakdown.user_reported_losses + breakdown.user_reported_bes} user-reported ·{" "}
+          {breakdown.admin_reviewed_count} admin-reviewed ·{" "}
+          {breakdown.invalid_non_entry_count + breakdown.unverified_other_count} excluded/unverified
+        </div>
+      )}
 
       <AccountabilityStatsCard summary={accountability} />
 

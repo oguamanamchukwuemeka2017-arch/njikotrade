@@ -8,7 +8,7 @@ import type { TraderAccountabilitySummary } from "@/lib/trader-accountability";
 
 /** Shared column list for owner-scoped `public.trades` queries (profile / unreported setups). */
 export const FEED_TRADE_COLUMNS =
-  "id,user_id,market,pair,timeframe,entry,sl,tp,tp1,tp2,tp3,status,score,confidence_pct,unlock_cost,likes_count,comments_count,trade_type,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at,execution_state,execution_updated_at,user_outcome,outcome_target,outcome_platform,outcome_provenance,outcome_reported_at,verification_method,settlement_note,settlement_proof_path";
+  "id,user_id,market,pair,timeframe,entry,sl,tp,tp1,tp2,tp3,status,score,confidence_pct,unlock_cost,likes_count,comments_count,trade_type,scan_mode,trade_bias,invalidation_triggered,created_at,image_url,direction,settled_at,settlement_verified,pending_order_type,pending_entry,pending_sl,pending_tp,pending_lot_size,management_next_check,trigger_verified,trigger_note,triggered_at,source,manual_note,gates_passed,risk_reward_ratio,entry_window_minutes,resolution_deadline_at,unresolved,scanned_at,execution_state,execution_updated_at,user_outcome,outcome_target,outcome_platform,outcome_provenance,outcome_reported_at,verification_method,settlement_note,settlement_proof_path";
 
 /** Column list for `public.feed_trades_public` (private account/audit fields and locked levels protected at DB level). */
 export const PUBLIC_FEED_TRADE_COLUMNS =
@@ -33,6 +33,10 @@ export type FeedTrade = {
   likes_count: number;
   comments_count: number;
   trade_type: string;
+  scan_mode?: string | null;
+  trade_bias?: string | null;
+  invalidation_triggered?: boolean | null;
+  scan_audit?: unknown;
   created_at: string;
   scanned_at?: string | null;
   image_url?: string | null;
@@ -220,6 +224,38 @@ export function useFollowing() {
       return new Set((data ?? []).map((r) => r.following_id as string));
     },
   });
+}
+
+export type CreatorOutcomeBreakdown = {
+  verified_wins: number;
+  verified_losses: number;
+  verified_bes: number;
+  legacy_wins: number;
+  legacy_losses: number;
+  legacy_bes: number;
+  admin_reviewed_count: number;
+  user_reported_wins: number;
+  user_reported_losses: number;
+  user_reported_bes: number;
+  user_reported_voids: number;
+  unverified_other_count: number;
+  invalid_non_entry_count: number;
+  roi_reliability: "valid_configured" | "default_unconfigured" | "excluded_invalid_risk";
+  stored_risk_per_trade_pct: number | null;
+  realized_roi_pct: number | null;
+  normalized_1pct_roi_pct: number;
+};
+
+export async function fetchCreatorOutcomeBreakdown(
+  userId: string,
+): Promise<CreatorOutcomeBreakdown | null> {
+  const { data, error } = await supabase.rpc(
+    "get_creator_outcome_breakdown" as never,
+    { _user_id: userId } as never,
+  );
+  if (error || !data) return null;
+  const first = Array.isArray(data) ? data[0] : data;
+  return (first as CreatorOutcomeBreakdown | null) ?? null;
 }
 
 export function useTopTraders(limit = 6) {
