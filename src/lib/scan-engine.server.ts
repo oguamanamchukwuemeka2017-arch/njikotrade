@@ -666,6 +666,22 @@ async function computePromptHash(content: string): Promise<string | null> {
   return null;
 }
 
+export function buildEntryUserPromptText(opts: {
+  requestContext: "new_entry" | "additional_entry";
+  isPropFirm: boolean;
+}): string {
+  const minRrLabel = opts.isPropFirm ? "1:2.0 (Prop Firm)" : "1:1.5";
+  return (
+    "Analyze the attached chart against Master Prompt v39.0 above. Respond with STRICT JSON only, no markdown fences and no prose, using the exact PART 14 OUTPUT SCHEMA defined in the master prompt (detected_pair, detected_timeframe, account_automation, throttle, session_status, gates{gate_1_structure, gate_2_poi, gate_3_trigger, gate_4_location, gate_5_rr, gates_passed, veto_notes}, gate4_pass_type, hard_block_triggered, hard_block_reason, confidence_pct, execution_authorization, direction_authority, direction_coherence, trade_bias, active_model, execution{entry_zone_low, entry_zone_high, order_type, stop_loss, tp1, tp2, tp3, risk_pips, risk_usd, reward_pips, reward_usd, risk_to_reward, lot_size, break_even_trigger, direction}, pending_order{order_type, trigger_price, stop_loss, take_profit, trigger_condition}, conditional_entry, no_entry_reason, counter_trade, ai_summary, reasoning, prop_firm_notes, key_levels_watch, what_would_flip_it, alerts, coach_notes, consistency_note, total_open_positions_context, flags, rationale). Emit ONLY those exact Part 14 gate keys. Include stop_loss_pips (numeric distance from entry to stop in pips, or null), pip_value_per_lot (USD value per pip per 1.0 standard lot; omit if unknown), and next_scan_suggestion (one short re-check recommendation). key_levels_watch must always be populated.\n" +
+    `STOP FLOORS & MINIMUM R:R (v39.0 Part 5 & Part 15): Never place a stop tighter than the timeframe floor for the chart (Gold XAUUSD: M5 6.0, M15 12.0, M30 18.0, H1 25.0, H4 50.0; Silver: M5 0.15, M15 0.20, M30 0.25, H1 0.30, H4 0.60; BTCUSD: M5 60, M15 100, M30 150, H1 250, H4 500) plus the last-10-candle wick/liquidity buffer. Every actionable BUY, SELL, or PENDING ORDER must achieve worst-fill risk:reward of at least ${minRrLabel} to TP2 on genuine structural liquidity pools; if structure does not support ${minRrLabel}, output CONDITIONAL or WAIT with all execution and pending prices null.\n` +
+    "PENDING vs CONDITIONAL vs WAIT: When valid structure exists away from current price (>= 0.5x average range on the correct side) and does not contain current price, populate both pending_order and execution mirror; if price is at the POI without Gate 3 confirmation, output CONDITIONAL (all execution/pending prices null); if blocked or low clarity (<50%), output WAIT with no executable prices.\n" +
+    (opts.requestContext === "additional_entry"
+      ? 'ADDITIONAL ENTRY CONTEXT: request_context is "additional_entry" — the trader explicitly requested evaluating an additional setup alongside their existing position(s) in open_positions or chart_detected_positions. Preserve full 5-gate grading on current price structure; NEVER copy an existing position\'s filled entry and stop loss as a new prospective setup or satisfy prospective entry/trigger/R:R gates using existing position levels. Return detected_position / detected_positions for all visible open positions, and incorporate combined exposure, same-direction stacking, or opposite-direction conflict into risk_assessment without inventing missing open-position fields.\n'
+      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines) and reconcile against chart_detected_positions. Preserve full 5-gate market assessment (score, gates, direction assessment, overall_rationale) independently of open position execution holds. When request_context is not "additional_entry": (1) if a confirmed filled live position is visible, follow POSITION MARKER PRIORITY strictly: verdict WAIT, entry/stop_loss/take_profit/pending_* all null, flag "open_position_detected", populate detected_position and detected_positions [{"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"floating_pnl":string|null,"label":string|null}], and never copy platform SL/TP lines as plan levels or open an opposite/second trade; (2) if platform order/SL/TP lines appear ambiguous without clear confirmation of a filled trade, set detected_position {"status":"suspected","direction":null,"lot_size":null,"entry":null,"sl":null,"tp":null,"label":string|null,"reason":string}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify rather than inventing a position; (3) resting pending orders (BUY LIMIT/SELL LIMIT/BUY STOP/SELL STOP), historical closed-trade arrows/markers, and clean charts with no position lines are NOT open positions — grade those normally with detected_position: null and detected_positions: [].\n') +
+    "CONTEXT AWARENESS: use `previous_market_assessment` for prior-scan context (when available); it separates prior market direction (`previous_market_bias`, `previous_market_score`, `previous_gates_passed`) from prior execution holds (`previous_execution_status`, `previous_position_restriction`) and stale/uncertain history. Never treat a prior execution-withheld WAIT as neutral chart structure, and never anchor on stale or conflicting verdicts—always evaluate the current chart freshly so new evidence can change bias or confidence freely. The context also includes prior_trade_outcome (how the user's last call on this pair actually resolved, or null), throttle_active with throttle_reason (true only when 3+ of the user's last 5 closed trades are losses or their drawdown has reached the account's max overall drawdown; otherwise false with reason null) and upcoming_news_events (null when no calendar data is available — handle that gracefully). Use prior_trade_outcome to adjust tone and risk, and when throttle_active is true add one short pacing note inside risk_assessment about stepping back after repeated losses or breached drawdown.\n\nContext:\n"
+  );
+}
+
 export async function runAnalysis(
   data: AnalyzeInputT,
   ctx: EngineCtx,
@@ -1264,14 +1280,10 @@ export async function runAnalysis(
                     ? binaryInstruction(data.timeframe, binaryTimerLabel, binaryReadTimeframe) +
                       JSON.stringify(structuredInput, null, 2)
                     :
-                    "Analyze the attached chart against the master prompt above. Respond with STRICT JSON only, no markdown fences and no prose, using exactly the OUTPUT FORMAT defined in the master prompt (detected_pair, detected_timeframe, score, gates{trend_ema_sync,liquidity_sweep,candle_displacement,premium_discount,correlation_sync each {passed,detail}}, gates_passed, hard_block_triggered, hard_block_reason, confidence_pct, trade_bias, active_model, entry, stop_loss, take_profit, conditional_entry, no_entry_reason, risk_reward_ratio, risk_assessment, lot_size_recommendation, prop_firm_notes, key_levels_watch, what_would_flip_it, overall_rationale, youtube_hook, alert_text, flags, detected_position, detected_positions). Additionally include these two numeric fields so the app can size positions: stop_loss_pips = distance from entry to stop in pips (null when entry/stop are null), and pip_value_per_lot = USD value per pip per 1.0 standard lot for this pair (e.g. 10 for most USD-quoted FX pairs; omit if unknown). Also include next_scan_suggestion = one short, specific recommendation for when to re-check this setup. key_levels_watch must always be populated and should be an array of 1-3 short price-zone strings (e.g. [\"4052-4055\",\"4071\"]). entry/stop_loss/take_profit must be numeric price levels or null — never a not-yet-reached level (use conditional_entry for that).\n" +
-                    'PENDING ORDERS: when the setup is valid but price has not reached the entry zone yet, do NOT return a plain WAIT. Instead return these extra keys so the user can place a resting order: pending_order_type (one of "BUY LIMIT","SELL LIMIT","BUY STOP","SELL STOP"), pending_entry (number), pending_stop_loss (number), pending_take_profit (number), pending_lot_size (number|null) and pending_note (string). Leave entry/stop_loss/take_profit null in that case. Use them only for a genuinely tradable resting order; otherwise set all pending_* keys to null.\n' +
-                    'MINIMUM R:R FOR PENDING ORDERS: pending_take_profit must be chosen so the reward:risk ratio is at least 1:1.3 — reward (pending_entry to pending_take_profit) >= 1.3x the risk distance (pending_entry to pending_stop_loss) — and it must sit on the next genuine structural target beyond entry: the next real swing high/low, range boundary, or untested liquidity level. Never pick an arbitrary round number just to hit the ratio. State the calculated R:R explicitly in pending_note, e.g. "R:R 1:1.6 — target is the prior swing high at 4328.40". If no structural target beyond entry offers at least 1:1.3, pending_order_type MUST be null and the result reverts to a plain WAIT — do not force a pending order with weak reward:risk math just to give the user something actionable. A pending setup with bad R:R is worse than no setup at all.\n' +
-                    (requestContext === "additional_entry"
-                      ? 'ADDITIONAL ENTRY CONTEXT: request_context is "additional_entry" — the trader explicitly requested evaluating an additional setup alongside their existing position(s) in open_positions or chart_detected_positions. Preserve full 5-gate grading on current price structure; NEVER copy an existing position\'s filled entry and stop loss as a new prospective setup or satisfy prospective entry/trigger/R:R gates using existing position levels. Return detected_position / detected_positions for all visible open positions, and incorporate combined exposure, same-direction stacking, or opposite-direction conflict into risk_assessment without inventing missing open-position fields.\n'
-                      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines) and reconcile against chart_detected_positions. Preserve full 5-gate market assessment (score, gates, direction assessment, overall_rationale) independently of open position execution holds. When request_context is not "additional_entry": (1) if a confirmed filled live position is visible, follow POSITION MARKER PRIORITY strictly: verdict WAIT, entry/stop_loss/take_profit/pending_* all null, flag "open_position_detected", populate detected_position and detected_positions [{"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"floating_pnl":string|null,"label":string|null}], and never copy platform SL/TP lines as plan levels or open an opposite/second trade; (2) if platform order/SL/TP lines appear ambiguous without clear confirmation of a filled trade, set detected_position {"status":"suspected","direction":null,"lot_size":null,"entry":null,"sl":null,"tp":null,"label":string|null,"reason":string}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify rather than inventing a position; (3) resting pending orders (BUY LIMIT/SELL LIMIT/BUY STOP/SELL STOP), historical closed-trade arrows/markers, and clean charts with no position lines are NOT open positions — grade those normally with detected_position: null and detected_positions: [].\n') +
-                    "CONTEXT AWARENESS: use `previous_market_assessment` for prior-scan context (when available); it separates prior market direction (`previous_market_bias`, `previous_market_score`, `previous_gates_passed`) from prior execution holds (`previous_execution_status`, `previous_position_restriction`) and stale/uncertain history. Never treat a prior execution-withheld WAIT as neutral chart structure, and never anchor on stale or conflicting verdicts—always evaluate the current chart freshly so new evidence can change bias or confidence freely. The context also includes prior_trade_outcome (how the user's last call on this pair actually resolved, or null), throttle_active with throttle_reason (true only when 3+ of the user's last 5 closed trades are losses or their drawdown has reached the account's max overall drawdown; otherwise false with reason null) and upcoming_news_events (null when no calendar data is available — handle that gracefully). Use prior_trade_outcome to adjust tone and risk, and when throttle_active is true add one short pacing note inside risk_assessment about stepping back after repeated losses or breached drawdown.\n\nContext:\n" +
-                    JSON.stringify(structuredInput, null, 2),
+                    buildEntryUserPromptText({
+                      requestContext: requestContext === "additional_entry" ? "additional_entry" : "new_entry",
+                      isPropFirm: account_type === "prop_firm",
+                    }) + JSON.stringify(structuredInput, null, 2),
                 },
                 { type: "image_url", image_url: { url: dataUrl } },
               ],
@@ -1440,7 +1452,23 @@ export async function runAnalysis(
               : "Existing open position detected on chart (POSITION MARKER PRIORITY)";
     }
 
+    // Enforce mandatory confirmation BEFORE safety repair so unconfirmed/conditional setups
+    // are converted cleanly before stop/target checks.
+    const preRepairConfirmation = enforceMandatoryConfirmationAndVerdictRules(parsed, {
+      isBinary,
+      isManagement,
+      safetyDowngraded: false,
+    });
+    if (preRepairConfirmation.blockedForConfirmation && !safetyReason) {
+      safetyReason = `Confirmation required before execution (${preRepairConfirmation.enforcedVerdict ?? "CONDITIONAL"})`;
+    }
+
     // One semantic repair attempt, separate from transport retries and billing.
+    const safetyOpts = {
+      timeframe: parsed.detected_timeframe ?? data.timeframe ?? null,
+      isPropFirm: account_type === "prop_firm",
+      strictV39: true,
+    };
     if (!isBinary && !isManagement) {
       const { DEFAULT_MIN_STOP } = await import("@/lib/stop-rr");
       const { data: ms, error: msError } = await supabaseAdmin.from("monetization_settings")
@@ -1487,7 +1515,7 @@ export async function runAnalysis(
         const { resolveFieldMap } = await import("@/lib/scan-field-map.server");
         const { normalizeV24 } = await import("@/lib/scan-v24");
         return normalizeV24(applyFieldMap(raw, await resolveFieldMap())) as AnalyzeResult;
-      });
+      }, safetyOpts);
       parsed = safety.result;
       safetyDowngraded = safety.downgraded;
       safetyRetryUsed = safety.retryUsed;
@@ -1513,16 +1541,56 @@ export async function runAnalysis(
           (parsed.pending_order_type ? derivePendingRewardRatio(parsed) : null);
         if (rr !== null) parsed.risk_reward_ratio = rr;
       }
-      if (!safetyDowngraded && !parsed.pending_order_type && typeof parsed.entry === "number" &&
-          typeof parsed.stop_loss === "number" && typeof (parsed.tp2 ?? parsed.take_profit) === "number") {
+      const isPendingOrder =
+        !safetyDowngraded &&
+        !isNonActionableScanResult(parsed) &&
+        Boolean(parsed.pending_order_type) &&
+        typeof parsed.pending_entry === "number" &&
+        typeof parsed.pending_stop_loss === "number" &&
+        typeof parsed.pending_take_profit === "number";
+      const isLiveOrder =
+        !safetyDowngraded &&
+        !isPendingOrder &&
+        !isNonActionableScanResult(parsed) &&
+        typeof parsed.entry === "number" &&
+        typeof parsed.stop_loss === "number" &&
+        typeof (parsed.tp2 ?? parsed.take_profit) === "number";
+      if (isPendingOrder || isLiveOrder) {
         const { applyStopAndRr } = await import("@/lib/stop-rr");
-        const r = applyStopAndRr({ pair: normalizedPair || data.pair,
-          isSell: /SELL|SHORT|BEAR/i.test(parsed.trade_bias ?? ""), entry: parsed.entry,
-          stop: parsed.stop_loss, tp2: (parsed.tp2 ?? parsed.take_profit) as number,
-          zoneLow: numOrUndef(parsed.entry_zone_low), zoneHigh: numOrUndef(parsed.entry_zone_high), score: parsed.score }, cfg);
-        parsed.risk_reward_ratio = r.rr ?? undefined;
-        if (r.tier === "capped" && typeof r.score === "number") parsed.score = r.score;
-        if (r.notes.length) parsed.flags = Array.isArray(parsed.flags) ? [...parsed.flags, ...r.notes] : [parsed.flags, ...r.notes].filter(Boolean);
+        const { cleanSafetyDowngrade, checkScanSafety } = await import("@/lib/scan-safety");
+        const activeEntry = isPendingOrder ? (parsed.pending_entry as number) : (parsed.entry as number);
+        const activeStop = isPendingOrder ? (parsed.pending_stop_loss as number) : (parsed.stop_loss as number);
+        const activeTarget = isPendingOrder
+          ? (parsed.pending_take_profit as number)
+          : ((parsed.tp2 ?? parsed.take_profit) as number);
+        // Never silently widen SL or extend TP without full structural revalidation.
+        const r = applyStopAndRr({
+          pair: normalizedPair || data.pair,
+          timeframe: safetyOpts.timeframe,
+          isPropFirm: safetyOpts.isPropFirm,
+          isSell: /SELL|SHORT|BEAR/i.test(`${parsed.pending_order_type ?? ""} ${parsed.trade_bias ?? ""}`),
+          entry: activeEntry,
+          stop: activeStop,
+          tp2: activeTarget,
+          zoneLow: isPendingOrder ? null : numOrUndef(parsed.entry_zone_low),
+          zoneHigh: isPendingOrder ? null : numOrUndef(parsed.entry_zone_high),
+          score: parsed.score,
+        }, cfg, { strictV39: true, allowSilentWiden: false });
+        const postIssue = r.tier === "wait"
+          ? checkScanSafety(parsed, normalizedPair || data.pair, cfg, safetyOpts) ?? {
+              kind: "rr" as const,
+              reason: r.notes.join("; ") || "R:R or stop distance below v39.0 minimum",
+            }
+          : checkScanSafety({ ...parsed, risk_reward_ratio: r.rr }, normalizedPair || data.pair, cfg, safetyOpts);
+        if (postIssue) {
+          parsed = cleanSafetyDowngrade(parsed, postIssue, { pair: normalizedPair || data.pair, config: cfg, opts: safetyOpts });
+          safetyDowngraded = true;
+          safetyReason = postIssue.reason;
+        } else {
+          parsed.risk_reward_ratio = r.rr ?? undefined;
+          if (r.tier === "capped" && typeof r.score === "number") parsed.score = r.score;
+          if (r.notes.length) parsed.flags = Array.isArray(parsed.flags) ? [...parsed.flags, ...r.notes] : [parsed.flags, ...r.notes].filter(Boolean);
+        }
       }
     }
 
@@ -2062,7 +2130,8 @@ export async function runAnalysis(
         repair_responding_model: repairRespondingModel,
         repair_fallback_used: repairFallbackUsed,
         safety_downgraded: safetyDowngraded,
-        confirmation_downgraded: confirmationCheck.blockedForConfirmation,
+        confirmation_downgraded:
+          Boolean(preRepairConfirmation.blockedForConfirmation || confirmationCheck.blockedForConfirmation),
         reminder_safety_hold: (parsed as any).reminder_safety_hold ?? null,
         request_context: requestContext,
         open_position_detected: Boolean((parsed as any).open_position_detected),

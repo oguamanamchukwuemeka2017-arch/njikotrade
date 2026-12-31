@@ -1,7 +1,12 @@
 import { isActionableBias } from "@/lib/scan-shared";
-import { MIN_RR, PENDING_MIN_RR, minStopFor, type MinStopConfig } from "@/lib/stop-rr";
+import { minRrForAccount, minStopFor, type MinStopConfig } from "@/lib/stop-rr";
 
 export type SafetyIssue = { reason: string; kind: "prices" | "geometry" | "rr" | "stop" };
+export type SafetyValidationOpts = {
+  timeframe?: string | null;
+  isPropFirm?: boolean;
+  strictV39?: boolean;
+};
 const price = (v: unknown): number | null => {
   if (v == null || v === "") return null;
   const n = typeof v === "number" ? v : Number(v);
@@ -14,7 +19,12 @@ const fmt = (n: number) => Number(n.toFixed(8));
  * PENDING ORDER verdicts — WAIT and CONDITIONAL never fail on null prices,
  * never show "prices missing" and never get a gate marked failed here.
  */
-export function checkScanSafety(result: Record<string, any>, pair: string, config?: MinStopConfig): SafetyIssue | null {
+export function checkScanSafety(
+  result: Record<string, any>,
+  pair: string,
+  config?: MinStopConfig,
+  opts?: SafetyValidationOpts,
+): SafetyIssue | null {
   const pending = !!result.pending_order_type;
   if (!pending && !isActionableBias(result.trade_bias)) return null;
   const order = `${result.pending_order_type ?? ""} ${result.entry_order_type ?? ""} ${result.trade_bias ?? ""}`.toUpperCase();
@@ -39,13 +49,23 @@ export function checkScanSafety(result: Record<string, any>, pair: string, confi
       (sell ? stop <= high : stop >= low)) {
     return { kind: "geometry", reason: `${sell ? "SELL" : "BUY"} geometry: entry=${entry}, zone=${low}–${high}, SL=${stop}, TP2=${target}, risk=${fmt(risk)}, reward=${fmt(reward)}` };
   }
-  const floor = minStopFor(pair, config);
+  const effectiveTf =
+    opts?.timeframe !== undefined
+      ? opts.timeframe
+      : opts?.strictV39
+        ? result.detected_timeframe ?? null
+        : null;
+  const floor = minStopFor(pair, config, effectiveTf);
   // Retain the established floor edge (closest zone edge to the stop).
   const distance = sell ? stop - high : low - stop;
   if (floor != null && distance + 1e-8 < floor) {
-    return { kind: "stop", reason: `stop distance=${fmt(distance)} from ${sell ? high : low}, SL=${stop}; minimum=${floor} points` };
+    return { kind: "stop", reason: `stop distance=${fmt(distance)} from ${sell ? high : low}, SL=${stop}; minimum=${floor} points${effectiveTf ? ` (${effectiveTf})` : ""}` };
   }
-  const minRr = pending ? PENDING_MIN_RR : MIN_RR;
+  const minRr = minRrForAccount({
+    isPropFirm: opts?.isPropFirm,
+    pending,
+    strictV39: opts?.strictV39,
+  });
   const rr = reward / risk;
   if (rr + 1e-8 < minRr) {
     return { kind: "rr", reason: `R:R=${fmt(rr)} (reward=${fmt(reward)}, risk=${fmt(risk)}, worst fill=${fill}, SL=${stop}, TP2=${target}); minimum=${minRr}` };
@@ -70,6 +90,7 @@ function hasCoexistingStructuralFailure(
   raw: Record<string, any>,
   pair: string,
   config?: MinStopConfig,
+  opts?: SafetyValidationOpts,
 ): boolean {
   if (raw.hard_block_triggered === true || raw.invalidation_triggered === true) return true;
 
@@ -105,7 +126,13 @@ function hasCoexistingStructuralFailure(
 
   if (fill != null && stop != null) {
     if (sell ? stop <= (high ?? fill) : stop >= (low ?? fill)) return true;
-    const floor = pair ? minStopFor(pair, config) : null;
+    const effectiveTf =
+      opts?.timeframe !== undefined
+        ? opts.timeframe
+        : opts?.strictV39
+          ? raw.detected_timeframe ?? null
+          : null;
+    const floor = pair ? minStopFor(pair, config, effectiveTf) : null;
     const dist = sell ? stop - (high ?? fill) : (low ?? fill) - stop;
     if (floor != null && dist + 1e-8 < floor) return true;
   }
@@ -117,7 +144,11 @@ function hasCoexistingStructuralFailure(
       if (n == null || (sell ? n >= fill : n <= fill)) return true;
     }
   }
-  const minRr = pending ? PENDING_MIN_RR : MIN_RR;
+  const minRr = minRrForAccount({
+    isPropFirm: opts?.isPropFirm,
+    pending,
+    strictV39: opts?.strictV39,
+  });
   if (raw.risk_reward_ratio != null && Number.isFinite(Number(raw.risk_reward_ratio))) {
     if (Number(raw.risk_reward_ratio) + 1e-8 < minRr) return true;
   }
@@ -128,10 +159,10 @@ function hasCoexistingStructuralFailure(
 export function cleanSafetyDowngrade<T extends Record<string, any>>(
   raw: T,
   issue: SafetyIssue,
-  ctx?: { pair?: string; config?: MinStopConfig },
+  ctx?: { pair?: string; config?: MinStopConfig; opts?: SafetyValidationOpts },
 ): T {
   const missingPricesOnly =
-    issue.kind === "prices" && !hasCoexistingStructuralFailure(raw, ctx?.pair ?? "", ctx?.config);
+    issue.kind === "prices" && !hasCoexistingStructuralFailure(raw, ctx?.pair ?? "", ctx?.config, ctx?.opts);
   const result: Record<string, any> = cleanText(structuredClone(raw));
   const preservedNextScan = missingPricesOnly ? result.next_scan_suggestion ?? null : null;
   const preservedNextTrigger = missingPricesOnly ? result.next_check_trigger ?? null : null;
@@ -234,15 +265,16 @@ export function isExecutionExplicitlyBlockedForBilling(
 export async function repairScanSafety<T extends Record<string, any>>(
   original: T, pair: string, config: MinStopConfig,
   repair: (issue: SafetyIssue) => Promise<T | null>,
+  opts?: SafetyValidationOpts,
 ): Promise<{ result: T; retryUsed: boolean; downgraded: boolean; reason: string | null; originalReason: string | null }> {
-  const issue = checkScanSafety(original, pair, config);
+  const issue = checkScanSafety(original, pair, config, opts);
   if (!issue) return { result: original, retryUsed: false, downgraded: false, reason: null, originalReason: null };
   let candidate: T | null = null;
   try { candidate = await repair(issue); } catch { /* repair outage must not refund or fail the completed analysis */ }
-  if (candidate && !checkScanSafety(candidate, pair, config)) {
+  if (candidate && !checkScanSafety(candidate, pair, config, opts)) {
     // A repaired CONDITIONAL stays CONDITIONAL — an armed plan, not a WAIT downgrade.
     return { result: candidate, retryUsed: true, downgraded: false, reason: null, originalReason: issue.reason };
   }
-  const finalIssue = candidate ? checkScanSafety(candidate, pair, config) ?? issue : issue;
-  return { result: cleanSafetyDowngrade(original, finalIssue, { pair, config }), retryUsed: true, downgraded: true, reason: finalIssue.reason, originalReason: issue.reason };
+  const finalIssue = candidate ? checkScanSafety(candidate, pair, config, opts) ?? issue : issue;
+  return { result: cleanSafetyDowngrade(original, finalIssue, { pair, config, opts }), retryUsed: true, downgraded: true, reason: finalIssue.reason, originalReason: issue.reason };
 }

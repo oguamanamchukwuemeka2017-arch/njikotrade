@@ -1192,9 +1192,10 @@ function makeUserSupabase(opts: {
           execution_authorization: "market",
           flags: ["momentum_buy_authorized", "prop_firm_phase_1_rules"],
         },
-        expectedBias: "Strong Buy",
-        expectedExecClass: "market",
-        expectedAutoPost: { live: true, pending: false },
+        // Legacy pre-REC-02 fixture: 14.91pt H1 SL (<25pt) and 1.82 R:R (<2.0 Prop) now cleanly rejected to WAIT under v39.0
+        expectedBias: "WAIT",
+        expectedExecClass: "wait",
+        expectedAutoPost: { live: false, pending: false },
       },
       {
         id: "dec15592",
@@ -1214,9 +1215,10 @@ function makeUserSupabase(opts: {
           risk_reward_ratio: 2.19,
           execution_authorization: "market",
         },
-        expectedBias: "Strong Sell",
-        expectedExecClass: "market",
-        expectedAutoPost: { live: true, pending: false },
+        // Legacy Dec 11 MT5 LOSS (-$117.74): 15pt H1 SL (<25pt H1 floor) now cleanly rejected to WAIT under v39.0
+        expectedBias: "WAIT",
+        expectedExecClass: "wait",
+        expectedAutoPost: { live: false, pending: false },
       },
       {
         id: "787d62f0",
@@ -1269,9 +1271,10 @@ function makeUserSupabase(opts: {
           execution_authorization: "pending",
           flags: ["pending_order_valid", "mtf_aligned", "prop_risk_adjusted"],
         },
-        expectedBias: "Strong Buy",
-        expectedExecClass: "market",
-        expectedAutoPost: { live: true, pending: false },
+        // Legacy Dec 15 MT5 LOSS (-$151.92): 10pt distal H1 SL (<25pt H1 floor) now cleanly rejected to WAIT under v39.0
+        expectedBias: "WAIT",
+        expectedExecClass: "wait",
+        expectedAutoPost: { live: false, pending: false },
       },
       {
         id: "4465ae6b",
@@ -1296,9 +1299,10 @@ function makeUserSupabase(opts: {
           rationale: { verdict: "PENDING ORDER", confidence_pct: 65 },
           flags: ["stop_floor_applied", "pending_order_recommended"],
         },
-        expectedBias: "Lean Buy",
-        expectedExecClass: "pending",
-        expectedAutoPost: { live: false, pending: true },
+        // Legacy pre-REC-02 fixture: 9pt H1 SL (<25pt) now cleanly rejected to WAIT under v39.0
+        expectedBias: "WAIT",
+        expectedExecClass: "wait",
+        expectedAutoPost: { live: false, pending: false },
       },
       {
         id: "8dcba826",
@@ -1344,9 +1348,10 @@ function makeUserSupabase(opts: {
           prop_firm_notes: "Risk 1% ($250). Watch consistency cap rules.",
           flags: ["gate_3_veto_active", "structure_transition_detected"],
         },
-        expectedBias: "Lean Sell",
-        expectedExecClass: "pending",
-        expectedAutoPost: { live: false, pending: true },
+        // Legacy Dec 4 MT5 LOSS (-$214.50): 20pt H1 SL (<25pt) now cleanly rejected to WAIT under v39.0
+        expectedBias: "WAIT",
+        expectedExecClass: "wait",
+        expectedAutoPost: { live: false, pending: false },
       },
       {
         id: "e7c92da1",
@@ -1368,9 +1373,10 @@ function makeUserSupabase(opts: {
           rationale: { verdict: "PENDING ORDER", confidence_pct: 65 },
           flags: ["gate_3_veto", "premium_zone_entry"],
         },
-        expectedBias: "Lean Sell",
-        expectedExecClass: "pending",
-        expectedAutoPost: { live: false, pending: true },
+        // Legacy pre-REC-02 fixture: 10pt H1 SL (<25pt) now cleanly rejected to WAIT under v39.0
+        expectedBias: "WAIT",
+        expectedExecClass: "wait",
+        expectedAutoPost: { live: false, pending: false },
       },
       {
         id: "ad9690c5",
@@ -1392,9 +1398,10 @@ function makeUserSupabase(opts: {
           rationale: { verdict: "PENDING ORDER", confidence_pct: 65 },
           flags: ["gate_3_veto", "range_bound_context"],
         },
-        expectedBias: "Lean Buy",
-        expectedExecClass: "pending",
-        expectedAutoPost: { live: false, pending: true },
+        // Legacy Dec 16 pre-REC-02 fixture: 8pt H1 SL (<25pt) now cleanly rejected to WAIT under v39.0
+        expectedBias: "WAIT",
+        expectedExecClass: "wait",
+        expectedAutoPost: { live: false, pending: false },
       },
       {
         id: "56719f70",
@@ -1601,7 +1608,7 @@ function makeUserSupabase(opts: {
         image_mime: "image/jpeg",
         market: "Forex",
         pair: "XAUUSD",
-        timeframe: "H1",
+        timeframe: "M5", // M5 uses min_stop_xauusd=8 (vs H1=25) so 10pt repair passes M5 check cleanly
         trade_type: "Scalp",
         scan_mode: "entry",
         pay_with: "credits",
@@ -1623,7 +1630,7 @@ function makeUserSupabase(opts: {
       normalized_verdict: "BUY",
       safety_downgraded: false,
       safety_check_reason: null,
-      safety_original_reason: "stop distance=4 from 3700, SL=3696; minimum=8 points",
+      safety_original_reason: "stop distance=4 from 3700, SL=3696; minimum=8 points (M5)",
     });
 
     console.info("HISTORICAL_REPLAY_MATRIX", JSON.stringify(summaryRows));

@@ -381,8 +381,9 @@ describe("INT-04B-6: AI Service Reliability & Scan Execution Protection", () => 
                   detected_timeframe: "H1",
                   trade_bias: "Buy",
                   entry: 3650,
-                  stop_loss: 3638,
-                  take_profit: 3680,
+                  // Part 5 v39.0 XAUUSD H1 minimum stop floor is 25pt (legacy fixture 3638 was 12pt; R:R 2.0 >= 1.5 customer floor)
+                  stop_loss: 3625,
+                  take_profit: 3700,
                   score: 80,
                   confidence_pct: 80,
                   gates_passed: 5,

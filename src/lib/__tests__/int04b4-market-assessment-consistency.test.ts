@@ -600,9 +600,9 @@ describe("INT-04B-4 Market Assessment Independence & Consistency Memory", () => 
                   trade_bias: "PENDING ORDER",
                   pending_order_type: "BUY LIMIT",
                   pending_entry: 3630.0,
-                  pending_stop_loss: 3617.5,
+                  pending_stop_loss: 3605.0, // >= 25.0pt H1 XAUUSD v39.0 Part 5 floor (updated from legacy 12.5pt)
                   pending_take_profit: 3713.0,
-                  risk_reward_ratio: 6.64,
+                  risk_reward_ratio: 3.32,
                   score: 75,
                   confidence_pct: 75,
                   gates_passed: 4,
@@ -653,7 +653,7 @@ describe("INT-04B-4 Market Assessment Independence & Consistency Memory", () => 
 
     expect(res.result.execution_status).toBe("additional_entry_authorized");
     expect(res.result.pending_order_type).toBe("BUY LIMIT");
-    expect(res.result.pending_lot_size).toBe(0.1);
+    expect(res.result.pending_lot_size).toBe(0.05);
     expect(res.result.charged_credits).toBe(60);
     expect(res.result.additional_entry_context?.combined_exposure?.potential_cumulative_loss).toBe(237.92);
 

@@ -308,7 +308,7 @@ describe("INT-04A: Open Position Awareness & POSITION MARKER PRIORITY Contract",
                 },
                 pending_order_type: "BUY LIMIT",
                 pending_entry: 3652.2,
-                pending_stop_loss: 3633,
+                pending_stop_loss: 3627.2, // >= 25.0pt H1 XAUUSD v39.0 Part 5 floor (updated from legacy 19.2pt fixture)
                 pending_take_profit: 3713,
                 detected_position: null,
                 total_open_positions_context: "No positions provided.",
@@ -353,7 +353,7 @@ describe("INT-04A: Open Position Awareness & POSITION MARKER PRIORITY Contract",
     expect(out.result.trade_bias).toBe("Buy");
     expect(out.result.pending_order_type).toBe("BUY LIMIT");
     expect(out.result.pending_entry).toBe(3652.2);
-    expect(out.result.suggested_lot_size).toBe(0.06);
+    expect(out.result.suggested_lot_size).toBe(0.05);
     expect((out.result as any).open_position_detected).toBe(false);
     expect((out.result as any).total_open_positions_context).toBe(UNKNOWN_BROKER_EXPOSURE_TEXT);
     expect(autoPostUpdates.length).toBe(1);
