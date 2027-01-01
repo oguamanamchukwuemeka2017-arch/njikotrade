@@ -135,6 +135,14 @@ export type CombinedExposureMetrics = {
   timing_classification: ExposureTimingClassification;
   pending_order_overlap: boolean;
   sequential_condition_note: string | null;
+  account_hedging_mode?: "hedging" | "netting";
+  hedging_netting_note?: string | null;
+  correlated_exposure_note?: string | null;
+  prop_daily_dd_remaining_pct?: number | null;
+  prop_overall_dd_remaining_pct?: number | null;
+  combined_risk_exceeds_prop_dd?: boolean;
+  margin_note?: string | null;
+  profit_to_account_rate_used?: number | null;
   stop_risk_complete: boolean;
   calculations_unavailable_reasons: string[];
   risk_scope_distinction_note: string;
@@ -1076,6 +1084,26 @@ export function normalizeChartDetectedPosition(
     }
   }
 
+  // Never interpret a failed/unavailable server or client check ("unknown") as confirmed "none".
+  if (
+    verifiedChartDetection &&
+    verifiedChartDetection.status === "unknown" &&
+    modelExtract.positions.length === 0 &&
+    !modelExtract.suspected
+  ) {
+    return {
+      detectionStatus: "unknown",
+      positions: [],
+      primary: {
+        ...emptyDetectedSummary("unavailable"),
+        status: "suspected",
+        reason: verifiedChartDetection.reason ?? "Detection timed out or could not read chart markers.",
+        advisory_message: buildUnavailableAdvisoryMessage(),
+        clarification_needed: true,
+      },
+    };
+  }
+
   // Model-only fallback path (e.g. unit tests calling applyOpenPositionAwarenessContract directly)
   if (modelExtract.positions.length > 0 && !modelExtract.suspected) {
     const confirmedList = modelExtract.positions.filter((p) => p.status === "confirmed");
@@ -1201,7 +1229,7 @@ export function buildMarketOpportunityAssessment(args: {
   const preservedGatesPassed = priorOpp?.gates_passed ?? gatesPassed;
   const preservedGatesTotal = priorOpp?.gates_total ?? gatesTotal;
 
-  const oppDir = normDirection(bias ?? preservedOrderType);
+  const oppDir = normDirection(bias) ?? normDirection(preservedOrderType);
   const dirs = Array.from(new Set(args.existingDirections));
 
   let alignment: MarketOpportunityAssessment["alignment"] = "neutral";
@@ -1239,6 +1267,7 @@ type MergedExistingPosition = {
   direction: "Buy" | "Sell";
   entry: number | null;
   sl: number | null;
+  tp: number | null;
   lot_size: number | null;
   current_price: number | null;
   floating_pnl: number | null;
@@ -1294,6 +1323,7 @@ function mergeExistingPositions(
       direction: pos.direction,
       entry: uEntry ?? cp?.entry ?? null,
       sl: uSl ?? cp?.sl ?? null,
+      tp: positiveNumOrNull(pos.tp) ?? cp?.tp ?? null,
       lot_size: uLot ?? cp?.lot_size ?? null,
       current_price: cp?.current_price ?? null,
       floating_pnl: cp?.floating_pnl ?? null,
@@ -1310,6 +1340,7 @@ function mergeExistingPositions(
       direction: cp.direction,
       entry: cp.entry,
       sl: cp.sl,
+      tp: cp.tp,
       lot_size: cp.lot_size,
       current_price: cp.current_price,
       floating_pnl: cp.floating_pnl,
@@ -1432,6 +1463,13 @@ export function computeCombinedExposureMetrics(args: {
   accountBalance?: number | null;
   accountCurrency?: string | null;
   configuredRiskPerTradePct?: number | null;
+  accountHedgingMode?: "hedging" | "netting";
+  maxDailyDrawdownPct?: number | null;
+  maxOverallDrawdownPct?: number | null;
+  dailyDdRemainingPct?: number | null;
+  overallDdRemainingPct?: number | null;
+  accountLeverage?: number | null;
+  profitToAccountRate?: number | null;
 }): CombinedExposureMetrics {
   const spec = resolveVerifiedInstrumentSpec(args.pair, args.market);
   const { merged } = mergeExistingPositions(
@@ -1620,6 +1658,15 @@ export function computeCombinedExposureMetrics(args: {
     );
   }
 
+  const convRate =
+    acctCcy && spec.quote && acctCcy === spec.quote
+      ? 1
+      : typeof args.profitToAccountRate === "number" &&
+          Number.isFinite(args.profitToAccountRate) &&
+          args.profitToAccountRate > 0
+        ? args.profitToAccountRate
+        : null;
+
   let additionalPlannedRisk: number | null = null;
   if (spec.contractSize != null && spec.quote != null) {
     if (
@@ -1642,9 +1689,10 @@ export function computeCombinedExposureMetrics(args: {
       typeof args.proposedPlannedCashRisk === "number" &&
       Number.isFinite(args.proposedPlannedCashRisk) &&
       args.proposedPlannedCashRisk >= 0 &&
-      (!acctCcy || acctCcy === spec.quote)
+      convRate != null &&
+      convRate > 0
     ) {
-      additionalPlannedRisk = roundToDecimals(args.proposedPlannedCashRisk, 2);
+      additionalPlannedRisk = roundToDecimals(args.proposedPlannedCashRisk / convRate, 2);
     }
   }
 
@@ -1658,34 +1706,108 @@ export function computeCombinedExposureMetrics(args: {
       : null;
   const potentialSimultaneousRisk = potentialCumulativeLoss;
 
-  const sameCurrencyForPct = Boolean(
-    balance != null && acctCcy && spec.quote && acctCcy === spec.quote,
-  );
-  if (balance != null && acctCcy && spec.quote && acctCcy !== spec.quote) {
+  const sameCurrencyOrConvertedForPct = Boolean(balance != null && acctCcy && spec.quote && convRate != null);
+  if (balance != null && acctCcy && spec.quote && acctCcy !== spec.quote && convRate == null) {
     unavailableReasons.push(
       `Account currency (${acctCcy}) differs from instrument quote risk currency (${spec.quote}) without a live conversion rate — balance percentage calculations are omitted.`,
     );
   }
 
+  const existingFloatingAcct =
+    existingFloatingPnl != null && convRate != null
+      ? roundToDecimals(existingFloatingPnl * convRate, 2)
+      : null;
   const accountEquity =
-    sameCurrencyForPct && balance != null && existingFloatingPnl != null
-      ? roundToDecimals(balance + existingFloatingPnl, 2)
+    sameCurrencyOrConvertedForPct && balance != null && existingFloatingAcct != null
+      ? roundToDecimals(balance + existingFloatingAcct, 2)
       : null;
 
-  const toPct = (amt: number | null, denom: number | null) =>
-    amt != null && denom != null && denom > 0 ? roundToDecimals((amt / denom) * 100, 2) : null;
+  const toAcctPct = (amtQuote: number | null, denomAcct: number | null) =>
+    amtQuote != null && denomAcct != null && denomAcct > 0 && convRate != null
+      ? roundToDecimals(((amtQuote * convRate) / denomAcct) * 100, 2)
+      : null;
 
-  const existingNominalPct = sameCurrencyForPct ? toPct(existingNominalRisk, balance) : null;
-  const additionalPlannedPct = sameCurrencyForPct ? toPct(additionalPlannedRisk, balance) : null;
-  const potentialCumulativePct = sameCurrencyForPct ? toPct(potentialCumulativeLoss, balance) : null;
+  const existingNominalPct = sameCurrencyOrConvertedForPct ? toAcctPct(existingNominalRisk, balance) : null;
+  const additionalPlannedPct = sameCurrencyOrConvertedForPct ? toAcctPct(additionalPlannedRisk, balance) : null;
+  const potentialCumulativePct = sameCurrencyOrConvertedForPct ? toAcctPct(potentialCumulativeLoss, balance) : null;
   const remainingForwardOnEquityPct =
-    sameCurrencyForPct &&
+    sameCurrencyOrConvertedForPct &&
     accountEquity != null &&
     accountEquity > 0 &&
     remainingAdverseRisk != null &&
     additionalPlannedRisk != null
-      ? toPct(roundToDecimals(remainingAdverseRisk + additionalPlannedRisk, 2), accountEquity)
+      ? toAcctPct(roundToDecimals(remainingAdverseRisk + additionalPlannedRisk, 2), accountEquity)
       : null;
+
+  const hedgingMode: "hedging" | "netting" = args.accountHedgingMode === "netting" ? "netting" : "hedging";
+  let hedgingNettingNote: string | null = null;
+  if (timing.timingClassification === "opposing_direction") {
+    hedgingNettingNote =
+      hedgingMode === "netting"
+        ? "Netting account mode: executing an opposite order reduces or closes your existing open position rather than running two separate positions."
+        : "Hedging account mode: holding opposite Buy + Sell trades incurs double spread/swap costs and may violate Prop Firm hedging rules.";
+  } else if (hedgingMode === "netting" && timing.timingClassification === "simultaneous_same_direction") {
+    hedgingNettingNote =
+      "Netting account mode: an additional same-direction fill merges into one netted average entry price and single SL/TP unless managed carefully.";
+  }
+
+  const normP = normalizePair(args.pair) || args.pair.toUpperCase();
+  const correlatedExposureNote = (() => {
+    if (normP.startsWith("XAU") || normP.startsWith("XAG")) {
+      return "Metals correlation check: XAUUSD/XAGUSD and USD pairs often move together during USD macro shocks — avoid counting unscreened positions on other charts as zero exposure.";
+    }
+    if (isCryptoSymbol(normP)) {
+      return "Crypto correlation check: BTCUSD/ETHUSD/altcoin CFDs carry high cross-asset beta and wider spreads — check off-chart crypto exposure before stacking.";
+    }
+    return "Correlation & multi-chart check: positions on other correlated pairs (e.g., EURUSD/GBPUSD or USD crosses) compound directional risk and are unknown from a single chart.";
+  })();
+
+  const propDailyRem =
+    typeof args.dailyDdRemainingPct === "number" && Number.isFinite(args.dailyDdRemainingPct)
+      ? roundToDecimals(Math.max(0, args.dailyDdRemainingPct), 2)
+      : typeof args.maxDailyDrawdownPct === "number" && Number.isFinite(args.maxDailyDrawdownPct)
+        ? roundToDecimals(Math.max(0, args.maxDailyDrawdownPct), 2)
+        : null;
+  const propOverallRem =
+    typeof args.overallDdRemainingPct === "number" && Number.isFinite(args.overallDdRemainingPct)
+      ? roundToDecimals(Math.max(0, args.overallDdRemainingPct), 2)
+      : typeof args.maxOverallDrawdownPct === "number" && Number.isFinite(args.maxOverallDrawdownPct)
+        ? roundToDecimals(Math.max(0, args.maxOverallDrawdownPct), 2)
+        : null;
+  const propTightest = [propDailyRem, propOverallRem].filter((v): v is number => v != null);
+  const combinedRiskExceedsPropDd = Boolean(
+    propTightest.length > 0 &&
+      potentialCumulativePct != null &&
+      potentialCumulativePct > Math.min(...propTightest) + 1e-8,
+  );
+  if (combinedRiskExceedsPropDd && propTightest.length > 0) {
+    unavailableReasons.push(
+      `Combined simultaneous stop-out risk (~${potentialCumulativePct}% of balance) exceeds remaining Prop Firm drawdown allowance (~${Math.min(...propTightest).toFixed(2)}%).`,
+    );
+  }
+
+  let marginNote: string | null = null;
+  if (balance != null && convRate != null && spec.contractSize != null && spec.quote === "USD") {
+    const lev =
+      typeof args.accountLeverage === "number" && Number.isFinite(args.accountLeverage) && args.accountLeverage >= 1
+        ? args.accountLeverage
+        : 100;
+    const totalLots =
+      merged.reduce((acc, p) => acc + (p.lot_size ?? 0), 0) +
+      (typeof args.proposedLotSize === "number" && args.proposedLotSize > 0 ? args.proposedLotSize : 0);
+    const refPx =
+      (typeof args.proposedEntry === "number" && args.proposedEntry > 0 ? args.proposedEntry : null) ??
+      merged.find((p) => p.current_price != null)?.current_price ??
+      merged.find((p) => p.entry != null)?.entry ??
+      null;
+    if (totalLots > 0 && refPx != null) {
+      const estCombinedMargin = roundToDecimals((totalLots * spec.contractSize * refPx * convRate) / lev, 2);
+      if (estCombinedMargin > balance) {
+        marginNote = `Estimated combined margin (${estCombinedMargin.toFixed(2)} ${acctCcy} at 1:${lev}${args.accountLeverage ? "" : " illustrative"}) exceeds account balance (${balance.toFixed(2)} ${acctCcy}) — insufficient margin risk.`;
+        unavailableReasons.push(marginNote);
+      }
+    }
+  }
 
   return {
     pair: normalizePair(args.pair) || args.pair,
@@ -1694,7 +1816,7 @@ export function computeCombinedExposureMetrics(args: {
     contract_assumption_note: contractNote,
     risk_currency: spec.quote,
     account_currency: acctCcy,
-    account_balance: sameCurrencyForPct ? balance : balance,
+    account_balance: balance,
     account_equity: accountEquity,
     configured_risk_per_trade_pct: cfgRiskPct,
     positions: breakdown,
@@ -1711,6 +1833,14 @@ export function computeCombinedExposureMetrics(args: {
     timing_classification: timing.timingClassification,
     pending_order_overlap: timing.pendingOverlap,
     sequential_condition_note: timing.note,
+    account_hedging_mode: hedgingMode,
+    hedging_netting_note: hedgingNettingNote,
+    correlated_exposure_note: correlatedExposureNote,
+    prop_daily_dd_remaining_pct: propDailyRem,
+    prop_overall_dd_remaining_pct: propOverallRem,
+    combined_risk_exceeds_prop_dd: combinedRiskExceedsPropDd,
+    margin_note: marginNote,
+    profit_to_account_rate_used: convRate,
     stop_risk_complete: allNominalKnown,
     calculations_unavailable_reasons: Array.from(new Set(unavailableReasons)),
     risk_scope_distinction_note:
@@ -1734,6 +1864,13 @@ export function buildAdditionalEntryExposureContext(args: {
   accountBalance?: number | null;
   accountCurrency?: string | null;
   configuredRiskPerTradePct?: number | null;
+  accountHedgingMode?: "hedging" | "netting";
+  maxDailyDrawdownPct?: number | null;
+  maxOverallDrawdownPct?: number | null;
+  dailyDdRemainingPct?: number | null;
+  overallDdRemainingPct?: number | null;
+  accountLeverage?: number | null;
+  profitToAccountRate?: number | null;
 }): AdditionalEntryExposureContext {
   const { merged: verifiedList, hasUser, hasChart } = mergeExistingPositions(
     args.userPositions,
@@ -1793,6 +1930,13 @@ export function buildAdditionalEntryExposureContext(args: {
           accountBalance: args.accountBalance,
           accountCurrency: args.accountCurrency,
           configuredRiskPerTradePct: args.configuredRiskPerTradePct,
+          accountHedgingMode: args.accountHedgingMode,
+          maxDailyDrawdownPct: args.maxDailyDrawdownPct,
+          maxOverallDrawdownPct: args.maxOverallDrawdownPct,
+          dailyDdRemainingPct: args.dailyDdRemainingPct,
+          overallDdRemainingPct: args.overallDdRemainingPct,
+          accountLeverage: args.accountLeverage,
+          profitToAccountRate: args.profitToAccountRate,
         })
       : null;
 
@@ -2275,31 +2419,52 @@ export function detectReusedExistingPositionLevels(args: {
   );
   if (!merged.length) return { reused: false, matchedDescription: null };
 
-  const candidates: { entry: number | null; sl: number | null; tp: number | null }[] = [];
+  const candidates: {
+    direction: "Buy" | "Sell" | null;
+    entry: number | null;
+    sl: number | null;
+    tp: number | null;
+  }[] = [];
   const pEntry = positiveNumOrNull(parsed.pending_entry);
   const pSl = positiveNumOrNull(parsed.pending_stop_loss);
   const pTp = positiveNumOrNull(parsed.pending_take_profit);
   if (pEntry != null || pSl != null) {
-    candidates.push({ entry: pEntry, sl: pSl, tp: pTp });
+    candidates.push({
+      direction: normDirection(parsed.pending_order_type ?? parsed.trade_bias),
+      entry: pEntry,
+      sl: pSl,
+      tp: pTp,
+    });
   }
   const lEntry = positiveNumOrNull(parsed.entry);
   const lSl = positiveNumOrNull(parsed.stop_loss);
   const lTp = positiveNumOrNull(parsed.take_profit) ?? positiveNumOrNull(parsed.tp2);
   if (lEntry != null || lSl != null) {
-    candidates.push({ entry: lEntry, sl: lSl, tp: lTp });
+    candidates.push({
+      direction: normDirection(parsed.trade_bias),
+      entry: lEntry,
+      sl: lSl,
+      tp: lTp,
+    });
   }
 
   for (const cand of candidates) {
     if (cand.entry == null) continue;
     const tol = Math.max(spec.spreadTolerancePrice * 0.5, cand.entry * 0.00025);
     for (const ex of merged) {
-      if (ex.entry == null) continue;
-      if (Math.abs(cand.entry - ex.entry) > tol) continue;
+      const sameDir = !cand.direction || !ex.direction || cand.direction === ex.direction;
       const slMatches = ex.sl != null && cand.sl != null && Math.abs(cand.sl - ex.sl) <= tol;
-      if (slMatches) {
+      const tpMatches = ex.tp != null && cand.tp != null && Math.abs(cand.tp - ex.tp) <= tol;
+      if (ex.entry != null && Math.abs(cand.entry - ex.entry) <= tol && slMatches) {
         return {
           reused: true,
           matchedDescription: `${ex.direction} @ ${ex.entry} (SL ${ex.sl})`,
+        };
+      }
+      if (sameDir && slMatches && tpMatches) {
+        return {
+          reused: true,
+          matchedDescription: `${ex.direction} (SL ${ex.sl}, TP ${ex.tp})`,
         };
       }
     }
@@ -2322,6 +2487,16 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
     pair: string;
     userPositions?: readonly OpenPosition[] | null;
     verifiedChartDetection?: ChartPositionDetectionResult | null;
+    accountHedgingMode?: "hedging" | "netting";
+    accountBalance?: number | null;
+    accountCurrency?: string | null;
+    configuredRiskPerTradePct?: number | null;
+    maxDailyDrawdownPct?: number | null;
+    maxOverallDrawdownPct?: number | null;
+    dailyDdRemainingPct?: number | null;
+    overallDdRemainingPct?: number | null;
+    accountLeverage?: number | null;
+    profitToAccountRate?: number | null;
   },
 ): {
   result: T;
@@ -2363,6 +2538,25 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
   });
   out.market_opportunity = marketOpportunity;
 
+  const hasValidLiveOrder =
+    normDirection(out.trade_bias) != null &&
+    positiveNumOrNull(out.entry) != null &&
+    positiveNumOrNull(out.stop_loss) != null &&
+    (positiveNumOrNull(out.take_profit) ?? positiveNumOrNull(out.tp2)) != null &&
+    out.invalidation_triggered !== true &&
+    out.hard_block_triggered !== true &&
+    !/^(WAIT|CONDITIONAL)$/i.test(String(out.trade_bias ?? "").trim());
+  const hasValidPendingOrder =
+    typeof out.pending_order_type === "string" &&
+    out.pending_order_type.trim().length > 0 &&
+    positiveNumOrNull(out.pending_entry) != null &&
+    positiveNumOrNull(out.pending_stop_loss) != null &&
+    positiveNumOrNull(out.pending_take_profit) != null &&
+    out.invalidation_triggered !== true &&
+    out.hard_block_triggered !== true &&
+    !/^(WAIT|CONDITIONAL)$/i.test(String(out.trade_bias ?? "").trim());
+  const hasDistinctExecutableSetup = hasValidLiveOrder || hasValidPendingOrder;
+
   // Clean false flags when verified as resting pending / historical only
   if (detectionStatus === "none" && (primary.pending_order_marker_ignored || primary.historical_marker_ignored)) {
     out.flags = removeFlagsMatching(
@@ -2374,8 +2568,8 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
     out.detected_positions = [];
   }
 
-  // Case 1: Uncertain / suspected chart recognition OR failed/unavailable detection
-  if (detectionStatus === "suspected" || detectionStatus === "unknown") {
+  // Case 1a: Ambiguous / suspected position markers ALWAYS require human clarification
+  if (detectionStatus === "suspected") {
     const hasExplicitUserClarification =
       ctx.requestContext === "additional_entry" && (ctx.userPositions?.length ?? 0) > 0;
     if (!hasExplicitUserClarification) {
@@ -2387,12 +2581,12 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
       out.execution_authorized = false;
       out.execution_status = "clarification_required";
       out.open_position_detected = false;
-      out.detected_position = detectionStatus === "suspected" ? primary : null;
+      out.detected_position = primary;
       out.detected_positions = positions;
       out.no_entry_reason = primary.advisory_message ?? buildUnavailableAdvisoryMessage();
       out.flags = addFlag(
         removeFlagsMatching(out.flags, CONFIRMED_POSITION_FLAG_RE),
-        detectionStatus === "suspected" ? "open_position_uncertain" : "position_detection_unavailable",
+        "open_position_uncertain",
       );
       out.total_open_positions_context = sanitizeUnknownBrokerPositionsContext(
         out.total_open_positions_context,
@@ -2413,8 +2607,178 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
     }
   }
 
-  // Case 2: Confirmed open position(s) visible on chart during new_entry
+  // Case 1b: Detection service unavailable (`unknown`, no suspected markers seen):
+  // disclose unverified broker exposure clearly rather than blocking valid setups as WAIT.
+  if (detectionStatus === "unknown") {
+    const hasExplicitUserClarification =
+      ctx.requestContext === "additional_entry" && (ctx.userPositions?.length ?? 0) > 0;
+    if (!hasExplicitUserClarification) {
+      out.open_position_detected = false;
+      out.detected_position = null;
+      out.detected_positions = [];
+      out.execution_authorized = hasDistinctExecutableSetup;
+      out.execution_status = hasDistinctExecutableSetup
+        ? "standard_entry_unverified_broker"
+        : "clarification_required";
+      out.flags = addFlag(
+        removeFlagsMatching(out.flags, CONFIRMED_POSITION_FLAG_RE),
+        "position_detection_unavailable",
+      );
+      out.total_open_positions_context = sanitizeUnknownBrokerPositionsContext(
+        out.total_open_positions_context,
+        {
+          openPositionsProvided: Boolean(ctx.userPositions?.length),
+          detectedPosition: primary,
+          detectionStatus: "unknown",
+        },
+      );
+      if (!hasDistinctExecutableSetup && !out.no_entry_reason) {
+        out.no_entry_reason = buildUnavailableAdvisoryMessage();
+      }
+      return {
+        result: out as T,
+        detectedPosition: primary,
+        detectedPositions: positions,
+        detectionStatus: "unknown",
+        enforcedOpenPositionWait: !hasDistinctExecutableSetup,
+        additionalEntryContext: null,
+      };
+    }
+  }
+
+  // Case 2: Confirmed open position(s) visible on chart during New Setup (`new_entry`):
+  // - Never allow reusing existing position Entry+SL levels (`reused_position_levels_blocked`)
+  // - Never force a trade when no valid setup exists (`existing_position_hold`)
+  // - When a distinct valid setup exists and exposure is verified, evaluate it alongside
+  //   existing/stacking exposure (`existing_position_with_new_setup`) without requiring a 2nd scan.
   if (ctx.requestContext !== "additional_entry" && detectionStatus === "confirmed") {
+    const reusedLevels = detectReusedExistingPositionLevels({
+      parsed: out,
+      pair: ctx.pair,
+      userPositions: ctx.userPositions,
+      chartPositions: positions,
+    });
+    if (reusedLevels.reused) {
+      const blockMsg = `Prospective entry and stop-loss levels replicated the existing open position (${reusedLevels.matchedDescription ?? "existing levels"}) rather than identifying an independent setup. Execution is withheld until a distinct prospective entry is verified.`;
+      clearOrderFieldsOnAdvisory(out);
+      out.trade_bias = "WAIT";
+      out.execution_authorization = "wait";
+      if (out.rationale && typeof out.rationale === "object") out.rationale.verdict = "WAIT";
+      if (out.confidence && typeof out.confidence === "object") out.confidence.verdict = "WAIT";
+      out.execution_authorized = false;
+      out.execution_status = "reused_position_levels_blocked";
+      out.open_position_detected = true;
+      out.detected_position = primary;
+      out.detected_positions = positions;
+      out.no_entry_reason = blockMsg;
+      out.flags = addFlag(
+        removeFlagsMatching(out.flags, UNCERTAIN_POSITION_FLAG_RE),
+        "existing_position_levels_reused",
+      );
+      return {
+        result: out as T,
+        detectedPosition: primary,
+        detectedPositions: positions,
+        detectionStatus: "confirmed",
+        enforcedOpenPositionWait: true,
+        additionalEntryContext: null,
+      };
+    }
+
+    if (hasDistinctExecutableSetup) {
+        const dir =
+        normDirection(marketOpportunity.bias) ??
+        normDirection(out.pending_order_type) ??
+        normDirection(out.entry_order_type) ??
+        normDirection(out.trade_bias);
+      const propEntry = hasValidPendingOrder
+        ? positiveNumOrNull(out.pending_entry) ?? positiveNumOrNull(out.entry)
+        : positiveNumOrNull(out.entry);
+      const propSl = hasValidPendingOrder
+        ? positiveNumOrNull(out.pending_stop_loss) ?? positiveNumOrNull(out.stop_loss)
+        : positiveNumOrNull(out.stop_loss);
+      const propLot = hasValidPendingOrder
+        ? positiveNumOrNull(out.pending_lot_size) ?? positiveNumOrNull(out.suggested_lot_size) ?? positiveNumOrNull(out.user_lot_size)
+        : positiveNumOrNull(out.suggested_lot_size) ?? positiveNumOrNull(out.user_lot_size);
+      const newSetupExposureContext = buildAdditionalEntryExposureContext({
+        pair: ctx.pair,
+        userPositions: ctx.userPositions,
+        chartPositions: positions,
+        intendedDirection: dir,
+        proposedOrderType: out.pending_order_type ?? out.entry_order_type ?? null,
+        proposedEntry: propEntry,
+        proposedSl: propSl,
+        proposedLotSize: propLot,
+        accountBalance: ctx.accountBalance,
+        accountCurrency: ctx.accountCurrency,
+        configuredRiskPerTradePct: ctx.configuredRiskPerTradePct,
+        accountHedgingMode: ctx.accountHedgingMode,
+        maxDailyDrawdownPct: ctx.maxDailyDrawdownPct,
+        maxOverallDrawdownPct: ctx.maxOverallDrawdownPct,
+        dailyDdRemainingPct: ctx.dailyDdRemainingPct,
+        overallDdRemainingPct: ctx.overallDdRemainingPct,
+        accountLeverage: ctx.accountLeverage,
+        profitToAccountRate: ctx.profitToAccountRate,
+      });
+
+      if (!newSetupExposureContext.has_verified_position_context) {
+        clearOrderFieldsOnAdvisory(out);
+        out.trade_bias = "WAIT";
+        out.execution_authorization = "wait";
+        if (out.rationale && typeof out.rationale === "object") out.rationale.verdict = "WAIT";
+        if (out.confidence && typeof out.confidence === "object") out.confidence.verdict = "WAIT";
+        out.execution_authorized = false;
+        out.execution_status = "additional_entry_unverified_exposure";
+        out.open_position_detected = true;
+        out.detected_position = primary;
+        out.detected_positions = positions;
+        out.additional_entry_context = newSetupExposureContext;
+        out.no_entry_reason = newSetupExposureContext.exposure_summary;
+        out.flags = addFlag(
+          addFlag(
+            removeFlagsMatching(out.flags, UNCERTAIN_POSITION_FLAG_RE),
+            "open_position_detected",
+          ),
+          "additional_entry_unverified_exposure",
+        );
+        return {
+          result: out as T,
+          detectedPosition: primary,
+          detectedPositions: positions,
+          detectionStatus: "confirmed",
+          enforcedOpenPositionWait: true,
+          additionalEntryContext: newSetupExposureContext,
+        };
+      }
+
+      out.execution_authorized = true;
+      out.execution_status = "existing_position_with_new_setup";
+      out.open_position_detected = true;
+      out.detected_position = primary;
+      out.detected_positions = positions;
+      out.additional_entry_context = newSetupExposureContext;
+      out.flags = addFlag(
+        removeFlagsMatching(out.flags, UNCERTAIN_POSITION_FLAG_RE),
+        "open_position_detected",
+      );
+      out.total_open_positions_context = sanitizeUnknownBrokerPositionsContext(
+        out.total_open_positions_context,
+        {
+          openPositionsProvided: true,
+          detectedPosition: primary,
+          detectionStatus: "confirmed",
+        },
+      );
+      return {
+        result: out as T,
+        detectedPosition: primary,
+        detectedPositions: positions,
+        detectionStatus: "confirmed",
+        enforcedOpenPositionWait: false,
+        additionalEntryContext: newSetupExposureContext,
+      };
+    }
+
     clearOrderFieldsOnAdvisory(out);
     out.trade_bias = "WAIT";
     out.execution_authorization = "wait";
@@ -2455,6 +2819,79 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
     const alreadyReusedBlocked =
       out.execution_status === "reused_position_levels_blocked" ||
       /\bexisting_position_levels_reused\b/i.test(extractFlagStrings(out.flags).join(" | "));
+      const dir =
+        normDirection(marketOpportunity.bias) ??
+        normDirection(out.pending_order_type) ??
+        normDirection(out.entry_order_type) ??
+        normDirection(out.trade_bias);
+    const hasPendingOrder =
+      typeof out.pending_order_type === "string" && out.pending_order_type.trim().length > 0;
+    const propEntry = hasPendingOrder
+      ? positiveNumOrNull(out.pending_entry) ?? positiveNumOrNull(out.entry)
+      : positiveNumOrNull(out.entry);
+    const propSl = hasPendingOrder
+      ? positiveNumOrNull(out.pending_stop_loss) ?? positiveNumOrNull(out.stop_loss)
+      : positiveNumOrNull(out.stop_loss);
+    const propLot = hasPendingOrder
+      ? positiveNumOrNull(out.pending_lot_size) ?? positiveNumOrNull(out.suggested_lot_size) ?? positiveNumOrNull(out.user_lot_size)
+      : positiveNumOrNull(out.suggested_lot_size) ?? positiveNumOrNull(out.user_lot_size);
+    const additionalEntryContext = buildAdditionalEntryExposureContext({
+      pair: ctx.pair,
+      userPositions: ctx.userPositions,
+      chartPositions: positions,
+      intendedDirection: dir,
+      proposedOrderType: out.pending_order_type ?? out.entry_order_type ?? null,
+      proposedEntry: propEntry,
+      proposedSl: propSl,
+      proposedLotSize: propLot,
+      accountBalance: ctx.accountBalance,
+      accountCurrency: ctx.accountCurrency,
+      configuredRiskPerTradePct: ctx.configuredRiskPerTradePct,
+      accountHedgingMode: ctx.accountHedgingMode,
+      maxDailyDrawdownPct: ctx.maxDailyDrawdownPct,
+      maxOverallDrawdownPct: ctx.maxOverallDrawdownPct,
+      dailyDdRemainingPct: ctx.dailyDdRemainingPct,
+      overallDdRemainingPct: ctx.overallDdRemainingPct,
+      accountLeverage: ctx.accountLeverage,
+      profitToAccountRate: ctx.profitToAccountRate,
+    });
+    out.additional_entry_context = additionalEntryContext;
+    out.detected_position = detectionStatus !== "none" ? primary : null;
+    out.detected_positions = positions;
+    out.open_position_detected = false;
+
+    // Require verified existing exposure before evaluating level reuse or additional sizing
+    if (!alreadyReusedBlocked && !additionalEntryContext.has_verified_position_context) {
+      clearOrderFieldsOnAdvisory(out);
+      out.trade_bias = "WAIT";
+      out.execution_authorization = "wait";
+      if (out.rationale && typeof out.rationale === "object") out.rationale.verdict = "WAIT";
+      if (out.confidence && typeof out.confidence === "object") out.confidence.verdict = "WAIT";
+      out.execution_authorized = false;
+      out.execution_status = "additional_entry_unverified_exposure";
+      out.no_entry_reason = additionalEntryContext.exposure_summary;
+      out.flags = addFlag(
+        removeFlagsMatching(out.flags, CONFIRMED_POSITION_FLAG_RE),
+        "additional_entry_unverified_exposure",
+      );
+      out.total_open_positions_context = sanitizeUnknownBrokerPositionsContext(
+        out.total_open_positions_context,
+        {
+          openPositionsProvided: Boolean(ctx.userPositions?.length),
+          detectedPosition: primary,
+          detectionStatus,
+        },
+      );
+      return {
+        result: out as T,
+        detectedPosition: primary,
+        detectedPositions: positions,
+        detectionStatus,
+        enforcedOpenPositionWait: true,
+        additionalEntryContext,
+      };
+    }
+
     const reusedLevels = detectReusedExistingPositionLevels({
       parsed: out,
       pair: ctx.pair,
@@ -2478,76 +2915,8 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
         removeFlagsMatching(out.flags, CONFIRMED_POSITION_FLAG_RE),
         "existing_position_levels_reused",
       );
-      const unverifiedContext = buildAdditionalEntryExposureContext({
-        pair: ctx.pair,
-        userPositions: ctx.userPositions,
-        chartPositions: positions,
-        intendedDirection: normDirection(marketOpportunity.bias),
-      });
-      unverifiedContext.exposure_summary = blockMsg;
-      out.additional_entry_context = unverifiedContext;
-      out.detected_position = detectionStatus !== "none" ? primary : null;
-      out.detected_positions = positions;
-      out.open_position_detected = false;
-      return {
-        result: out as T,
-        detectedPosition: primary,
-        detectedPositions: positions,
-        detectionStatus,
-        enforcedOpenPositionWait: true,
-        additionalEntryContext: unverifiedContext,
-      };
-    }
-
-    const dir = normDirection(marketOpportunity.bias ?? out.pending_order_type);
-    const hasPendingOrder =
-      typeof out.pending_order_type === "string" && out.pending_order_type.trim().length > 0;
-    const propEntry = hasPendingOrder
-      ? positiveNumOrNull(out.pending_entry) ?? positiveNumOrNull(out.entry)
-      : positiveNumOrNull(out.entry);
-    const propSl = hasPendingOrder
-      ? positiveNumOrNull(out.pending_stop_loss) ?? positiveNumOrNull(out.stop_loss)
-      : positiveNumOrNull(out.stop_loss);
-    const propLot = hasPendingOrder
-      ? positiveNumOrNull(out.pending_lot_size) ?? positiveNumOrNull(out.suggested_lot_size) ?? positiveNumOrNull(out.user_lot_size)
-      : positiveNumOrNull(out.suggested_lot_size) ?? positiveNumOrNull(out.user_lot_size);
-    const additionalEntryContext = buildAdditionalEntryExposureContext({
-      pair: ctx.pair,
-      userPositions: ctx.userPositions,
-      chartPositions: positions,
-      intendedDirection: dir,
-      proposedOrderType: out.pending_order_type ?? out.entry_order_type ?? null,
-      proposedEntry: propEntry,
-      proposedSl: propSl,
-      proposedLotSize: propLot,
-    });
-    out.additional_entry_context = additionalEntryContext;
-    out.detected_position = detectionStatus !== "none" ? primary : null;
-    out.detected_positions = positions;
-    out.open_position_detected = false;
-
-    // Require sufficient verified exposure context before presenting actionable additional-entry instructions
-    if (!additionalEntryContext.has_verified_position_context) {
-      clearOrderFieldsOnAdvisory(out);
-      out.trade_bias = "WAIT";
-      out.execution_authorization = "wait";
-      if (out.rationale && typeof out.rationale === "object") out.rationale.verdict = "WAIT";
-      if (out.confidence && typeof out.confidence === "object") out.confidence.verdict = "WAIT";
-      out.execution_authorized = false;
-      out.execution_status = "additional_entry_unverified_exposure";
-      out.no_entry_reason = additionalEntryContext.exposure_summary;
-      out.flags = addFlag(
-        removeFlagsMatching(out.flags, CONFIRMED_POSITION_FLAG_RE),
-        "additional_entry_unverified_exposure",
-      );
-      out.total_open_positions_context = sanitizeUnknownBrokerPositionsContext(
-        out.total_open_positions_context,
-        {
-          openPositionsProvided: Boolean(ctx.userPositions?.length),
-          detectedPosition: primary,
-          detectionStatus,
-        },
-      );
+      additionalEntryContext.exposure_summary = blockMsg;
+      out.additional_entry_context = additionalEntryContext;
       return {
         result: out as T,
         detectedPosition: primary,
@@ -2614,10 +2983,19 @@ export function applyOpenPositionAwarenessContract<T extends Record<string, any>
  */
 export function isOpenPositionAdvisoryResult(data: Record<string, any> | null | undefined): boolean {
   if (!data || typeof data !== "object") return false;
-  if (data.open_position_detected === true) return true;
+  const execStatus = String(data.execution_status ?? "").trim();
+
+  if (
+    data.execution_authorized === true &&
+    (execStatus === "existing_position_with_new_setup" ||
+      execStatus === "standard_entry_unverified_broker" ||
+      execStatus === "additional_entry_authorized")
+  ) {
+    return false;
+  }
+
   if (data.execution_authorized === false) return true;
 
-  const execStatus = String(data.execution_status ?? "").trim();
   if (
     execStatus === "existing_position_hold" ||
     execStatus === "clarification_required" ||
@@ -2627,15 +3005,28 @@ export function isOpenPositionAdvisoryResult(data: Record<string, any> | null | 
     return true;
   }
 
+  if (data.open_position_detected === true) return true;
+
   const audit =
     data.scan_audit && typeof data.scan_audit === "object"
       ? (data.scan_audit as Record<string, any>)
       : null;
   if (
-    audit?.open_position_detected === true ||
     audit?.execution_authorized === false ||
-    audit?.chart_detection_status === "suspected" ||
-    audit?.chart_detection_status === "unknown"
+    audit?.chart_detection_status === "suspected"
+  ) {
+    return true;
+  }
+  if (
+    audit?.chart_detection_status === "unknown" &&
+    audit?.execution_status !== "standard_entry_unverified_broker"
+  ) {
+    return true;
+  }
+  if (
+    audit?.open_position_detected === true &&
+    audit?.execution_status !== "existing_position_with_new_setup" &&
+    data.request_context !== "additional_entry"
   ) {
     return true;
   }
@@ -2650,7 +3041,11 @@ export function isOpenPositionAdvisoryResult(data: Record<string, any> | null | 
     data.additional_entry_context && typeof data.additional_entry_context === "object"
       ? (data.additional_entry_context as Record<string, any>)
       : null;
-  if (data.request_context === "additional_entry" && addCtx && addCtx.has_verified_position_context === false) {
+  if (
+    (data.request_context === "additional_entry" || execStatus === "existing_position_with_new_setup") &&
+    addCtx &&
+    addCtx.has_verified_position_context === false
+  ) {
     return true;
   }
 
@@ -2658,7 +3053,12 @@ export function isOpenPositionAdvisoryResult(data: Record<string, any> | null | 
     data.detected_position && typeof data.detected_position === "object" && !Array.isArray(data.detected_position)
       ? (data.detected_position as Record<string, any>)
       : null;
-  if (dp && (dp.status === "confirmed" || dp.status === "suspected") && data.request_context !== "additional_entry") {
+  if (
+    dp &&
+    (dp.status === "confirmed" || dp.status === "suspected") &&
+    data.request_context !== "additional_entry" &&
+    execStatus !== "existing_position_with_new_setup"
+  ) {
     return true;
   }
 
@@ -2669,7 +3069,11 @@ export function isOpenPositionAdvisoryResult(data: Record<string, any> | null | 
   ) {
     return true;
   }
-  if (CONFIRMED_POSITION_FLAG_RE.test(flagBlob) && data.request_context !== "additional_entry") {
+  if (
+    CONFIRMED_POSITION_FLAG_RE.test(flagBlob) &&
+    data.request_context !== "additional_entry" &&
+    execStatus !== "existing_position_with_new_setup"
+  ) {
     return true;
   }
   return false;

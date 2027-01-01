@@ -49,8 +49,8 @@ export const AnalyzeInput = z.object({
   /** Answer to the "what happened with your last call on this pair?" prompt. */
   prior_trade_outcome: z.enum(["Win", "Loss", "Breakeven", "Didn't take it"]).nullable().optional(),
   /** Sizing-only risk mode (Section 5B). Defaults to Balanced. */
-  risk_profile: z.enum(["Safe", "Balanced", "Aggressive"]).nullable().optional(),
-  /** Explicit confirmation when Aggressive (1.5x) raises effective risk above configured baseline %. */
+  risk_profile: z.enum(["Safe", "Balanced", "Aggressive", "Custom"]).nullable().optional(),
+  /** Explicit confirmation when Aggressive (1.5x) or Personal >2% raises effective risk above baseline. */
   confirm_higher_risk: z.boolean().optional(),
   /** Consecutive losing outcomes today; drives the auto-downgrade breaker. */
   consecutive_losses_today: z.number().int().min(0).max(100).nullable().optional(),

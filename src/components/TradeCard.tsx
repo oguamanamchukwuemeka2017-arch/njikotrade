@@ -26,6 +26,7 @@ import { TradeEvidenceViewer } from "@/components/TradeEvidenceViewer";
 import { UnpublishPostButton } from "@/components/UnpublishPostButton";
 import { renderSignalCard } from "@/lib/signal-card";
 import { computeLotSize } from "@/lib/lot-size";
+import { formatAccountMoney } from "@/lib/currency-support";
 import { latestEntryLine } from "@/lib/latest-entry";
 import { hasResultValue, resultValue, resultRewardRatio, resolveDisplayScore, showPendingResult } from "@/lib/result-display";
 import { OUTCOME_PLATFORM_LABELS, resolveTradeOutcomeDisplay } from "@/lib/trade-outcomes";
@@ -141,12 +142,14 @@ export function TradeCard({
   };
   const outcomeDisplay = resolveTradeOutcomeDisplay(trade);
   const isSettled = outcomeDisplay.isFinal;
-  // Pending setups (resting Buy/Sell Limit/Stop orders) carry their levels in
-  // the pending_* columns until the order actually triggers (or if settled directly).
+  // Pending setups (resting Buy/Sell Limit/Stop orders) carry their canonical
+  // trigger levels in the pending_* columns until the order triggers.
   const usesPendingLevels =
     trade.is_pending_setup != null
       ? Boolean(trade.is_pending_setup)
-      : showPendingResult(trade.direction) && !!trade.pending_order_type && trade.entry == null;
+      : showPendingResult(trade.direction) &&
+        !!trade.pending_order_type &&
+        (trade.pending_entry != null || trade.entry == null);
   const isPending = !isSettled && usesPendingLevels;
   const isManual = trade.source === "manual";
   const levels = usesPendingLevels
@@ -211,25 +214,38 @@ export function TradeCard({
       : dirRaw.startsWith("S")
         ? geomLabel ?? "SELL"
         : geomLabel;
-  // Shared sizing function — same math as the scan result's automatic lot.
+  // Shared sizing function — same balance priority (`current_balance ?? account_size`) as scan results.
   const lotResult = computeLotSize({
     pair: trade.pair,
     market: trade.market,
     entry: levels.entry,
     stopLoss: levels.sl,
     isSell: dirLabel === "SELL",
-    // Fall back to a $1,000 account at 1% risk so the row always shows a
-    // usable number instead of "—" when the trader hasn't set up risk yet.
-    balance: profileQ.data?.account_size ?? profileQ.data?.current_balance ?? 1000,
+    // Fall back to a 1,000 unit account at 1% risk when viewer hasn't configured balance yet.
+    balance: profileQ.data?.current_balance ?? profileQ.data?.account_size ?? 1000,
     riskPct: profileQ.data?.risk_per_trade_pct ?? 1,
     riskProfile: (profileQ.data as any)?.risk_profile ?? "Balanced",
     isPropFirm: (profileQ.data as any)?.account_type === "prop_firm",
     accountCurrency: (profileQ.data as any)?.account_currency ?? "USD",
+    accountLeverage: (profileQ.data as any)?.account_leverage ?? null,
   });
   const lot = lotResult.lot;
+  const cardCashRisk = lotResult.actualPlannedCashRisk;
+  const cardRr =
+    levels.entry != null &&
+    levels.sl != null &&
+    levels.tp != null &&
+    Math.abs(levels.entry - levels.sl) > 0
+      ? Math.abs(levels.tp - levels.entry) / Math.abs(levels.entry - levels.sl)
+      : null;
+  const cardCashReward =
+    cardCashRisk != null && cardRr != null
+      ? Math.round(cardCashRisk * cardRr * 100) / 100
+      : null;
   const latestEntry = latestEntryLine({ bias: dirLabel, pending: usesPendingLevels || isManual,
     scannedAt: trade.scanned_at ?? trade.created_at, entry: levels.entry, stop: levels.sl, tp2: levels.tp });
   const lotBelowMin = lotResult.belowMinimum;
+  const lotWithheldExplanation = lotResult.lot == null && !lotBelowMin ? lotResult.explanation : null;
   const likesQ = useMyLikes();
   const liked = likesQ.data?.has(trade.id) ?? false;
   const likeMut = useLikeMutation();
@@ -497,12 +513,18 @@ export function TradeCard({
               </div>
             ))}
           </div>
-          {(unlocked ? (hasResultValue(lot) || lotBelowMin) : isActionable) && <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/60 px-2 py-1.5">
+          {(unlocked ? (hasResultValue(lot) || lotBelowMin || Boolean(lotWithheldExplanation)) : isActionable) && <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/60 px-2 py-1.5">
             <div className="text-[9px] uppercase tracking-wider text-muted-foreground">Lot size</div>
             <div className="text-xs font-bold tabular-nums">
-              {unlocked ? (lot != null ? lot.toFixed(2) : lotBelowMin ? "N/A (stop too wide for this account)" : "—") : <span className="inline-flex items-center gap-1"><Lock className="h-3 w-3" />•••</span>}
+              {unlocked ? (lot != null ? lot.toFixed(2) : lotBelowMin ? "N/A (stop too wide for this account)" : lotWithheldExplanation ? "Manual sizing" : "—") : <span className="inline-flex items-center gap-1"><Lock className="h-3 w-3" />•••</span>}
             </div>
-            <span className="ml-auto text-[9px] text-muted-foreground">adjust for your account</span>
+            <span className="ml-auto truncate text-[9px] text-muted-foreground">
+              {unlocked && lotWithheldExplanation
+                ? lotWithheldExplanation
+                : unlocked && cardCashRisk != null
+                  ? `Risk ${formatAccountMoney(cardCashRisk, lotResult.accountCurrency)}${cardCashReward != null ? ` / TP ${formatAccountMoney(cardCashReward, lotResult.accountCurrency)}` : ""}`
+                  : "adjust for your account"}
+            </span>
           </div>}
           {unlocked && latestEntry && <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{latestEntry}</p>}
         </div>

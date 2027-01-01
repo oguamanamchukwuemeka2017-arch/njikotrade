@@ -690,6 +690,8 @@ export type Database = {
       profiles: {
         Row: {
           account_currency: string
+          account_hedging_mode: string
+          account_leverage: number | null
           account_size: number | null
           account_type: string
           allowed_instruments: string[] | null
@@ -756,6 +758,8 @@ export type Database = {
         }
         Insert: {
           account_currency?: string
+          account_hedging_mode?: string
+          account_leverage?: number | null
           account_size?: number | null
           account_type?: string
           allowed_instruments?: string[] | null
@@ -822,6 +826,8 @@ export type Database = {
         }
         Update: {
           account_currency?: string
+          account_hedging_mode?: string
+          account_leverage?: number | null
           account_size?: number | null
           account_type?: string
           allowed_instruments?: string[] | null

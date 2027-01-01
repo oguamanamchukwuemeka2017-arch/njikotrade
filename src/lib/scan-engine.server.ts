@@ -41,6 +41,7 @@ import {
   parseRewardRatio,
 } from "@/lib/result-display";
 import {
+  buildRiskAcknowledgementSpec,
   buildScanProfileContext,
   canAutoPostScanResult,
   enforceMandatoryConfirmationAndVerdictRules,
@@ -50,8 +51,13 @@ import {
   resolveLotSizingForScan,
 } from "@/lib/scan-profile-context";
 import {
-  applyOpenPositionAwarenessContract,
+  resolveInstrumentCurrencySpec,
+  resolveSelfDerivedProfitToAccountRate,
+} from "@/lib/currency-support";
+import {
   buildAdditionalEntryExposureContext,
+  computeCombinedExposureMetrics,
+  applyOpenPositionAwarenessContract,
   buildPreviousMarketAssessmentContext,
   resolveVerifiedInstrumentSpec,
   reverifyChartPositionDetection,
@@ -677,7 +683,7 @@ export function buildEntryUserPromptText(opts: {
     "PENDING vs CONDITIONAL vs WAIT: When valid structure exists away from current price (>= 0.5x average range on the correct side) and does not contain current price, populate both pending_order and execution mirror; if price is at the POI without Gate 3 confirmation, output CONDITIONAL (all execution/pending prices null); if blocked or low clarity (<50%), output WAIT with no executable prices.\n" +
     (opts.requestContext === "additional_entry"
       ? 'ADDITIONAL ENTRY CONTEXT: request_context is "additional_entry" — the trader explicitly requested evaluating an additional setup alongside their existing position(s) in open_positions or chart_detected_positions. Preserve full 5-gate grading on current price structure; NEVER copy an existing position\'s filled entry and stop loss as a new prospective setup or satisfy prospective entry/trigger/R:R gates using existing position levels. Return detected_position / detected_positions for all visible open positions, and incorporate combined exposure, same-direction stacking, or opposite-direction conflict into risk_assessment without inventing missing open-position fields.\n'
-      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines) and reconcile against chart_detected_positions. Preserve full 5-gate market assessment (score, gates, direction assessment, overall_rationale) independently of open position execution holds. When request_context is not "additional_entry": (1) if a confirmed filled live position is visible, follow POSITION MARKER PRIORITY strictly: verdict WAIT, entry/stop_loss/take_profit/pending_* all null, flag "open_position_detected", populate detected_position and detected_positions [{"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"floating_pnl":string|null,"label":string|null}], and never copy platform SL/TP lines as plan levels or open an opposite/second trade; (2) if platform order/SL/TP lines appear ambiguous without clear confirmation of a filled trade, set detected_position {"status":"suspected","direction":null,"lot_size":null,"entry":null,"sl":null,"tp":null,"label":string|null,"reason":string}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify rather than inventing a position; (3) resting pending orders (BUY LIMIT/SELL LIMIT/BUY STOP/SELL STOP), historical closed-trade arrows/markers, and clean charts with no position lines are NOT open positions — grade those normally with detected_position: null and detected_positions: [].\n') +
+      : 'OPEN POSITION CHECK (POSITION MARKER PRIORITY): inspect the chart screenshot for live MT4/MT5 open-position markers (e.g. a floating order badge like "BUY 0.06, -48.72 USD" or "SELL 0.15, +6.90 USD" plus active entry/SL/TP position lines) and reconcile against chart_detected_positions. Preserve full 5-gate market assessment independently. When an open position IS visible: populate detected_position and detected_positions [{"status":"confirmed","direction":"Buy"|"Sell","lot_size":number|null,"entry":number|null,"sl":number|null,"tp":number|null,"floating_pnl":string|null,"label":string|null}] and flag "open_position_detected". NEVER copy or recycle an existing open position\'s filled entry and stop-loss as a new trade setup. However, if the chart shows a genuine, independent additional setup (e.g., an un-triggered pending pullback or separate structure with distinct entry, SL, and >= min R:R passing all gates), grade that legitimate new setup cleanly while factoring existing exposure into risk_assessment; if NO valid independent setup exists, return CONDITIONAL or WAIT with null order prices and never force a trade. If platform lines appear ambiguous without confirmation of a filled trade, set detected_position {"status":"suspected",...}, flag "open_position_uncertain", verdict WAIT, and ask the trader to clarify. Resting pending orders and historical closed-trade arrows are NOT open positions — grade normally.\n') +
     "CONTEXT AWARENESS: use `previous_market_assessment` for prior-scan context (when available); it separates prior market direction (`previous_market_bias`, `previous_market_score`, `previous_gates_passed`) from prior execution holds (`previous_execution_status`, `previous_position_restriction`) and stale/uncertain history. Never treat a prior execution-withheld WAIT as neutral chart structure, and never anchor on stale or conflicting verdicts—always evaluate the current chart freshly so new evidence can change bias or confidence freely. The context also includes prior_trade_outcome (how the user's last call on this pair actually resolved, or null), throttle_active with throttle_reason (true only when 3+ of the user's last 5 closed trades are losses or their drawdown has reached the account's max overall drawdown; otherwise false with reason null) and upcoming_news_events (null when no calendar data is available — handle that gracefully). Use prior_trade_outcome to adjust tone and risk, and when throttle_active is true add one short pacing note inside risk_assessment about stepping back after repeated losses or breached drawdown.\n\nContext:\n"
   );
 }
@@ -1030,6 +1036,84 @@ export async function runAnalysis(
           : `Drawdown (${currentDrawdownPct.toFixed(1)}%) has reached the max overall drawdown limit (${maxOverallDd}%)`;
 
     const dailyLossSummary = summarizeDailyRealizedLoss(dailyClosedRows ?? [], user_timezone, promptNow);
+    const dailyDrawdownPct =
+      rawCurrentBalance > 0 &&
+      dailyLossSummary.status === "verified_logged_closes" &&
+      dailyLossSummary.amount != null
+        ? Math.max(0, (dailyLossSummary.amount / rawCurrentBalance) * 100)
+        : 0;
+    const rawAccountCurrency =
+      typeof profile.account_currency === "string" && profile.account_currency.trim()
+        ? profile.account_currency.trim().toUpperCase()
+        : "USD";
+
+    // Pre-resolve FX conversion quote once when instrument profit currency differs from account currency.
+    const sizingSpec = resolveInstrumentCurrencySpec(normalizedPair || data.pair, data.market);
+    let resolvedFxQuote: import("@/lib/fx-rate.server").FxRateQuote | null = null;
+    let resolvedFxStale = false;
+    let resolvedFxStatusMsg: string | null = null;
+    if (
+      !isBinary &&
+      !isManagement &&
+      sizingSpec.profitCurrency &&
+      sizingSpec.profitCurrency !== rawAccountCurrency &&
+      sizingSpec.baseCurrency !== rawAccountCurrency
+    ) {
+      try {
+        const fxMod = await import("@/lib/fx-rate.server");
+        if (typeof fxMod.getFxQuote === "function") {
+          const quoteRes = await fxMod.getFxQuote(sizingSpec.profitCurrency, rawAccountCurrency);
+          if (quoteRes.ok) {
+            resolvedFxQuote = quoteRes.quote;
+          } else {
+            resolvedFxStale = quoteRes.reason === "stale_fx_rate";
+            resolvedFxStatusMsg = quoteRes.message;
+          }
+        } else if (typeof fxMod.getFxRate === "function") {
+          const r = await fxMod.getFxRate(sizingSpec.profitCurrency, rawAccountCurrency);
+          if (typeof r === "number" && Number.isFinite(r) && r > 0) {
+            resolvedFxQuote = {
+              from: sizingSpec.profitCurrency,
+              to: rawAccountCurrency,
+              rate: r,
+              provider: "injected",
+              fetchedAtIso: promptNow.toISOString(),
+              rateTimestampIso: promptNow.toISOString(),
+              ageMs: 0,
+              fresh: true,
+              indicative: false,
+            };
+          } else {
+            resolvedFxStatusMsg = `Live ${sizingSpec.profitCurrency}->${rawAccountCurrency} conversion rate unavailable — automatic sizing withheld.`;
+          }
+        }
+      } catch {
+        resolvedFxStatusMsg = `Live ${sizingSpec.profitCurrency}->${rawAccountCurrency} conversion lookup failed — automatic sizing withheld.`;
+      }
+    }
+
+    // Compute verified existing open-position exposure % on Prop Firm accounts so remaining DD reflects stacking risk.
+    let existingExposureRiskPct = 0;
+    if (
+      account_type === "prop_firm" &&
+      !isBinary &&
+      !isManagement &&
+      (manualInputPositions.length > 0 || verifiedChartPos?.detection.status === "confirmed")
+    ) {
+      const preExp = computeCombinedExposureMetrics({
+        pair: normalizedPair || data.pair,
+        market: data.market,
+        userPositions: manualInputPositions,
+        chartPositions: verifiedChartPos?.detection.positions ?? [],
+        accountBalance: rawCurrentBalance,
+        accountCurrency: rawAccountCurrency,
+        profitToAccountRate: resolvedFxQuote?.rate ?? null,
+      });
+      if (preExp.existing_nominal_risk_pct != null && Number.isFinite(preExp.existing_nominal_risk_pct)) {
+        existingExposureRiskPct = Math.max(0, preExp.existing_nominal_risk_pct);
+      }
+    }
+
     const profileContext = buildScanProfileContext({
       profile,
       requestedRiskProfile: (data as any).risk_profile,
@@ -1037,7 +1121,10 @@ export async function runAnalysis(
       consecutiveLossesToday,
       closedLosses,
       currentDrawdownPct,
+      dailyDrawdownPct,
+      existingExposureRiskPct,
       throttleActive,
+      throttleReason,
       dailyRealizedLoss: dailyLossSummary.amount,
       dailyRealizedLossStatus: dailyLossSummary.status,
     });
@@ -1074,7 +1161,7 @@ export async function runAnalysis(
       binary_read_timeframe: isBinary ? (binaryReadTimeframe ?? data.timeframe) : undefined,
       binary_expiry_guide: isBinary ? (binaryTimerLabel ?? binaryExpiryLabel(data.timeframe)) : undefined,
       risk_profile_note:
-        "risk_profile modifies POSITION SIZING ONLY (Safe 0.5x, Balanced 1.0x, Aggressive 1.5x of baseline). Personal = risk_pct x multiplier; Prop Firm = min(risk_pct, 0.5) x multiplier (halved under throttle); Binary stake capped at 2%. It must NEVER influence gate scoring, confidence, hard-blocks, entry/SL/TP levels, or whether a trade is shown.",
+        "risk_profile modifies POSITION SIZING ONLY (Safe 0.5x, Balanced 1.0x, Custom 1.0x, Aggressive 1.5x of baseline). Prop Firm accounts respect the user's configured risk % bounded by remaining daily & overall drawdown allowance; Binary stake capped at 2%. Never let risk_profile influence gate scoring, confidence, hard-blocks, entry/SL/TP levels, or trade bias.",
       current_time: new Date().toISOString(),
       /**
        * No economic-calendar provider is wired up yet, so this is intentionally
@@ -1440,6 +1527,16 @@ export async function runAnalysis(
       pair: normalizedPair || data.pair,
       userPositions: manualInputPositions,
       verifiedChartDetection: verifiedChartPos?.detection ?? null,
+      accountHedgingMode: profileContext.account_hedging_mode,
+      accountBalance: current_balance,
+      accountCurrency: account_currency,
+      configuredRiskPerTradePct: profileContext.effective_risk_pct ?? risk_per_trade_pct,
+      maxDailyDrawdownPct: prop_firm_rules?.max_daily_drawdown_pct ?? null,
+      maxOverallDrawdownPct: prop_firm_rules?.max_overall_drawdown_pct ?? null,
+      dailyDdRemainingPct: profileContext.prop_daily_dd_remaining_pct,
+      overallDdRemainingPct: profileContext.prop_overall_dd_remaining_pct,
+      accountLeverage: profileContext.account_leverage,
+      profitToAccountRate: resolvedFxQuote?.rate ?? null,
     });
     if (openPosContract.enforcedOpenPositionWait && !safetyReason) {
       safetyReason =
@@ -2015,16 +2112,44 @@ export async function runAnalysis(
     }
 
     const aggressiveCapped = !!(parsed as any).__risk_cap_flag;
-    const isPendingForLot = typeof parsed.entry !== "number" && typeof parsed.pending_entry === "number";
+    const isPendingForLot =
+      Boolean(parsed.pending_order_type) && typeof parsed.pending_entry === "number";
     const lotEntry = isPendingForLot ? (parsed.pending_entry as number) : (parsed.entry as number | null);
-    const lotSl =
-      typeof parsed.stop_loss === "number"
-        ? parsed.stop_loss
-        : (parsed.pending_stop_loss as number | null);
-    const dirStr = String(parsed.trade_bias ?? (parsed as any).direction ?? "").toUpperCase();
+    const lotSl = isPendingForLot
+      ? ((parsed.pending_stop_loss as number | null) ?? (parsed.stop_loss as number | null))
+      : ((parsed.stop_loss as number | null) ?? (parsed.pending_stop_loss as number | null));
+    const dirStr = String(
+      parsed.pending_order_type ?? parsed.trade_bias ?? (parsed as any).direction ?? "",
+    ).toUpperCase();
     const isSellForLot =
+      dirStr.includes("SELL") ||
       dirStr.startsWith("S") ||
       (typeof lotEntry === "number" && typeof lotSl === "number" && lotSl > lotEntry);
+
+    // Self-derived conversion if pair itself gives rate (e.g. EURUSD on EUR account -> 1 / entry)
+    const selfRate =
+      lotEntry != null && sizingSpec.profitCurrency && sizingSpec.baseCurrency === account_currency
+        ? resolveSelfDerivedProfitToAccountRate({
+            profitCurrency: sizingSpec.profitCurrency,
+            baseCurrency: sizingSpec.baseCurrency,
+            quoteCurrency: sizingSpec.quoteCurrency,
+            accountCurrency: account_currency,
+            referencePrice: lotEntry,
+          })
+        : null;
+    const fxMetaForLot = resolvedFxQuote
+      ? resolvedFxQuote
+      : selfRate && sizingSpec.profitCurrency
+        ? {
+            from: sizingSpec.profitCurrency,
+            to: account_currency,
+            rate: selfRate.rate,
+            provider: selfRate.source,
+            rateTimestampIso: promptNow.toISOString(),
+            fresh: true,
+          }
+        : null;
+
     const lotResolution = resolveLotSizingForScan({
       isBinary,
       isManagement,
@@ -2034,6 +2159,8 @@ export async function runAnalysis(
       market: data.market,
       balance: current_balance,
       riskPct: risk_per_trade_pct,
+      effectiveRiskPctOverride: profileContext.effective_risk_pct,
+      maxAllowedRiskPct: profileContext.prop_max_allowed_risk_pct,
       riskProfileApplied: riskProfile.applied,
       isPropFirm: account_type === "prop_firm",
       throttleActive,
@@ -2044,15 +2171,60 @@ export async function runAnalysis(
       entryZoneLow: isPendingForLot ? null : (numOrUndef((parsed as any).entry_zone_low) ?? null),
       entryZoneHigh: isPendingForLot ? null : (numOrUndef((parsed as any).entry_zone_high) ?? null),
       isPending: isPendingForLot,
+      fxQuote: fxMetaForLot,
+      fxRateStale: resolvedFxStale,
+      accountLeverage: profileContext.account_leverage,
     });
-    const suggested_lot_size = lotResolution.suggested_lot_size;
-    if (lotResolution.suggested_lot_below_min) (parsed as any).suggested_lot_below_min = true;
+    const serverAckSpec = buildRiskAcknowledgementSpec({
+      accountType: account_type,
+      riskPerTradePct: risk_per_trade_pct,
+      riskProfile: riskProfile.applied,
+    });
+    const callerConfirmedElevated = Boolean((data as any).confirm_higher_risk);
+    const serverWithholdsElevatedLot =
+      !isBinary &&
+      !isManagement &&
+      lot_sizing_mode === "automatic" &&
+      !isNonActionableScanResult(parsed) &&
+      !safetyDowngraded &&
+      !callerConfirmedElevated &&
+      (serverAckSpec.required ||
+        (profileContext.effective_risk_pct != null &&
+          profileContext.effective_risk_pct > risk_per_trade_pct + 1e-8));
+
+    const suggested_lot_size = serverWithholdsElevatedLot
+      ? undefined
+      : lotResolution.suggested_lot_size;
+    if (!serverWithholdsElevatedLot && lotResolution.suggested_lot_below_min) {
+      (parsed as any).suggested_lot_below_min = true;
+    }
 
     parsed.suggested_lot_size = suggested_lot_size;
     parsed.user_lot_size = data.user_lot_size;
     parsed.lot_sizing_mode = lot_sizing_mode;
-    parsed.elevated_risk_confirmed = Boolean((data as any).confirm_higher_risk);
+    parsed.elevated_risk_confirmed = callerConfirmedElevated;
     delete (parsed as any).__risk_cap_flag;
+
+    const effectiveLotNote = serverWithholdsElevatedLot
+      ? `Automatic lot sizing withheld until elevated risk (${Number((profileContext.effective_risk_pct ?? 0).toFixed(2))}%) is explicitly confirmed.`
+      : lotResolution.lot_sizing_note;
+
+    const lotTp = isPendingForLot
+      ? ((parsed.pending_take_profit as number | null) ?? (parsed.take_profit as number | null))
+      : ((parsed.take_profit as number | null) ?? (parsed.tp2 as number | null));
+    const lotRr =
+      typeof lotEntry === "number" &&
+      typeof lotSl === "number" &&
+      typeof lotTp === "number" &&
+      Math.abs(lotEntry - lotSl) > 0
+        ? Math.abs(lotTp - lotEntry) / Math.abs(lotEntry - lotSl)
+        : null;
+    const actualPlannedCashReward =
+      !serverWithholdsElevatedLot &&
+      typeof lotResolution.actual_planned_cash_risk === "number" &&
+      lotRr != null
+        ? Math.round(lotResolution.actual_planned_cash_risk * lotRr * 100) / 100
+        : null;
 
     reconcilePostNormalizationScanResult(parsed, {
       isBinary,
@@ -2060,9 +2232,31 @@ export async function runAnalysis(
       safetyDowngraded,
       profile: profileContext,
       suggestedLotSize: suggested_lot_size,
-      suggestedLotBelowMin: lotResolution.suggested_lot_below_min,
-      lotSizingNote: lotResolution.lot_sizing_note,
-      actualPlannedCashRisk: lotResolution.actual_planned_cash_risk,
+      suggestedLotBelowMin: serverWithholdsElevatedLot ? false : lotResolution.suggested_lot_below_min,
+      lotSizingNote: effectiveLotNote,
+      actualPlannedCashRisk: serverWithholdsElevatedLot ? null : lotResolution.actual_planned_cash_risk,
+      actualPlannedCashReward,
+      elevatedRiskWithheld: serverWithholdsElevatedLot,
+      minLotCashRisk: lotResolution.min_lot_cash_risk,
+      minLotRiskPct: lotResolution.min_lot_risk_pct,
+      fxConversion:
+        fxMetaForLot && fxMetaForLot.from !== account_currency
+          ? {
+              from: fxMetaForLot.from,
+              to: account_currency,
+              profitCurrency: fxMetaForLot.from,
+              accountCurrency: account_currency,
+              rate: fxMetaForLot.rate,
+              provider: fxMetaForLot.provider,
+              source: fxMetaForLot.provider,
+              rate_timestamp_iso: fxMetaForLot.rateTimestampIso,
+              fetchedAt: fxMetaForLot.rateTimestampIso,
+              stale: !fxMetaForLot.fresh,
+            }
+          : null,
+      fxStatusMessage: resolvedFxStatusMsg,
+      brokerSpecStatus: lotResolution.broker_spec_status,
+      marginAssessment: lotResolution.margin_assessment,
       closedLossesToday,
       throttleActive,
       dailyRealizedLossStatus: dailyLossSummary.status,

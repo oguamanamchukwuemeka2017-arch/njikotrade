@@ -24,6 +24,11 @@ import {
 } from "@/lib/onboarding";
 import { trackOnce } from "@/lib/track";
 import { cn } from "@/lib/utils";
+import {
+  SUPPORTED_ACCOUNT_CURRENCIES,
+  currencyPrefix,
+  normalizeAccountCurrency,
+} from "@/lib/currency-support";
 
 function defaultTimezoneGuess(): string {
   try {
@@ -63,9 +68,24 @@ export function GuidedFirstScanCard({
   const [openSection, setOpenSection] = useState<"profile" | "guide" | null>(
     autoExpand ? "guide" : null,
   );
-  const [accountType, setAccountType] = useState<"personal" | "prop_firm" | "binary">("personal");
-  const [riskPct, setRiskPct] = useState<string>("1");
-  const [tz, setTz] = useState<string>("WAT");
+  const [accountType, setAccountType] = useState<"personal" | "prop_firm" | "binary">(() =>
+    profile?.account_type === "prop_firm"
+      ? "prop_firm"
+      : profile?.account_type === "binary"
+        ? "binary"
+        : "personal",
+  );
+  const [accountCurrency, setAccountCurrency] = useState<string>(() =>
+    normalizeAccountCurrency((profile as any)?.account_currency),
+  );
+  const [balanceInput, setBalanceInput] = useState<string>(() => {
+    const bal = profile?.current_balance ?? profile?.account_size;
+    return bal != null && Number.isFinite(Number(bal)) ? String(bal) : "";
+  });
+  const [riskPct, setRiskPct] = useState<string>(() =>
+    profile?.risk_per_trade_pct != null ? String(profile.risk_per_trade_pct) : "1",
+  );
+  const [tz, setTz] = useState<string>(() => profile?.timezone || "WAT");
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSaved, setProfileSaved] = useState(false);
   const [profileErr, setProfileErr] = useState<string | null>(null);
@@ -79,6 +99,9 @@ export function GuidedFirstScanCard({
           ? "binary"
           : "personal",
     );
+    setAccountCurrency(normalizeAccountCurrency((profile as any).account_currency));
+    const bal = profile.current_balance ?? profile.account_size;
+    setBalanceInput(bal != null && Number.isFinite(Number(bal)) ? String(bal) : "");
     setRiskPct(
       profile.risk_per_trade_pct != null ? String(profile.risk_per_trade_pct) : "1",
     );
@@ -139,11 +162,24 @@ export function GuidedFirstScanCard({
       setProfileErr("Risk / trade % must be between 0.1% and 10%.");
       return;
     }
+    const parsedBalance = balanceInput.trim() ? Number(balanceInput) : null;
+    if (parsedBalance !== null && (!Number.isFinite(parsedBalance) || parsedBalance <= 0)) {
+      setProfileErr("Account balance must be a positive amount.");
+      return;
+    }
+    const normalizedCcy = normalizeAccountCurrency(accountCurrency);
     setSavingProfile(true);
     const { error } = await supabase
       .from("profiles")
       .update({
         account_type: accountType,
+        account_currency: normalizedCcy,
+        ...(parsedBalance !== null
+          ? {
+              current_balance: parsedBalance,
+              ...(profile?.account_size == null ? { account_size: parsedBalance } : {}),
+            }
+          : {}),
         risk_per_trade_pct: parsedRisk,
         timezone: tz || "WAT",
       } as any)
@@ -220,7 +256,7 @@ export function GuidedFirstScanCard({
           >
             <span className="flex items-center gap-2">
               <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
-              1. Essential trading setup (optional · {accountType === "prop_firm" ? "Prop firm" : accountType === "binary" ? "Binary" : "Personal"}, {riskPct || "1"}% risk)
+              1. Essential trading setup (optional · {accountType === "prop_firm" ? "Prop firm" : accountType === "binary" ? "Binary" : "Personal"} · {accountCurrency}, {riskPct || "1"}% risk)
             </span>
             <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
               {profileSaved && <CheckCircle2 className="h-3.5 w-3.5 text-success" />}
@@ -247,6 +283,37 @@ export function GuidedFirstScanCard({
                 ))}
               </div>
               <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Account currency
+                  </label>
+                  <select
+                    value={accountCurrency}
+                    onChange={(e) => setAccountCurrency(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-border/60 bg-card px-2.5 py-1.5 text-xs outline-none focus:border-primary"
+                  >
+                    {SUPPORTED_ACCOUNT_CURRENCIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Balance ({currencyPrefix(accountCurrency).trim()})
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="any"
+                    inputMode="decimal"
+                    placeholder="10000"
+                    value={balanceInput}
+                    onChange={(e) => setBalanceInput(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-border/60 bg-card px-2.5 py-1.5 text-xs outline-none focus:border-primary"
+                  />
+                </div>
                 <div>
                   <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                     Risk / trade % (0.1–10)

@@ -329,6 +329,23 @@ export function buildSavedScanResultFromTradeRow(trade: Record<string, any>): Re
     request_context: audit.request_context ?? sources.request_context ?? undefined,
     open_position_detected: Boolean(audit.open_position_detected ?? sources.open_position_detected),
     additional_entry_context: sources.additional_entry_context ?? undefined,
+    suggested_lot_size:
+      typeof sources.suggested_lot_size === "number" ? sources.suggested_lot_size : undefined,
+    suggested_lot_below_min: Boolean(sources.suggested_lot_below_min),
+    lot_sizing_note: typeof sources.lot_sizing_note === "string" ? sources.lot_sizing_note : null,
+    lot_sizing_mode: typeof sources.lot_sizing_mode === "string" ? sources.lot_sizing_mode : undefined,
+    risk_breakdown:
+      sources.risk_breakdown && typeof sources.risk_breakdown === "object"
+        ? sources.risk_breakdown
+        : undefined,
+    risk_profile_applied:
+      typeof sources.risk_profile_applied === "string" ? sources.risk_profile_applied : undefined,
+    risk_profile_note:
+      typeof sources.risk_profile_note === "string" ? sources.risk_profile_note : undefined,
+    account_automation:
+      sources.account_automation && typeof sources.account_automation === "object"
+        ? sources.account_automation
+        : undefined,
     charged_credits:
       typeof sources.charged_credits === "number" ? sources.charged_credits : undefined,
     refunded_credits:

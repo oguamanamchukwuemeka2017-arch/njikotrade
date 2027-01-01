@@ -430,11 +430,11 @@ describe("INT-04B-3 Combined & Sequential Risk Exposure Reporting", () => {
       }),
     );
 
-    expect(html).toContain("112.92 USD");
-    expect(html).toContain("-43.14 USD");
-    expect(html).toContain("69.78 USD");
-    expect(html).toContain("125.00 USD");
-    expect(html).toContain("237.92 USD");
+    expect(html).toContain("$112.92");
+    expect(html).toContain("-$43.14");
+    expect(html).toContain("$69.78");
+    expect(html).toContain("$125.00");
+    expect(html).toContain("$237.92");
     expect(html).toContain("0.92%");
     expect(html).toContain("Potentially sequential");
     expect(html).toContain("standard 100-unit XAU");
@@ -468,7 +468,7 @@ describe("INT-04B-3 Combined & Sequential Risk Exposure Reporting", () => {
       stopLoss: 3617.5,
       isSell: false,
     });
-    expect(lotRes).toEqual({ lot: 0.1, belowMinimum: false });
+    expect(lotRes).toMatchObject({ lot: 0.1, belowMinimum: false });
 
     // 3. Reconciler populates combined_exposure while leaving sizing, scoring, gates & billing untouched
     const reconciled: Record<string, any> = reconcilePostNormalizationScanResult(

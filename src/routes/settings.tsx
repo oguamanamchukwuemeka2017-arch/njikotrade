@@ -20,9 +20,9 @@ import { ShareReferralButton } from "@/components/ShareReferralButton";
 import { CommunitySection } from "@/components/CommunityLinks";
 import { referralLinkFor, REFERRED_REWARD, REFERRER_REWARD } from "@/lib/referral";
 import { RISK_PROFILES, type RiskProfile } from "@/lib/scan-shared";
+import { SUPPORTED_ACCOUNT_CURRENCIES, currencyPrefix } from "@/lib/currency-support";
 import {
   buildRiskAcknowledgementSpec,
-  computeEffectiveRiskPct,
   hasMatchingRiskAcknowledgement,
   loadRiskAcknowledgement,
   saveRiskAcknowledgement,
@@ -861,6 +861,8 @@ function TradingProfileSection() {
   const [currentBalance, setCurrentBalance] = useState<string>("");
   const [lotMode, setLotMode] = useState<"manual" | "automatic">("manual");
   const [accountCurrency, setAccountCurrency] = useState("USD");
+  const [hedgingMode, setHedgingMode] = useState<"hedging" | "netting">("hedging");
+  const [leverage, setLeverage] = useState<string>("");
   const [risk, setRisk] = useState<string>("");
   const [riskProfile, setRiskProfile] = useState<RiskProfile>("Balanced");
   const [tz, setTz] = useState<string>("WAT");
@@ -895,6 +897,8 @@ function TradingProfileSection() {
     setCurrentBalance(profile.current_balance != null ? String(profile.current_balance) : "");
     setLotMode(profile.lot_sizing_mode === "automatic" ? "automatic" : "manual");
     setAccountCurrency((p.account_currency as string) || "USD");
+    setHedgingMode(p.account_hedging_mode === "netting" ? "netting" : "hedging");
+    setLeverage(p.account_leverage != null ? String(p.account_leverage) : "");
     setRisk(profile.risk_per_trade_pct != null ? String(profile.risk_per_trade_pct) : "");
     setRiskProfile(
       (RISK_PROFILES as readonly string[]).includes(p.risk_profile)
@@ -932,6 +936,12 @@ function TradingProfileSection() {
       setSaving(false);
       return;
     }
+    const parsedLeverage = leverage.trim() ? Number(leverage) : null;
+    if (parsedLeverage !== null && (!Number.isFinite(parsedLeverage) || parsedLeverage < 1 || parsedLeverage > 2000)) {
+      setErr("Account leverage must be between 1 and 2000.");
+      setSaving(false);
+      return;
+    }
     const { error } = await supabase
       .from("profiles")
       .update({
@@ -952,6 +962,8 @@ function TradingProfileSection() {
         current_balance: currentBalance ? Number(currentBalance) : null,
         lot_sizing_mode: lotMode,
         account_currency: accountCurrency,
+        account_hedging_mode: hedgingMode,
+        account_leverage: parsedLeverage != null ? Math.round(parsedLeverage) : null,
         risk_per_trade_pct: risk ? Number(risk) : null,
         risk_profile: riskProfile,
         timezone: tz || null,
@@ -1032,7 +1044,7 @@ function TradingProfileSection() {
           <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
             Risk profile
           </label>
-          <div className="mt-2 grid grid-cols-3 gap-2">
+          <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
             {RISK_PROFILES.map((r) => (
               <button
                 key={r}
@@ -1049,9 +1061,10 @@ function TradingProfileSection() {
             ))}
           </div>
           <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-            Position sizing only — Safe (0.5x), Balanced (1x), or Aggressive (1.5x) scales your
-            baseline risk (Risk / trade % on Personal; capped at 0.5% baseline on Prop firm; halved
-            under drawdown/loss throttle). Never changes grade, confidence, or levels.
+            Position sizing only — Safe (0.5x), Balanced (1x), Custom (1x exact configured %), or
+            Aggressive (1.5x) scales your configured Risk / trade % (bounded on Prop firm accounts
+            by your daily and overall drawdown limits minus active exposure; halved once under
+            drawdown/loss throttle). Never changes grade, confidence, or levels.
           </p>
           {(() => {
             if (riskAckSpec.required && riskAckSpec.effectiveRiskPct != null) {
@@ -1067,11 +1080,22 @@ function TradingProfileSection() {
                     className="mt-0.5 shrink-0 accent-primary"
                   />
                   <span>
-                    Aggressive (1.5x) scales effective risk to{" "}
-                    <strong>{Number(riskAckSpec.effectiveRiskPct.toFixed(2))}%</strong> per trade,
-                    above your configured <strong>{riskAckSpec.riskPerTradePct}%</strong> Risk /
-                    trade baseline. I acknowledge this elevated exposure and want it applied to
-                    future automatic sizing (remembered until your risk settings change).
+                    {riskAckSpec.reason === "aggressive_multiplier" ? (
+                      <>
+                        Aggressive (1.5x) scales effective risk to{" "}
+                        <strong>{Number(riskAckSpec.effectiveRiskPct.toFixed(2))}%</strong> per
+                        trade, above your configured{" "}
+                        <strong>{riskAckSpec.riskPerTradePct}%</strong> Risk / trade baseline.
+                      </>
+                    ) : (
+                      <>
+                        Your configured Risk / trade % is{" "}
+                        <strong>{Number(riskAckSpec.effectiveRiskPct.toFixed(2))}%</strong> per
+                        trade, above the 2.0% conservative Personal threshold.
+                      </>
+                    )}{" "}
+                    I acknowledge this elevated exposure and want it applied to future automatic
+                    sizing (remembered until your risk settings change).
                   </span>
                 </label>
               );
@@ -1134,17 +1158,29 @@ function TradingProfileSection() {
             </div>
 
             <div>
-              <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Profit target for current phase</label>
+              <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+                Profit target for current phase
+              </label>
               <div className="mt-1 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-                <input
-                  type="number"
-                  step="0.1"
-                  inputMode="decimal"
-                  value={targetValue}
-                  onChange={(e) => setTargetValue(e.target.value)}
-                  placeholder={targetUnit === "percent" ? "10" : "1000"}
-                  className="w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
-                />
+                <div className="relative">
+                  {targetUnit === "amount" && (
+                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-muted-foreground">
+                      {currencyPrefix(accountCurrency)}
+                    </span>
+                  )}
+                  <input
+                    type="number"
+                    step="0.1"
+                    inputMode="decimal"
+                    value={targetValue}
+                    onChange={(e) => setTargetValue(e.target.value)}
+                    placeholder={targetUnit === "percent" ? "10" : "1000"}
+                    className={cn(
+                      "w-full rounded-xl border border-border/60 bg-background py-2 pr-3 text-sm outline-none focus:border-primary",
+                      targetUnit === "amount" ? "pl-8" : "px-3",
+                    )}
+                  />
+                </div>
                 <div className="flex overflow-hidden rounded-xl border border-border/60">
                   {(["percent", "amount"] as const).map((u) => (
                     <button
@@ -1242,15 +1278,22 @@ function TradingProfileSection() {
 
         <div className="grid grid-cols-2 gap-2">
           <div>
-            <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Starting balance</label>
-            <input
-              type="number"
-              inputMode="decimal"
-              value={size}
-              onChange={(e) => setSize(e.target.value)}
-              placeholder="10000"
-              className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
-            />
+            <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+              Starting balance ({accountCurrency})
+            </label>
+            <div className="relative mt-1">
+              <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-muted-foreground">
+                {currencyPrefix(accountCurrency)}
+              </span>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={size}
+                onChange={(e) => setSize(e.target.value)}
+                placeholder="10000"
+                className="w-full rounded-xl border border-border/60 bg-background py-2 pl-8 pr-3 text-sm outline-none focus:border-primary"
+              />
+            </div>
           </div>
           <div>
             <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Risk / trade %</label>
@@ -1270,17 +1313,24 @@ function TradingProfileSection() {
         </div>
 
         <div>
-          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">Current account balance</label>
-          <input
-            type="number"
-            inputMode="decimal"
-            value={currentBalance}
-            onChange={(e) => setCurrentBalance(e.target.value)}
-            placeholder="10000"
-            className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
-          />
+          <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+            Current account balance ({accountCurrency})
+          </label>
+          <div className="relative mt-1">
+            <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-muted-foreground">
+              {currencyPrefix(accountCurrency)}
+            </span>
+            <input
+              type="number"
+              inputMode="decimal"
+              value={currentBalance}
+              onChange={(e) => setCurrentBalance(e.target.value)}
+              placeholder="10000"
+              className="w-full rounded-xl border border-border/60 bg-background py-2 pl-8 pr-3 text-sm outline-none focus:border-primary"
+            />
+          </div>
           <div className="mt-1 text-[11px] text-muted-foreground">
-            Update this as your balance changes — used for live risk calculations.
+            Update this as your balance changes — used for live risk calculations in {accountCurrency}.
           </div>
         </div>
 
@@ -1316,15 +1366,63 @@ function TradingProfileSection() {
             onChange={(e) => setAccountCurrency(e.target.value)}
             className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
           >
-            {["USD", "EUR", "GBP", "NGN", "ZAR", "CAD", "AUD", "NZD", "CHF", "JPY"].map((c) => (
+            {SUPPORTED_ACCOUNT_CURRENCIES.map((c) => (
               <option key={c} value={c}>
                 {c}
               </option>
             ))}
           </select>
           <div className="mt-1 text-[11px] text-muted-foreground">
-            The currency your broker account is denominated in — floating P&amp;L is reported in
-            this, not assumed to be dollars.
+            The currency your broker account is denominated in — balances, lot sizing, and floating
+            P&amp;L use {accountCurrency}, not assumed to be USD.
+          </div>
+          {((profile as any)?.account_currency || "USD") !== accountCurrency && (
+            <div className="mt-1.5 rounded-lg border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11px] text-warning">
+              Currency changed from <strong>{(profile as any)?.account_currency || "USD"}</strong> to{" "}
+              <strong>{accountCurrency}</strong>. Historical logged balances stay in their original
+              saved amounts — update Starting and Current balance above if converting.
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+              Position accounting
+            </label>
+            <div className="mt-1 grid grid-cols-2 gap-1.5">
+              {(["hedging", "netting"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setHedgingMode(m)}
+                  className={cn(
+                    "rounded-xl border px-2 py-2 text-xs font-semibold capitalize",
+                    hedgingMode === m
+                      ? "border-primary bg-primary/10 text-primary"
+                      : "border-border/60 bg-background text-muted-foreground",
+                  )}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <label className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+              Broker leverage (optional)
+            </label>
+            <input
+              type="number"
+              min="1"
+              max="2000"
+              step="1"
+              inputMode="numeric"
+              value={leverage}
+              onChange={(e) => setLeverage(e.target.value)}
+              placeholder="100 (1:100)"
+              className="mt-1 w-full rounded-xl border border-border/60 bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+            />
           </div>
         </div>
 

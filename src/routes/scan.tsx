@@ -120,6 +120,7 @@ import {
   loadRiskAcknowledgement,
   saveRiskAcknowledgement,
 } from "@/lib/scan-profile-context";
+import { formatAccountMoney } from "@/lib/currency-support";
 import {
   computeCombinedExposureMetrics,
   isOpenPositionAdvisoryResult,
@@ -2155,7 +2156,6 @@ export function ScanResultView({
     | undefined;
   const executionStatus = String((data as any)?.execution_status ?? "");
   const additionalEntryContext =
-    (data as any)?.request_context === "additional_entry" &&
     (data as any)?.additional_entry_context &&
     typeof (data as any).additional_entry_context === "object"
       ? ((data as any).additional_entry_context as Record<string, any>)
@@ -2175,6 +2175,7 @@ export function ScanResultView({
     data?.entry_zone_low, data?.entry_zone_high, data?.tp1, data?.tp2, data?.tp3].some(hasResultValue);
   const hasPendingLevels = !!pendingType && [data?.pending_entry, data?.pending_stop_loss,
     data?.pending_take_profit, data?.pending_lot_size].some(hasResultValue);
+  const hasLiveLevels = !pendingType && hasLevels;
   const latestEntry = sample ? null : latestEntryLine({ bias: data.trade_bias, pending: !!pendingType,
     scannedAt, entry: data.entry, stop: data.stop_loss, tp2: data.tp2 ?? data.take_profit });
   const isSafetyHold = typeof data?.invalidation_reason === "string" && data.invalidation_reason.startsWith("Safety check:");
@@ -2301,7 +2302,7 @@ export function ScanResultView({
     });
   })();
   const resultRiskAckSpec =
-    riskBreakdown?.exceeds_configured_baseline
+    riskBreakdown?.requires_elevated_risk_ack || riskBreakdown?.exceeds_configured_baseline
       ? buildRiskAcknowledgementSpec({
           accountType: riskBreakdown?.account_type,
           riskPerTradePct: riskBreakdown?.configured_baseline_risk_pct,
@@ -2316,8 +2317,16 @@ export function ScanResultView({
           hasMatchingRiskAcknowledgement(loadRiskAcknowledgement(session?.user?.id), resultRiskAckSpec),
       ),
   );
+  const resolvedAutoLot = hasResultValue(data?.suggested_lot_size)
+    ? Number(data?.suggested_lot_size)
+    : hasPendingLevels && hasResultValue((data as any)?.pending_lot_size)
+      ? Number((data as any).pending_lot_size)
+      : hasResultValue(riskBreakdown?.suggested_lot_size)
+        ? Number(riskBreakdown?.suggested_lot_size)
+        : null;
   const requiresElevatedRiskConfirm = Boolean(
-    riskBreakdown?.exceeds_configured_baseline && !elevatedRiskConfirmed,
+    (riskBreakdown?.requires_elevated_risk_ack || riskBreakdown?.exceeds_configured_baseline) &&
+      !elevatedRiskConfirmed,
   );
   const isConditional = /CONDITIONAL/i.test(String(data?.trade_bias ?? ""));
   const marketLive = actionable && !pendingType;
@@ -2516,6 +2525,62 @@ export function ScanResultView({
         onUpgrade={onUpgrade}
       />
 
+      {executionStatus === "standard_entry_unverified_broker" && !openPosAdvisory && (
+        <div className="rounded-2xl border border-warning/40 bg-warning/10 p-3.5 text-xs">
+          <div className="flex items-center gap-2 font-bold uppercase tracking-wider text-warning">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            Broker exposure unverified (OCR unavailable)
+          </div>
+          <p className="mt-1 leading-relaxed text-muted-foreground">
+            Automatic position detection could not verify open trades from this screenshot. Review
+            any active broker positions or switch to &quot;I&apos;m already in a trade&quot; before
+            placing this setup.
+          </p>
+        </div>
+      )}
+
+      {!openPosAdvisory &&
+        executionStatus === "existing_position_with_new_setup" &&
+        detectedPositionsList.length > 0 && (
+          <div className="rounded-2xl border border-primary/40 bg-primary/5 p-3.5 text-xs space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold uppercase tracking-wider text-primary">
+                <Info className="h-4 w-4 shrink-0" />
+                {detectedPositionsList.length > 1
+                  ? `${detectedPositionsList.length} open positions visible alongside new setup`
+                  : "Existing open position visible alongside new setup"}
+              </div>
+              {onReviewInManagement && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onReviewInManagement(detectedPos ?? detectedPositionsList[0])}
+                >
+                  Review open trade
+                </Button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5 text-[11px]">
+              {detectedPositionsList.map((posItem, idx) => (
+                <span key={idx} className="rounded-full border border-border/60 bg-background px-2 py-0.5 font-medium">
+                  {String(posItem.direction ?? "Trade")}
+                  {posItem.lot_size != null ? ` ${posItem.lot_size} lots` : ""}
+                  {posItem.entry != null ? ` @ ${posItem.entry}` : ""}
+                  {posItem.sl != null ? ` · SL ${posItem.sl}` : ""}
+                  {posItem.floating_pnl != null
+                    ? ` · ${Number(posItem.floating_pnl) >= 0 ? "+" : ""}${posItem.floating_pnl} ${posItem.floating_pnl_currency ?? "USD"}`
+                    : ""}
+                </span>
+              ))}
+            </div>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              Manage your open position separately or inspect combined exposure below before placing
+              this setup.
+            </p>
+          </div>
+        )}
+
       {openPosAdvisory && (
         <div className="space-y-3">
           <div className="rounded-2xl border border-warning/50 bg-warning/10 p-4">
@@ -2712,7 +2777,7 @@ export function ScanResultView({
                   </dt>
                   <dd className="mt-0.5 font-semibold">
                     {combinedExposure.existing_nominal_risk != null && combinedExposure.risk_currency
-                      ? `${combinedExposure.existing_nominal_risk.toFixed(2)} ${combinedExposure.risk_currency}${combinedExposure.existing_nominal_risk_pct != null ? ` (${combinedExposure.existing_nominal_risk_pct}%)` : ""}`
+                      ? `${formatAccountMoney(combinedExposure.existing_nominal_risk, combinedExposure.risk_currency)}${combinedExposure.existing_nominal_risk_pct != null ? ` (${combinedExposure.existing_nominal_risk_pct}%)` : ""}`
                       : combinedExposure.positions.some((p) => !p.has_stop_loss)
                         ? "Unknown (SL missing)"
                         : "Unknown"}
@@ -2724,7 +2789,7 @@ export function ScanResultView({
                   </dt>
                   <dd className="mt-0.5 font-semibold">
                     {combinedExposure.existing_floating_pnl != null && combinedExposure.risk_currency
-                      ? `${combinedExposure.existing_floating_pnl >= 0 ? "+" : ""}${combinedExposure.existing_floating_pnl.toFixed(2)} ${combinedExposure.risk_currency}`
+                      ? `${combinedExposure.existing_floating_pnl >= 0 ? "+" : "-"}${formatAccountMoney(Math.abs(combinedExposure.existing_floating_pnl), combinedExposure.risk_currency)}`
                       : "Unavailable"}
                   </dd>
                 </div>
@@ -2734,7 +2799,7 @@ export function ScanResultView({
                   </dt>
                   <dd className="mt-0.5 font-semibold">
                     {combinedExposure.remaining_adverse_risk != null && combinedExposure.risk_currency
-                      ? `${combinedExposure.remaining_adverse_risk.toFixed(2)} ${combinedExposure.risk_currency}`
+                      ? formatAccountMoney(combinedExposure.remaining_adverse_risk, combinedExposure.risk_currency)
                       : "Unknown"}
                   </dd>
                 </div>
@@ -2744,7 +2809,7 @@ export function ScanResultView({
                   </dt>
                   <dd className="mt-0.5 font-semibold">
                     {combinedExposure.additional_planned_risk != null && combinedExposure.risk_currency
-                      ? `${combinedExposure.additional_planned_risk.toFixed(2)} ${combinedExposure.risk_currency}${combinedExposure.additional_planned_risk_pct != null ? ` (${combinedExposure.additional_planned_risk_pct}%)` : ""}`
+                      ? `${formatAccountMoney(combinedExposure.additional_planned_risk, combinedExposure.risk_currency)}${combinedExposure.additional_planned_risk_pct != null ? ` (${combinedExposure.additional_planned_risk_pct}%)` : ""}`
                       : "Unknown"}
                   </dd>
                 </div>
@@ -2754,11 +2819,33 @@ export function ScanResultView({
                   </dt>
                   <dd className="mt-0.5 font-semibold">
                     {combinedExposure.potential_cumulative_loss != null && combinedExposure.risk_currency
-                      ? `${combinedExposure.potential_cumulative_loss.toFixed(2)} ${combinedExposure.risk_currency}${combinedExposure.potential_cumulative_risk_pct != null && combinedExposure.account_balance != null ? ` (~${combinedExposure.potential_cumulative_risk_pct}% of ${combinedExposure.account_balance.toLocaleString("en-US")} ${combinedExposure.account_currency})` : ""}`
+                      ? `${formatAccountMoney(combinedExposure.potential_cumulative_loss, combinedExposure.risk_currency)}${combinedExposure.potential_cumulative_risk_pct != null && combinedExposure.account_balance != null ? ` (~${combinedExposure.potential_cumulative_risk_pct}% of ${formatAccountMoney(combinedExposure.account_balance, combinedExposure.account_currency ?? combinedExposure.risk_currency)})` : ""}`
                       : "Incomplete — existing stop risk or contract size is unverified"}
                   </dd>
                 </div>
               </dl>
+              {(combinedExposure.prop_daily_dd_remaining_pct != null ||
+                combinedExposure.prop_overall_dd_remaining_pct != null) && (
+                <div className="flex flex-wrap gap-2 text-[11px]">
+                  {combinedExposure.prop_daily_dd_remaining_pct != null && (
+                    <span className="rounded-lg border border-border/60 bg-background/70 px-2 py-1">
+                      Prop daily DD remaining:{" "}
+                      <strong>{combinedExposure.prop_daily_dd_remaining_pct.toFixed(2)}%</strong>
+                    </span>
+                  )}
+                  {combinedExposure.prop_overall_dd_remaining_pct != null && (
+                    <span className="rounded-lg border border-border/60 bg-background/70 px-2 py-1">
+                      Prop overall DD remaining:{" "}
+                      <strong>{combinedExposure.prop_overall_dd_remaining_pct.toFixed(2)}%</strong>
+                    </span>
+                  )}
+                </div>
+              )}
+              {combinedExposure.combined_risk_exceeds_prop_dd && (
+                <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] font-semibold text-destructive">
+                  Combined simultaneous exposure exceeds your remaining Prop Firm drawdown budget.
+                </div>
+              )}
               {combinedExposure.positions.length > 1 && (
                 <div className="space-y-1 text-[11px] text-muted-foreground">
                   <div className="font-semibold text-foreground">Open positions breakdown</div>
@@ -2767,11 +2854,26 @@ export function ScanResultView({
                       {pos.direction} {pos.lot_size ?? "?"} lots
                       {pos.entry != null ? ` @ ${pos.entry}` : ""} ·{" "}
                       {pos.has_stop_loss && pos.nominal_entry_risk != null && combinedExposure.risk_currency
-                        ? `Nominal ${pos.nominal_entry_risk.toFixed(2)} ${combinedExposure.risk_currency}${pos.remaining_adverse_risk != null ? `, Remaining ${pos.remaining_adverse_risk.toFixed(2)} ${combinedExposure.risk_currency}` : ""}`
+                        ? `Nominal ${formatAccountMoney(pos.nominal_entry_risk, combinedExposure.risk_currency)}${pos.remaining_adverse_risk != null ? `, Remaining ${formatAccountMoney(pos.remaining_adverse_risk, combinedExposure.risk_currency)}` : ""}`
                         : "Stop risk unknown"}
                     </div>
                   ))}
                 </div>
+              )}
+              {combinedExposure.hedging_netting_note && (
+                <p className="text-[11px] leading-relaxed text-foreground">
+                  {combinedExposure.hedging_netting_note}
+                </p>
+              )}
+              {combinedExposure.correlated_exposure_note && (
+                <p className="text-[11px] leading-relaxed text-warning">
+                  {combinedExposure.correlated_exposure_note}
+                </p>
+              )}
+              {combinedExposure.margin_note && (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {combinedExposure.margin_note}
+                </p>
               )}
               {combinedExposure.sequential_condition_note && (
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
@@ -2842,7 +2944,7 @@ export function ScanResultView({
           </div>
         )}
 
-      {hasLevels ? (
+      {hasLiveLevels ? (
         hasZone || tps.length > 1 ? (
           <div className="space-y-2">
             {(hasZone || hasResultValue(data?.entry)) && <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
@@ -2902,7 +3004,7 @@ export function ScanResultView({
         </div>
       ) : null}
 
-      {hasLevels && !hasZone && tps.length <= 1 && latestEntry && <p className="text-[11px] leading-relaxed text-muted-foreground">{latestEntry}</p>}
+      {hasLiveLevels && !hasZone && tps.length <= 1 && latestEntry && <p className="text-[11px] leading-relaxed text-muted-foreground">{latestEntry}</p>}
 
       {allowSetupExpiryCard && (
         <PendingValidUntilCard
@@ -2934,6 +3036,30 @@ export function ScanResultView({
             <CopyStat label="Stop loss" value={String((data as any).pending_stop_loss ?? "—")} />
             <CopyStat label="Take profit" value={String((data as any).pending_take_profit ?? "—")} />
           </div>
+          {tps.length > 1 && (
+            <div
+              className={cn(
+                "mt-2 grid gap-2",
+                tps.length === 3 ? "grid-cols-3" : tps.length === 2 ? "grid-cols-2" : "grid-cols-1",
+              )}
+            >
+              {tps.map((t) => (
+                <CopyStat key={t.k} label={`${t.k} · ${t.label}`} value={String(t.v)} />
+              ))}
+            </div>
+          )}
+          {(data as any).poi_zone_low != null && (data as any).poi_zone_high != null && (
+            <div className="mt-2 rounded-xl border border-border/60 bg-background/70 px-3 py-2 text-[11px] text-muted-foreground">
+              POI reference zone:{" "}
+              <strong className="text-foreground">
+                {(data as any).poi_zone_low} – {(data as any).poi_zone_high}
+              </strong>
+              {(data as any).poi_zone_midpoint != null
+                ? ` (midpoint ${(data as any).poi_zone_midpoint})`
+                : ""}{" "}
+              — order execution uses pending entry {(data as any).pending_entry}.
+            </div>
+          )}
           {stopDistanceInfo && (
             <div className="mt-2">
               <StatCard label="Stop distance" value={stopDistanceInfo.label} />
@@ -2989,7 +3115,7 @@ export function ScanResultView({
         </div>
       )}
 
-      {hasLevels && !(hasPendingLevels && pendingType) && stopDistanceInfo && (
+      {hasLiveLevels && !(hasPendingLevels && pendingType) && stopDistanceInfo && (
         <StatCard label="Stop distance" value={stopDistanceInfo.label} />
       )}
 
@@ -3042,21 +3168,36 @@ export function ScanResultView({
 
       {data?.lot_sizing_mode === "automatic" &&
       ((hasLevels || hasPendingLevels) &&
-        (hasResultValue(data?.suggested_lot_size) ||
+        (resolvedAutoLot != null ||
           Boolean((data as any)?.lot_sizing_note) ||
           Boolean((data as any)?.suggested_lot_below_min))) ? (
         <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
           <div className="text-[10px] font-bold uppercase tracking-widest text-primary">Suggested Lot Size (Automatic)</div>
-          {requiresElevatedRiskConfirm && typeof data?.suggested_lot_size === "number" ? (
+          {requiresElevatedRiskConfirm && resolvedAutoLot != null ? (
             <div className="mt-2 space-y-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs">
               <div className="font-semibold text-warning">
                 Confirmation required before displaying elevated lot size
               </div>
               <p className="leading-relaxed text-muted-foreground">
-                Aggressive (1.5x) scales effective risk to{" "}
-                <strong>{Number(Number(riskBreakdown?.effective_risk_pct ?? 0).toFixed(2))}%</strong>
-                , above your configured{" "}
-                <strong>{riskBreakdown?.configured_baseline_risk_pct ?? "—"}%</strong> baseline.
+                {resultRiskAckSpec?.reason === "aggressive_multiplier" ? (
+                  <>
+                    Aggressive (1.5x) scales effective risk to{" "}
+                    <strong>
+                      {Number(Number(riskBreakdown?.effective_risk_pct ?? 0).toFixed(2))}%
+                    </strong>
+                    , above your configured{" "}
+                    <strong>{riskBreakdown?.configured_baseline_risk_pct ?? "—"}%</strong>{" "}
+                    baseline.
+                  </>
+                ) : (
+                  <>
+                    Your configured Personal risk of{" "}
+                    <strong>
+                      {Number(Number(riskBreakdown?.effective_risk_pct ?? 0).toFixed(2))}%
+                    </strong>{" "}
+                    exceeds the 2.0% conservative threshold.
+                  </>
+                )}
               </p>
               <Button
                 type="button"
@@ -3075,42 +3216,207 @@ export function ScanResultView({
           ) : (
             <>
               <div className="mt-1 text-2xl font-black">
-                {typeof data?.suggested_lot_size === "number" && (hasLevels || hasPendingLevels) && hasResultValue(data.suggested_lot_size)
-                  ? data.suggested_lot_size.toFixed(2)
+                {resolvedAutoLot != null && (hasLevels || hasPendingLevels)
+                  ? resolvedAutoLot.toFixed(2)
                   : (data as any)?.suggested_lot_below_min
-                    ? "N/A (stop too wide for this account)"
+                    ? "0.01 min exceeds budget"
                     : (data as any)?.lot_sizing_note
-                      ? "Manual sizing required"
+                      ? "Withheld (see Risk Receipt)"
                       : "—"}
               </div>
               <div className="mt-1 text-[11px] text-muted-foreground">
                 {!(hasLevels || hasPendingLevels)
                   ? "Not applicable — no valid entry location."
-                  : typeof data?.suggested_lot_size === "number"
-                  ? "Based on your current balance and risk %. Confirm before entering any trade."
+                  : resolvedAutoLot != null
+                  ? "Floored down to 0.01 lot step so actual risk never exceeds your effective budget."
                   : (data as any)?.suggested_lot_below_min
-                    ? "Your risk amount is too small for this stop distance at the 0.01 minimum lot."
+                    ? "0.01 minimum lot risk exceeds your effective cash risk budget — do not size up silently."
                     : (data as any)?.lot_sizing_note
                       ? String((data as any).lot_sizing_note)
                       : "Not enough data (stop-loss distance missing) to compute a lot size."}
               </div>
               {riskBreakdown && (
-                <div className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
-                  <div>
-                    Configured baseline: {riskBreakdown.configured_baseline_risk_pct ?? "—"}% ·{" "}
-                    Multiplier: {riskBreakdown.risk_multiplier ?? 1}x ({riskBreakdown.selected_risk_profile ?? "Balanced"})
-                    {riskBreakdown.prop_firm_baseline_capped ? " · Prop baseline cap: 0.5%" : ""}
-                    {riskBreakdown.throttle_halved ? " · Throttle: 0.5x" : ""}
-                    {" · "}Effective: {riskBreakdown.effective_risk_pct != null ? `${Number(Number(riskBreakdown.effective_risk_pct).toFixed(2))}%` : "—"}
+                <div className="mt-3 rounded-xl border border-border/60 bg-background/80 p-3 text-[11px] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">
+                      Risk Receipt
+                    </span>
+                    <span className="rounded-full border border-border/60 bg-card px-2 py-0.5 text-[10px] font-semibold">
+                      {riskBreakdown.account_currency ?? "USD"} ·{" "}
+                      {riskBreakdown.account_type === "prop_firm" ? "Prop Firm" : "Personal"}
+                    </span>
                   </div>
-                  {riskBreakdown.actual_planned_cash_risk != null && (
+                  <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5">
                     <div>
-                      Actual planned cash risk after lot rounding:{" "}
-                      <span className="font-semibold text-foreground">
-                        {riskBreakdown.account_currency === "USD"
-                          ? `$${Number(riskBreakdown.actual_planned_cash_risk).toFixed(2)}`
-                          : `${Number(riskBreakdown.actual_planned_cash_risk).toFixed(2)} ${riskBreakdown.account_currency}`}
-                      </span>
+                      <dt className="text-[10px] text-muted-foreground">Current balance</dt>
+                      <dd className="font-semibold text-foreground">
+                        {riskBreakdown.current_balance != null
+                          ? formatAccountMoney(
+                              Number(riskBreakdown.current_balance),
+                              riskBreakdown.account_currency ?? "USD",
+                            )
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Requested risk</dt>
+                      <dd className="font-semibold text-foreground">
+                        {riskBreakdown.configured_baseline_risk_pct ?? "—"}%
+                        {riskBreakdown.requested_cash_risk != null
+                          ? ` (${formatAccountMoney(Number(riskBreakdown.requested_cash_risk), riskBreakdown.account_currency ?? "USD")})`
+                          : ""}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Risk mode</dt>
+                      <dd className="font-semibold text-foreground">
+                        {riskBreakdown.selected_risk_profile ?? "Balanced"} (
+                        {riskBreakdown.risk_multiplier ?? 1}x)
+                        {riskBreakdown.throttle_halved ? " · Throttle 0.5x" : ""}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Effective risk budget</dt>
+                      <dd className="font-semibold text-foreground">
+                        {riskBreakdown.effective_risk_pct != null
+                          ? `${Number(Number(riskBreakdown.effective_risk_pct).toFixed(2))}%`
+                          : "—"}
+                        {riskBreakdown.effective_cash_risk != null
+                          ? ` (${formatAccountMoney(Number(riskBreakdown.effective_cash_risk), riskBreakdown.account_currency ?? "USD")})`
+                          : ""}
+                      </dd>
+                    </div>
+                    {riskBreakdown.actual_planned_cash_risk != null && (
+                      <div>
+                        <dt className="text-[10px] text-muted-foreground">Actual risk at lot</dt>
+                        <dd className="font-semibold text-foreground">
+                          {formatAccountMoney(
+                            Number(riskBreakdown.actual_planned_cash_risk),
+                            riskBreakdown.account_currency ?? "USD",
+                          )}
+                        </dd>
+                      </div>
+                    )}
+                    {riskBreakdown.actual_planned_cash_reward != null && (
+                      <div>
+                        <dt className="text-[10px] text-muted-foreground">Planned reward at TP</dt>
+                        <dd className="font-semibold text-success">
+                          {formatAccountMoney(
+                            Number(riskBreakdown.actual_planned_cash_reward),
+                            riskBreakdown.account_currency ?? "USD",
+                          )}
+                        </dd>
+                      </div>
+                    )}
+                    {riskBreakdown.min_lot_cash_risk != null && (
+                      <div>
+                        <dt className="text-[10px] text-muted-foreground">0.01 min-lot risk</dt>
+                        <dd className="font-semibold text-foreground">
+                          {formatAccountMoney(
+                            Number(riskBreakdown.min_lot_cash_risk),
+                            riskBreakdown.account_currency ?? "USD",
+                          )}
+                          {riskBreakdown.min_lot_risk_pct != null
+                            ? ` (${Number(riskBreakdown.min_lot_risk_pct).toFixed(2)}%)`
+                            : ""}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                  {(riskBreakdown.prop_daily_dd_remaining_pct != null ||
+                    riskBreakdown.prop_overall_dd_remaining_pct != null) && (
+                    <div className="border-t border-border/50 pt-1.5 text-[11px] text-muted-foreground">
+                      Prop DD remaining: Daily{" "}
+                      <strong>
+                        {riskBreakdown.prop_daily_dd_remaining_pct != null
+                          ? `${Number(riskBreakdown.prop_daily_dd_remaining_pct).toFixed(2)}%`
+                          : "N/A"}
+                      </strong>{" "}
+                      · Overall{" "}
+                      <strong>
+                        {riskBreakdown.prop_overall_dd_remaining_pct != null
+                          ? `${Number(riskBreakdown.prop_overall_dd_remaining_pct).toFixed(2)}%`
+                          : "N/A"}
+                      </strong>
+                      {riskBreakdown.prop_drawdown_capped ? " (Capped by DD headroom)" : ""}
+                    </div>
+                  )}
+                  {Array.isArray(riskBreakdown.adjustment_reasons) &&
+                    riskBreakdown.adjustment_reasons.length > 0 && (
+                      <div className="border-t border-border/50 pt-1.5 space-y-0.5 text-[11px] text-warning">
+                        {riskBreakdown.adjustment_reasons.map((r: string, i: number) => (
+                          <div key={i}>• {r}</div>
+                        ))}
+                      </div>
+                    )}
+                  {riskBreakdown.fx_conversion && (
+                    <div className="border-t border-border/50 pt-1.5 text-[11px] text-muted-foreground">
+                      {(() => {
+                        const fxFrom =
+                          riskBreakdown.fx_conversion.profitCurrency ??
+                          riskBreakdown.fx_conversion.from ??
+                          "USD";
+                        const fxTo =
+                          riskBreakdown.fx_conversion.accountCurrency ??
+                          riskBreakdown.fx_conversion.to ??
+                          riskBreakdown.account_currency ??
+                          "USD";
+                        const fxSrc =
+                          riskBreakdown.fx_conversion.source ??
+                          riskBreakdown.fx_conversion.provider ??
+                          "verified-fx";
+                        const fxTs =
+                          riskBreakdown.fx_conversion.fetchedAt ??
+                          riskBreakdown.fx_conversion.rate_timestamp_iso;
+                        return (
+                          <>
+                            FX conversion:{" "}
+                            <strong>
+                              1 {fxFrom} = {Number(riskBreakdown.fx_conversion.rate).toFixed(4)}{" "}
+                              {fxTo}
+                            </strong>{" "}
+                            ({fxSrc}
+                            {fxTs ? ` · ${new Date(fxTs).toUTCString()}` : ""}
+                            {riskBreakdown.fx_conversion.stale ? " · STALE" : ""})
+                            {fxSrc === "open.er-api" && (
+                              <>
+                                {" "}
+                                ·{" "}
+                                <a
+                                  href="https://www.exchangerate-api.com"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="underline hover:text-foreground"
+                                >
+                                  Rates By Exchange Rate API
+                                </a>
+                              </>
+                            )}
+                          </>
+                        );
+                      })()}
+                    </div>
+                  )}
+                  {riskBreakdown.fx_status_message && (
+                    <div className="text-[11px] text-warning">
+                      {riskBreakdown.fx_status_message}
+                    </div>
+                  )}
+                  {riskBreakdown.broker_spec_status && (
+                    <div className="text-[11px] text-muted-foreground">
+                      Broker contract spec: {riskBreakdown.broker_spec_status}
+                    </div>
+                  )}
+                  {riskBreakdown.margin_assessment?.note && (
+                    <div
+                      className={cn(
+                        "text-[11px]",
+                        riskBreakdown.margin_assessment.sufficient === false
+                          ? "font-semibold text-warning"
+                          : "text-muted-foreground",
+                      )}
+                    >
+                      Margin: {riskBreakdown.margin_assessment.note}
                     </div>
                   )}
                 </div>
@@ -3157,6 +3463,11 @@ export function ScanResultView({
                   )}
                   <div className="min-w-0">
                     <div className="text-sm font-semibold capitalize">{k.replace(/_/g, " ")}</div>
+                    {k === "gate_3_trigger" && Boolean(pendingType) && !(v?.pass || (v as any)?.passed) && (
+                      <div className="mt-0.5 text-[11px] font-medium text-warning">
+                        Pending order awaiting price trigger — resting setup remains valid until entry is reached or expires.
+                      </div>
+                    )}
                     {v?.detail && (
                       <div className="mt-0.5 text-xs text-muted-foreground">
                         {sanitizeMisleadingStopFloorCopy(
@@ -3326,7 +3637,10 @@ export function ScanResultView({
 
       {/* Anything a custom master prompt returns that the polished blocks above
           don't already show. Renders nothing for standard v23 output. */}
-      <DynamicScanFields data={data} />
+      <DynamicScanFields
+        data={data}
+        skip={["poi_zone_low", "poi_zone_high", "poi_zone_midpoint"]}
+      />
 
       <WhatsAppChannelCard className="mt-4" />
     </div>
@@ -3513,7 +3827,7 @@ function BinaryResultView({
           {investPct.toFixed(1)}% of balance
           {stake != null && (
             <span className="ml-2 text-sm font-semibold text-muted-foreground">
-              ≈ {stake.toFixed(2)} {accountCurrency}
+              ≈ {formatAccountMoney(stake, accountCurrency)}
             </span>
           )}
         </div>
@@ -3628,7 +3942,10 @@ function BinaryResultView({
         </div>
       )}
 
-      <DynamicScanFields data={data} />
+      <DynamicScanFields
+        data={data}
+        skip={["poi_zone_low", "poi_zone_high", "poi_zone_midpoint"]}
+      />
     </div>
 
   );
@@ -3996,7 +4313,10 @@ export function ManagementResultView({
         <Lock className="mr-1 inline h-3 w-3" /> Management checks stay private — only new setups can
         be shared to the feed.
 
-      <DynamicScanFields data={data} />
+      <DynamicScanFields
+        data={data}
+        skip={["poi_zone_low", "poi_zone_high", "poi_zone_midpoint"]}
+      />
     </div>
 
     </div>

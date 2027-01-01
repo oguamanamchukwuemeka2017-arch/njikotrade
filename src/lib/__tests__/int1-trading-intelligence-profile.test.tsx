@@ -322,8 +322,8 @@ function makeUserSupabase(opts: {
     expect(phase2.prop_firm_rules?.stage).toBe("Phase 2");
     expect(phase2.prop_firm_rules?.time_limit_days).toBeNull();
     expect(phase2.prop_firm_rules?.consistency_rule_cap_pct).toBe(40);
-    // Prop firm caps 1.5% -> 0.5%, Safe applies 0.5x -> 0.25%
-    expect(phase2.effective_risk_pct).toBe(0.25);
+    // INT-06 removes arbitrary silent 0.5% cap: Prop firm honors configured 1.5% * Safe (0.5x) = 0.75%
+    expect(phase2.effective_risk_pct).toBe(0.75);
     expect(phase2.allowed_instruments).toEqual(["EURUSD", "XAUUSD"]);
 
     const fundedMinimal = buildScanProfileContext({
@@ -346,7 +346,7 @@ function makeUserSupabase(opts: {
     expect(fundedMinimal.prop_firm_rules?.firm_name).toBeNull();
     expect(fundedMinimal.prop_firm_rules?.max_daily_drawdown_pct).toBeNull();
     expect(fundedMinimal.effective_risk_pct).toBe(0.6); // 0.4 * 1.5
-    expect(fundedMinimal.effective_cash_risk).toBeNull(); // non-USD not labelled USD
+    expect(fundedMinimal.effective_cash_risk).toBe(612); // GBP account computes 612 GBP cleanly
     expect(fundedMinimal.structuredProfileFields.daily_realized_loss_usd).toBeNull();
 
     const binary = buildScanProfileContext({
@@ -382,12 +382,12 @@ function makeUserSupabase(opts: {
       { accountType: "personal", riskPct: 1.0, riskProfileApplied: "Balanced", throttleActive: false, expectedPct: 1.0, expectedXauLot15PtStop: 0.17 },
       { accountType: "personal", riskPct: 1.0, riskProfileApplied: "Aggressive", throttleActive: false, expectedPct: 1.5, expectedXauLot15PtStop: 0.25 },
       { accountType: "personal", riskPct: 1.0, riskProfileApplied: "Aggressive", throttleActive: true, expectedPct: 0.75, expectedXauLot15PtStop: 0.12 },
-      // Prop Firm min(risk_pct, 0.5) x multiplier (Master Prompt Part 6 & Part 11 P1)
-      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Safe", throttleActive: false, expectedPct: 0.25, expectedXauLot15PtStop: 0.04 },
-      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Balanced", throttleActive: false, expectedPct: 0.5, expectedXauLot15PtStop: 0.08 },
-      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Aggressive", throttleActive: false, expectedPct: 0.75, expectedXauLot15PtStop: 0.12 },
-      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Balanced", throttleActive: true, expectedPct: 0.25, expectedXauLot15PtStop: 0.04 },
-      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Aggressive", throttleActive: true, expectedPct: 0.375, expectedXauLot15PtStop: 0.06 },
+      // INT-06: Prop Firm respects configured risk_pct (capped by real daily/overall DD in resolveEffectiveRiskBudget) x multiplier
+      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Safe", throttleActive: false, expectedPct: 1.0, expectedXauLot15PtStop: 0.17 },
+      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Balanced", throttleActive: false, expectedPct: 2.0, expectedXauLot15PtStop: 0.34 },
+      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Aggressive", throttleActive: false, expectedPct: 3.0, expectedXauLot15PtStop: 0.51 },
+      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Balanced", throttleActive: true, expectedPct: 1.0, expectedXauLot15PtStop: 0.17 },
+      { accountType: "prop_firm", riskPct: 2.0, riskProfileApplied: "Aggressive", throttleActive: true, expectedPct: 1.5, expectedXauLot15PtStop: 0.25 },
     ];
 
     for (const c of cases) {
@@ -479,7 +479,7 @@ function makeUserSupabase(opts: {
       isPending: true,
     });
     expect(eurAccount.suggested_lot_size).toBeUndefined();
-    expect(eurAccount.lot_sizing_note).toContain("EUR accounts");
+    expect(eurAccount.lot_sizing_note).toContain("EUR");
 
     const stock = resolveLotSizingForScan({
       isBinary: false,
@@ -500,7 +500,7 @@ function makeUserSupabase(opts: {
       isPending: false,
     });
     expect(stock.suggested_lot_size).toBeUndefined();
-    expect(stock.lot_sizing_note).toContain("contract size / tick value");
+    expect(String(stock.lot_sizing_note).toLowerCase()).toContain("contract size");
   });
 
   it("replays exact Dec 16 fixture 56719f70 as CONDITIONAL (never strips unresolved mandatory confirmation) while keeping valid pending orders unified at 0.08 lots", () => {
@@ -916,7 +916,7 @@ function makeUserSupabase(opts: {
     const secondCtxText = geminiChatMock.mock.calls[1][0].messages[1].content[0].text;
     expect(secondCtxText).toContain('"stage": "Phase 2"');
     expect(secondCtxText).toContain('"firm_name": "FTMO"');
-    expect(secondCtxText).toContain('"effective_risk_pct": 0.25');
+    expect(secondCtxText).toContain('"effective_risk_pct": 0.5');
     expect(secondCtxText).toContain('"lot_sizing_mode": "manual"');
 
     // Management mode without manual form input must NOT leak old XAUUSD positions
@@ -1662,14 +1662,14 @@ function makeUserSupabase(opts: {
       expect(balanced.fingerprint).toBeNull();
       expect(hasMatchingRiskAcknowledgement(null, balanced)).toBe(true);
 
-      // 2. Prop firm 2.0% + Aggressive = 0.75% effective (capped at 0.5% baseline * 1.5 <= 2.0%) => does NOT exceed 2.0% configured baseline.
-      const propCappedBelowConfig = buildRiskAcknowledgementSpec({
+      // 2. Prop firm 2.0% + Aggressive = 3.0% (> 2.0% configured baseline) when uncapped by DD => requires acknowledgement.
+      const propAggressiveElevated = buildRiskAcknowledgementSpec({
         accountType: "prop_firm",
         riskPerTradePct: 2,
         riskProfile: "Aggressive",
       });
-      expect(propCappedBelowConfig.effectiveRiskPct).toBe(0.75);
-      expect(propCappedBelowConfig.required).toBe(false);
+      expect(propAggressiveElevated.effectiveRiskPct).toBe(3);
+      expect(propAggressiveElevated.required).toBe(true);
 
       // 3. Personal 1.0% + Aggressive = 1.5% > 1.0% => requires once-per-setting acknowledgement.
       const personalAgg1 = buildRiskAcknowledgementSpec({

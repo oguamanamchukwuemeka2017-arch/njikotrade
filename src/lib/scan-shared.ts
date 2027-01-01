@@ -460,53 +460,58 @@ export function isActionableBias(bias?: string | null) {
 /* Section 5B — Risk profile modes (sizing only)                       */
 /* ------------------------------------------------------------------ */
 
-export const RISK_PROFILES = ["Safe", "Balanced", "Aggressive"] as const;
+export const RISK_PROFILES = ["Safe", "Balanced", "Aggressive", "Custom"] as const;
 export type RiskProfile = (typeof RISK_PROFILES)[number];
 
-/** Multiplier applied on top of the baseline phase-based size. */
+/** Multiplier applied on top of the baseline configured risk %. */
 export const RISK_PROFILE_MULTIPLIER: Record<RiskProfile, number> = {
   Safe: 0.5,
   Balanced: 1,
   Aggressive: 1.5,
+  Custom: 1,
 };
 
 export const AGGRESSIVE_CAP_FLAG =
-  "Aggressive Mode capped by account risk limits — full 1.5x not applied.";
+  "Elevated risk mode limited by account drawdown safeguards.";
 
 export function normalizeRiskProfile(v?: string | null): RiskProfile {
   const s = String(v ?? "").trim().toLowerCase();
   if (s === "safe") return "Safe";
   if (s === "aggressive") return "Aggressive";
+  if (s === "custom") return "Custom";
   return "Balanced";
 }
 
 /**
- * Circuit breaker: 3+ consecutive losses today, or drawdown within 20% of the
- * configured max daily drawdown, forces Safe sizing for this scan only.
+ * Circuit breaker: 3+ consecutive losses today, or DAILY drawdown within 80% of
+ * configured max daily drawdown (never comparing overall drawdown against daily DD),
+ * downgrades to Safe sizing (0.5x) transparently for this scan.
  */
 export function resolveRiskProfile(args: {
   requested?: string | null;
   consecutiveLossesToday?: number | null;
+  /** Daily realized loss % today (preferred). Falls back to currentDrawdownPct only when dailyDrawdownPct is omitted. */
+  dailyDrawdownPct?: number | null;
   currentDrawdownPct?: number | null;
   maxDailyDrawdownPct?: number | null;
 }): { requested: RiskProfile; applied: RiskProfile; autoDowngraded: boolean; note: string | null } {
   const requested = normalizeRiskProfile(args.requested);
   const losses = Number(args.consecutiveLossesToday ?? 0);
-  const dd = Number(args.currentDrawdownPct ?? 0);
+  const dailyDd = Number(args.dailyDrawdownPct ?? args.currentDrawdownPct ?? 0);
   const maxDd = Number(args.maxDailyDrawdownPct ?? 0);
-  const nearDd = maxDd > 0 && dd >= maxDd * 0.8;
-  const trip = (Number.isFinite(losses) && losses >= 3) || nearDd;
+  const nearDailyDd = maxDd > 0 && Number.isFinite(dailyDd) && dailyDd >= maxDd * 0.8;
+  const trip = (Number.isFinite(losses) && losses >= 3) || nearDailyDd;
   if (!trip || requested === "Safe") {
     return { requested, applied: requested, autoDowngraded: false, note: null };
   }
   const reason =
     Number.isFinite(losses) && losses >= 3
       ? `${losses}+ consecutive losses today`
-      : "drawdown proximity";
+      : `daily drawdown (${dailyDd.toFixed(1)}%) approaching daily limit (${maxDd}%)`;
   return {
     requested,
     applied: "Safe",
     autoDowngraded: true,
-    note: `Auto-downgraded to Safe Mode — 3+ consecutive losses today (or drawdown proximity): ${reason}. Your manual setting was ${requested}; sizing reduced to protect your account. You can manually re-select Aggressive next scan, but consider a pause first.`,
+    note: `Protection downgrade to Safe (0.5x): ${reason}. Requested mode was ${requested}.`,
   };
 }

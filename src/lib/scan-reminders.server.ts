@@ -337,6 +337,14 @@ export function buildReminderSourceSnapshot(
         : null,
     execution_status: (parsed as any).execution_status ?? null,
     additional_entry_context: (parsed as any).additional_entry_context ?? null,
+    suggested_lot_size: (parsed as any).suggested_lot_size ?? null,
+    suggested_lot_below_min: Boolean((parsed as any).suggested_lot_below_min),
+    lot_sizing_note: (parsed as any).lot_sizing_note ?? null,
+    lot_sizing_mode: (parsed as any).lot_sizing_mode ?? null,
+    risk_breakdown: (parsed as any).risk_breakdown ?? null,
+    risk_profile_applied: (parsed as any).risk_profile_applied ?? null,
+    risk_profile_note: (parsed as any).risk_profile_note ?? null,
+    account_automation: (parsed as any).account_automation ?? null,
   };
 }
 

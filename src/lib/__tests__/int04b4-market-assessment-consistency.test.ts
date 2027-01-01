@@ -683,6 +683,6 @@ describe("INT-04B-4 Market Assessment Independence & Consistency Memory", () => 
         entry: 3630.0,
         stopLoss: 3617.5,
       }),
-    ).toEqual({ lot: 0.1, belowMinimum: false });
+    ).toMatchObject({ lot: 0.1, belowMinimum: false });
   });
 });

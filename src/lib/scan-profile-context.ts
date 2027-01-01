@@ -1,4 +1,10 @@
-import { computeLotSize, pointValuePerLot } from "@/lib/lot-size";
+import {
+  formatAccountMoney,
+  normalizeAccountCurrency,
+  resolveInstrumentCurrencySpec,
+  SUPPORTED_ACCOUNT_CURRENCIES,
+} from "@/lib/currency-support";
+import { computeLotSize, type LotFxRateMeta, type LotMarginAssessment } from "@/lib/lot-size";
 import {
   applyOpenPositionAwarenessContract,
   buildAdditionalEntryExposureContext,
@@ -46,9 +52,17 @@ export type BuiltProfileContext = {
   account_size: number;
   current_balance: number;
   account_currency: string;
+  account_hedging_mode?: "hedging" | "netting";
+  account_leverage?: number | null;
   risk_per_trade_pct: number;
+  requested_cash_risk?: number | null;
   effective_risk_pct: number | null;
   effective_cash_risk: number | null;
+  prop_daily_dd_remaining_pct?: number | null;
+  prop_overall_dd_remaining_pct?: number | null;
+  prop_max_allowed_risk_pct?: number | null;
+  prop_drawdown_capped?: boolean;
+  risk_adjustment_reasons?: string[];
   lot_sizing_mode: "automatic" | "manual";
   user_timezone: string;
   auto_post_enabled: boolean;
@@ -64,26 +78,183 @@ export function normalizeAccountType(raw?: unknown): SupportedAccountType {
   return "personal";
 }
 
+export type EffectiveRiskBudgetResult = {
+  requestedRiskPct: number | null;
+  multiplier: number;
+  effectiveRiskPct: number | null;
+  propMaxAllowedRiskPct: number | null;
+  propDailyRemainingPct: number | null;
+  propOverallRemainingPct: number | null;
+  propDrawdownCapped: boolean;
+  throttleApplied: boolean;
+  adjustmentReasons: string[];
+};
+
+export const MAX_AUTOMATIC_RISK_PCT = 10;
+
+const round4 = (n: number) => Math.round(n * 10000) / 10000;
+
 /**
- * Deterministic effective risk % matching `computeLotSize()` and Master Prompt v39.0:
- * Personal = risk_pct * multiplier; Prop Firm = min(risk_pct, 0.5) * multiplier;
- * halved when account throttle is active. Null for Binary (stake cap applies instead).
+ * Computes transparent effective risk % without arbitrary silent prop-firm caps
+ * or double-halving (`Safe 0.5x * throttle 0.5x`):
+ *  - Starts from requested `risk_per_trade_pct * RISK_PROFILE_MULTIPLIER` (Custom = 1.0x)
+ *  - Applies at most one 0.5x protection halving when loss/drawdown throttle is active
+ *    and the mode isn't already downgraded to `Safe (0.5x)`
+ *  - For Prop Firm accounts, enforces verified remaining daily & overall drawdown limits
+ *    (after subtracting today's realized loss %, open positions %, and pending exposure %)
+ */
+export function resolveEffectiveRiskBudget(args: {
+  accountType: SupportedAccountType;
+  isBinaryScan?: boolean;
+  riskPerTradePct: number;
+  riskProfileApplied: RiskProfile;
+  riskProfileAutoDowngraded?: boolean;
+  riskProfileNote?: string | null;
+  throttleActive: boolean;
+  throttleReason?: string | null;
+  maxDailyDrawdownPct?: number | null;
+  maxOverallDrawdownPct?: number | null;
+  dailyDrawdownUsedPct?: number | null;
+  currentOverallDrawdownPct?: number | null;
+  existingExposureRiskPct?: number | null;
+  pendingExposureRiskPct?: number | null;
+}): EffectiveRiskBudgetResult {
+  if (args.accountType === "binary" || args.isBinaryScan) {
+    return {
+      requestedRiskPct: null,
+      multiplier: 1,
+      effectiveRiskPct: null,
+      propMaxAllowedRiskPct: null,
+      propDailyRemainingPct: null,
+      propOverallRemainingPct: null,
+      propDrawdownCapped: false,
+      throttleApplied: false,
+      adjustmentReasons: [],
+    };
+  }
+  const rawPct = Number(args.riskPerTradePct);
+  if (!Number.isFinite(rawPct) || rawPct <= 0) {
+    return {
+      requestedRiskPct: null,
+      multiplier: 1,
+      effectiveRiskPct: null,
+      propMaxAllowedRiskPct: null,
+      propDailyRemainingPct: null,
+      propOverallRemainingPct: null,
+      propDrawdownCapped: false,
+      throttleApplied: false,
+      adjustmentReasons: [],
+    };
+  }
+
+  const mult = RISK_PROFILE_MULTIPLIER[args.riskProfileApplied] ?? 1;
+  let effective = rawPct * mult;
+  const adjustmentReasons: string[] = [];
+
+  if (args.riskProfileAutoDowngraded && args.riskProfileNote) {
+    adjustmentReasons.push(args.riskProfileNote);
+  } else if (mult !== 1) {
+    adjustmentReasons.push(`${args.riskProfileApplied} mode multiplier (${mult}x) applied`);
+  }
+
+  // Prevent stacked double-halving when Safe (0.5x) or auto-downgrade is already active
+  const alreadyHalvedBySafe = args.riskProfileApplied === "Safe" || Boolean(args.riskProfileAutoDowngraded);
+  let throttleApplied = false;
+  if (args.throttleActive && !alreadyHalvedBySafe) {
+    effective *= 0.5;
+    throttleApplied = true;
+    adjustmentReasons.push(
+      args.throttleReason
+        ? `Account protection throttle (0.5x): ${args.throttleReason}`
+        : "Account protection throttle (0.5x) applied",
+    );
+  }
+
+  // Enforce the approved 10% automatic sizing ceiling regardless of Aggressive multiplier
+  if (effective > MAX_AUTOMATIC_RISK_PCT + 1e-8) {
+    const beforeCeiling = round4(effective);
+    effective = MAX_AUTOMATIC_RISK_PCT;
+    adjustmentReasons.push(
+      `Capped from ${Number(beforeCeiling.toFixed(2))}% to ${MAX_AUTOMATIC_RISK_PCT}% maximum automatic sizing ceiling (${args.riskProfileApplied} ${mult}x cannot exceed 10%).`,
+    );
+  }
+
+  let propDailyRemainingPct: number | null = null;
+  let propOverallRemainingPct: number | null = null;
+  let propMaxAllowedRiskPct: number | null = null;
+  let propDrawdownCapped = false;
+
+  if (args.accountType === "prop_firm") {
+    const existingExp = Math.max(0, Number(args.existingExposureRiskPct ?? 0) || 0);
+    const pendingExp = Math.max(0, Number(args.pendingExposureRiskPct ?? 0) || 0);
+    const activeExp = existingExp + pendingExp;
+
+    if (
+      typeof args.maxDailyDrawdownPct === "number" &&
+      Number.isFinite(args.maxDailyDrawdownPct) &&
+      args.maxDailyDrawdownPct > 0
+    ) {
+      const usedDaily = Math.max(0, Number(args.dailyDrawdownUsedPct ?? 0) || 0);
+      propDailyRemainingPct = round4(Math.max(0, args.maxDailyDrawdownPct - usedDaily - activeExp));
+    }
+    if (
+      typeof args.maxOverallDrawdownPct === "number" &&
+      Number.isFinite(args.maxOverallDrawdownPct) &&
+      args.maxOverallDrawdownPct > 0
+    ) {
+      const usedOverall = Math.max(0, Number(args.currentOverallDrawdownPct ?? 0) || 0);
+      propOverallRemainingPct = round4(
+        Math.max(0, args.maxOverallDrawdownPct - usedOverall - activeExp),
+      );
+    }
+
+    const bounds = [propDailyRemainingPct, propOverallRemainingPct].filter(
+      (v): v is number => v != null && Number.isFinite(v),
+    );
+    if (bounds.length > 0) {
+      propMaxAllowedRiskPct = round4(Math.min(...bounds));
+      if (effective > propMaxAllowedRiskPct + 1e-8) {
+        const beforeStr = Number(round4(effective).toFixed(2));
+        effective = Math.max(0, propMaxAllowedRiskPct);
+        propDrawdownCapped = true;
+        adjustmentReasons.push(
+          `Reduced from ${beforeStr}% to ${Number(effective.toFixed(2))}% to stay within remaining Prop Firm drawdown allowance (${Number(propMaxAllowedRiskPct.toFixed(2))}% remaining${activeExp > 0 ? `, incl. ${activeExp.toFixed(2)}% existing/pending exposure` : ""}).`,
+        );
+      }
+    }
+  }
+
+  return {
+    requestedRiskPct: round4(rawPct),
+    multiplier: mult,
+    effectiveRiskPct: round4(effective),
+    propMaxAllowedRiskPct,
+    propDailyRemainingPct,
+    propOverallRemainingPct,
+    propDrawdownCapped,
+    throttleApplied,
+    adjustmentReasons,
+  };
+}
+
+/**
+ * Deterministic effective risk % wrapper used by helpers and tests.
  */
 export function computeEffectiveRiskPct(args: {
   accountType: SupportedAccountType;
   isBinaryScan?: boolean;
   riskPerTradePct: number;
   riskProfileApplied: RiskProfile;
+  riskProfileAutoDowngraded?: boolean;
   throttleActive: boolean;
+  maxDailyDrawdownPct?: number | null;
+  maxOverallDrawdownPct?: number | null;
+  dailyDrawdownUsedPct?: number | null;
+  currentOverallDrawdownPct?: number | null;
+  existingExposureRiskPct?: number | null;
+  pendingExposureRiskPct?: number | null;
 }): number | null {
-  if (args.accountType === "binary" || args.isBinaryScan) return null;
-  const rawPct = Number(args.riskPerTradePct);
-  if (!Number.isFinite(rawPct) || rawPct <= 0) return null;
-  const basePct = args.accountType === "prop_firm" ? Math.min(rawPct, 0.5) : rawPct;
-  const mult = RISK_PROFILE_MULTIPLIER[args.riskProfileApplied] ?? 1;
-  let effective = basePct * mult;
-  if (args.throttleActive) effective /= 2;
-  return Math.round(effective * 10000) / 10000;
+  return resolveEffectiveRiskBudget(args).effectiveRiskPct;
 }
 
 /**
@@ -98,7 +269,11 @@ export function buildScanProfileContext(args: {
   consecutiveLossesToday: number;
   closedLosses: number;
   currentDrawdownPct: number;
+  dailyDrawdownPct?: number | null;
+  existingExposureRiskPct?: number | null;
+  pendingExposureRiskPct?: number | null;
   throttleActive: boolean;
+  throttleReason?: string | null;
   dailyRealizedLoss: number | null;
   dailyRealizedLossStatus?: "verified_logged_closes" | "missing_realized_pnl" | "unverified_no_logged_closes";
 }): BuiltProfileContext {
@@ -128,10 +303,19 @@ export function buildScanProfileContext(args: {
 
   const lot_sizing_mode: "automatic" | "manual" =
     profile.lot_sizing_mode === "automatic" ? "automatic" : "manual";
-  const account_currency =
-    (typeof profile.account_currency === "string" && profile.account_currency.trim()
+  const rawCurrency =
+    typeof profile.account_currency === "string" && profile.account_currency.trim()
       ? profile.account_currency.trim().toUpperCase()
-      : "USD");
+      : "USD";
+  const account_currency = (SUPPORTED_ACCOUNT_CURRENCIES as readonly string[]).includes(rawCurrency)
+    ? rawCurrency
+    : normalizeAccountCurrency(rawCurrency);
+
+  const account_hedging_mode: "hedging" | "netting" =
+    profile.account_hedging_mode === "netting" ? "netting" : "hedging";
+  const rawLev = Number(profile.account_leverage);
+  const account_leverage =
+    Number.isFinite(rawLev) && rawLev >= 1 && rawLev <= 2000 ? Math.round(rawLev) : null;
 
   const rawRisk =
     profile.risk_per_trade_pct != null && Number.isFinite(Number(profile.risk_per_trade_pct))
@@ -209,28 +393,6 @@ export function buildScanProfileContext(args: {
         })()
       : null;
 
-  const riskProfile = resolveRiskProfile({
-    requested: args.requestedRiskProfile ?? (profile.risk_profile as string | undefined),
-    consecutiveLossesToday: args.consecutiveLossesToday,
-    currentDrawdownPct: args.currentDrawdownPct,
-    maxDailyDrawdownPct: prop_firm_rules?.max_daily_drawdown_pct ?? null,
-  });
-
-  const effective_risk_pct = computeEffectiveRiskPct({
-    accountType: account_type,
-    isBinaryScan: args.isBinaryScan,
-    riskPerTradePct: risk_per_trade_pct,
-    riskProfileApplied: riskProfile.applied,
-    throttleActive: args.throttleActive,
-  });
-
-  const effective_cash_risk =
-    account_currency === "USD" && effective_risk_pct != null && current_balance > 0
-      ? Math.round(((current_balance * effective_risk_pct) / 100) * 100) / 100
-      : null;
-
-  const isBinaryEffective = account_type === "binary" || Boolean(args.isBinaryScan);
-
   const lossStatus =
     args.dailyRealizedLossStatus ??
     (args.dailyRealizedLoss == null ? "unverified_no_logged_closes" : "verified_logged_closes");
@@ -239,6 +401,50 @@ export function buildScanProfileContext(args: {
     args.dailyRealizedLoss != null &&
     Number.isFinite(args.dailyRealizedLoss)
       ? args.dailyRealizedLoss
+      : null;
+
+  const derivedDailyDdPct =
+    args.dailyDrawdownPct != null && Number.isFinite(args.dailyDrawdownPct)
+      ? Math.max(0, args.dailyDrawdownPct)
+      : verifiedLossAmount != null && current_balance > 0
+        ? Math.max(0, (verifiedLossAmount / current_balance) * 100)
+        : 0;
+
+  const riskProfile = resolveRiskProfile({
+    requested: args.requestedRiskProfile ?? (profile.risk_profile as string | undefined),
+    consecutiveLossesToday: args.consecutiveLossesToday,
+    dailyDrawdownPct: derivedDailyDdPct,
+    currentDrawdownPct: args.currentDrawdownPct,
+    maxDailyDrawdownPct: prop_firm_rules?.max_daily_drawdown_pct ?? null,
+  });
+
+  const budget = resolveEffectiveRiskBudget({
+    accountType: account_type,
+    isBinaryScan: args.isBinaryScan,
+    riskPerTradePct: risk_per_trade_pct,
+    riskProfileApplied: riskProfile.applied,
+    riskProfileAutoDowngraded: riskProfile.autoDowngraded,
+    riskProfileNote: riskProfile.note,
+    throttleActive: args.throttleActive,
+    throttleReason: args.throttleReason,
+    maxDailyDrawdownPct: prop_firm_rules?.max_daily_drawdown_pct ?? null,
+    maxOverallDrawdownPct: prop_firm_rules?.max_overall_drawdown_pct ?? null,
+    dailyDrawdownUsedPct: derivedDailyDdPct,
+    currentOverallDrawdownPct: args.currentDrawdownPct,
+    existingExposureRiskPct: args.existingExposureRiskPct ?? 0,
+    pendingExposureRiskPct: args.pendingExposureRiskPct ?? 0,
+  });
+
+  const effective_risk_pct = budget.effectiveRiskPct;
+  const isBinaryEffective = account_type === "binary" || Boolean(args.isBinaryScan);
+
+  const requested_cash_risk =
+    !isBinaryEffective && current_balance > 0
+      ? Math.round(((current_balance * risk_per_trade_pct) / 100) * 100) / 100
+      : null;
+  const effective_cash_risk =
+    effective_risk_pct != null && current_balance > 0
+      ? Math.round(((current_balance * effective_risk_pct) / 100) * 100) / 100
       : null;
 
   const structuredProfileFields: Record<string, unknown> = {
@@ -253,8 +459,13 @@ export function buildScanProfileContext(args: {
     starting_balance: account_size,
     balance: current_balance,
     drawdown_pct: Math.round(Math.max(0, args.currentDrawdownPct) * 100) / 100,
+    daily_drawdown_pct: Math.round(derivedDailyDdPct * 100) / 100,
+    prop_daily_dd_remaining_pct: budget.propDailyRemainingPct,
+    prop_overall_dd_remaining_pct: budget.propOverallRemainingPct,
     trailing_loss_streak: args.closedLosses,
     account_type,
+    account_hedging_mode,
+    account_leverage,
     instrument_type,
     allowed_instruments: allowed_instruments && allowed_instruments.length > 0 ? allowed_instruments : null,
     prop_firm_stage,
@@ -266,6 +477,7 @@ export function buildScanProfileContext(args: {
     risk_per_trade_pct: String(risk_per_trade_pct),
     effective_risk_pct,
     effective_cash_risk,
+    effective_cash_risk_currency: effective_cash_risk != null ? account_currency : null,
     risk_profile: riskProfile.applied,
     risk_profile_requested: riskProfile.requested,
     consecutive_losses_today: args.consecutiveLossesToday,
@@ -280,9 +492,17 @@ export function buildScanProfileContext(args: {
     account_size,
     current_balance,
     account_currency,
+    account_hedging_mode,
+    account_leverage,
     risk_per_trade_pct,
+    requested_cash_risk,
     effective_risk_pct,
     effective_cash_risk,
+    prop_daily_dd_remaining_pct: budget.propDailyRemainingPct,
+    prop_overall_dd_remaining_pct: budget.propOverallRemainingPct,
+    prop_max_allowed_risk_pct: budget.propMaxAllowedRiskPct,
+    prop_drawdown_capped: budget.propDrawdownCapped,
+    risk_adjustment_reasons: budget.adjustmentReasons,
     lot_sizing_mode,
     user_timezone,
     auto_post_enabled,
@@ -302,6 +522,8 @@ export function resolveLotSizingForScan(args: {
   market?: string | null;
   balance: number;
   riskPct: number;
+  effectiveRiskPctOverride?: number | null;
+  maxAllowedRiskPct?: number | null;
   riskProfileApplied: RiskProfile;
   isPropFirm: boolean;
   throttleActive: boolean;
@@ -312,12 +534,39 @@ export function resolveLotSizingForScan(args: {
   entryZoneLow?: number | null;
   entryZoneHigh?: number | null;
   isPending: boolean;
+  profitToAccountRate?: number | null;
+  fxQuote?: LotFxRateMeta | null;
+  fxRateStale?: boolean;
+  brokerContractSize?: number | null;
+  brokerProfitCurrency?: string | null;
+  accountLeverage?: number | null;
+  baseToAccountRate?: number | null;
+  existingMarginUsed?: number | null;
 }): {
   suggested_lot_size: number | undefined;
   suggested_lot_below_min: boolean;
   lot_sizing_note: string | null;
   actual_planned_cash_risk: number | null;
+  effective_cash_risk: number | null;
+  min_lot_cash_risk: number | null;
+  min_lot_risk_pct: number | null;
+  conversion_rate_applied: number | null;
+  conversion_source: string | null;
+  rate_timestamp_iso: string | null;
+  unavailable_reason: string | null;
+  margin_assessment: LotMarginAssessment | null;
+  profit_currency: string | null;
+  broker_spec_status: string | null;
 } {
+  const spec = resolveInstrumentCurrencySpec(args.pair, args.market, {
+    brokerContractSize: args.brokerContractSize,
+    brokerProfitCurrency: args.brokerProfitCurrency,
+  });
+  const specStatus =
+    spec.contractSize != null && spec.specSource !== "unverified_cfd"
+      ? `Standard ${spec.contractSize.toLocaleString("en-US")}-unit ${spec.normalizedPair} (${spec.profitCurrency ?? "?"})`
+      : spec.reason ?? "Unverified broker contract spec";
+
   if (
     args.isBinary ||
     args.isManagement ||
@@ -329,6 +578,16 @@ export function resolveLotSizingForScan(args: {
       suggested_lot_below_min: false,
       lot_sizing_note: null,
       actual_planned_cash_risk: null,
+      effective_cash_risk: null,
+      min_lot_cash_risk: null,
+      min_lot_risk_pct: null,
+      conversion_rate_applied: null,
+      conversion_source: null,
+      rate_timestamp_iso: null,
+      unavailable_reason: null,
+      margin_assessment: null,
+      profit_currency: spec.profitCurrency,
+      broker_spec_status: specStatus,
     };
   }
 
@@ -336,7 +595,9 @@ export function resolveLotSizingForScan(args: {
     pair: args.pair,
     market: args.market,
     balance: args.balance,
+    effectiveRiskPctOverride: args.effectiveRiskPctOverride,
     riskPct: args.riskPct,
+    maxAllowedRiskPct: args.maxAllowedRiskPct,
     riskProfile: args.riskProfileApplied,
     isPropFirm: args.isPropFirm,
     throttleActive: args.throttleActive,
@@ -346,79 +607,50 @@ export function resolveLotSizingForScan(args: {
     isSell: args.isSell,
     entryZoneLow: args.isPending ? null : args.entryZoneLow ?? null,
     entryZoneHigh: args.isPending ? null : args.entryZoneHigh ?? null,
+    profitToAccountRate: args.profitToAccountRate,
+    fxQuote: args.fxQuote,
+    fxRateStale: args.fxRateStale,
+    brokerContractSize: args.brokerContractSize,
+    brokerProfitCurrency: args.brokerProfitCurrency,
+    accountLeverage: args.accountLeverage,
+    baseToAccountRate: args.baseToAccountRate,
+    existingMarginUsed: args.existingMarginUsed,
   });
 
   if (r.lot != null) {
-    const pv = pointValuePerLot(normalizePair(args.pair) || args.pair, args.market);
-    const entryNum = typeof args.entry === "number" ? args.entry : null;
-    const slNum = typeof args.stopLoss === "number" ? args.stopLoss : null;
-    const lo = !args.isPending && typeof args.entryZoneLow === "number" ? args.entryZoneLow : entryNum;
-    const hi = !args.isPending && typeof args.entryZoneHigh === "number" ? args.entryZoneHigh : entryNum;
-    let actualCash: number | null = null;
-    if (pv != null && entryNum != null && slNum != null && lo != null && hi != null) {
-      const worstFill = args.isSell ? Math.min(lo, hi) : Math.max(lo, hi);
-      const stopDist = Math.abs(worstFill - slNum);
-      if (stopDist > 0) {
-        actualCash = Math.round(r.lot * stopDist * pv * 100) / 100;
-      }
-    }
     return {
       suggested_lot_size: r.lot,
       suggested_lot_below_min: false,
-      lot_sizing_note: null,
-      actual_planned_cash_risk: actualCash,
-    };
-  }
-
-  if (r.belowMinimum) {
-    return {
-      suggested_lot_size: undefined,
-      suggested_lot_below_min: true,
-      lot_sizing_note: null,
-      actual_planned_cash_risk: null,
-    };
-  }
-
-  const hasLevels =
-    typeof args.entry === "number" &&
-    Number.isFinite(args.entry) &&
-    typeof args.stopLoss === "number" &&
-    Number.isFinite(args.stopLoss);
-
-  if (!hasLevels) {
-    return {
-      suggested_lot_size: undefined,
-      suggested_lot_below_min: false,
-      lot_sizing_note: null,
-      actual_planned_cash_risk: null,
-    };
-  }
-
-  const ccy = (args.accountCurrency || "USD").toUpperCase();
-  const normalized = normalizePair(args.pair) || args.pair;
-  if (ccy !== "USD") {
-    return {
-      suggested_lot_size: undefined,
-      suggested_lot_below_min: false,
-      lot_sizing_note: `Automatic lot sizing unavailable for ${ccy} accounts without a live broker conversion rate — verify position size manually before entering.`,
-      actual_planned_cash_risk: null,
-    };
-  }
-
-  if (pointValuePerLot(normalized, args.market) == null) {
-    return {
-      suggested_lot_size: undefined,
-      suggested_lot_below_min: false,
-      lot_sizing_note: `Automatic lot sizing unavailable for ${normalized} because contract size / tick value varies by broker — verify contract specs before entering.`,
-      actual_planned_cash_risk: null,
+      lot_sizing_note: r.explanation,
+      actual_planned_cash_risk: r.actualPlannedCashRisk,
+      effective_cash_risk: r.effectiveCashRisk,
+      min_lot_cash_risk: r.minLotCashRisk,
+      min_lot_risk_pct: r.minLotRiskPct,
+      conversion_rate_applied: r.conversionRateApplied,
+      conversion_source: r.conversionSource,
+      rate_timestamp_iso: r.rateTimestampIso,
+      unavailable_reason: r.unavailableReason,
+      margin_assessment: r.marginAssessment,
+      profit_currency: r.profitCurrency,
+      broker_spec_status: specStatus,
     };
   }
 
   return {
     suggested_lot_size: undefined,
-    suggested_lot_below_min: false,
-    lot_sizing_note: null,
+    suggested_lot_below_min: r.belowMinimum,
+    lot_sizing_note: r.explanation,
     actual_planned_cash_risk: null,
+    effective_cash_risk: r.effectiveCashRisk,
+    min_lot_cash_risk: r.minLotCashRisk,
+    min_lot_risk_pct: r.minLotRiskPct,
+    conversion_rate_applied: r.conversionRateApplied,
+    conversion_source: r.conversionSource,
+    rate_timestamp_iso: r.rateTimestampIso,
+    unavailable_reason: r.unavailableReason,
+    margin_assessment: r.marginAssessment,
+    profit_currency: r.profitCurrency,
+    broker_spec_status: specStatus,
   };
 }
 
@@ -643,15 +875,45 @@ export function enforceMandatoryConfirmationAndVerdictRules<T extends Record<str
 }
 
 export type RiskBreakdown = {
+  account_type: SupportedAccountType;
+  account_currency: string;
+  current_balance: number | null;
   configured_baseline_risk_pct: number | null;
+  requested_cash_risk: number | null;
   selected_risk_profile: RiskProfile;
   risk_multiplier: number;
   prop_firm_baseline_capped: boolean;
+  prop_drawdown_capped: boolean;
+  prop_daily_dd_remaining_pct: number | null;
+  prop_overall_dd_remaining_pct: number | null;
   throttle_halved: boolean;
   effective_risk_pct: number | null;
+  effective_cash_risk: number | null;
   exceeds_configured_baseline: boolean;
+  requires_elevated_risk_ack: boolean;
+  elevated_risk_withheld?: boolean;
   actual_planned_cash_risk: number | null;
-  account_currency: string;
+  actual_planned_cash_reward?: number | null;
+  suggested_lot_size: number | null;
+  suggested_lot_below_min: boolean;
+  min_lot_cash_risk: number | null;
+  min_lot_risk_pct: number | null;
+  adjustment_reasons: string[];
+  fx_conversion: {
+    from?: string;
+    to?: string;
+    profitCurrency?: string;
+    accountCurrency?: string;
+    rate: number;
+    provider?: string;
+    source?: string;
+    rate_timestamp_iso?: string | null;
+    fetchedAt?: string | null;
+    stale?: boolean;
+  } | null;
+  fx_status_message: string | null;
+  broker_spec_status: string | null;
+  margin_assessment: LotMarginAssessment | null;
   executable: boolean;
   execution_status: "executable" | "awaiting_confirmation" | "no_valid_setup";
 };
@@ -671,6 +933,14 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
     suggestedLotBelowMin?: boolean;
     lotSizingNote?: string | null;
     actualPlannedCashRisk?: number | null;
+    actualPlannedCashReward?: number | null;
+    elevatedRiskWithheld?: boolean;
+    minLotCashRisk?: number | null;
+    minLotRiskPct?: number | null;
+    fxConversion?: RiskBreakdown["fx_conversion"];
+    fxStatusMessage?: string | null;
+    brokerSpecStatus?: string | null;
+    marginAssessment?: LotMarginAssessment | null;
     closedLossesToday: number;
     throttleActive: boolean;
     dailyRealizedLossStatus?: "verified_logged_closes" | "missing_realized_pnl" | "unverified_no_logged_closes";
@@ -723,6 +993,15 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
     pair: ctx.pair ?? String(out.detected_pair ?? ""),
     userPositions: ctx.userPositions,
     verifiedChartDetection: ctx.verifiedChartDetection ?? null,
+    accountHedgingMode: ctx.profile.account_hedging_mode,
+    accountBalance: ctx.profile.current_balance,
+    accountCurrency: ctx.profile.account_currency,
+    configuredRiskPerTradePct: ctx.profile.effective_risk_pct ?? ctx.profile.risk_per_trade_pct,
+    maxDailyDrawdownPct: ctx.profile.prop_firm_rules?.max_daily_drawdown_pct ?? null,
+    maxOverallDrawdownPct: ctx.profile.prop_firm_rules?.max_overall_drawdown_pct ?? null,
+    dailyDdRemainingPct: ctx.profile.prop_daily_dd_remaining_pct,
+    overallDdRemainingPct: ctx.profile.prop_overall_dd_remaining_pct,
+    accountLeverage: ctx.profile.account_leverage,
   });
 
   enforceMandatoryConfirmationAndVerdictRules(out, {
@@ -753,9 +1032,33 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
     out.pending_lot_size = null;
     out.pending_note = null;
     out.suggested_lot_size = undefined;
-  } else if (hasPending || hasLive) {
-    // Only on verified actionable live/pending orders with NO unresolved confirmation
-    // requirement: remove redundant market-not-live copy so the order card isn't contradicted.
+  } else if (hasPending) {
+    // Canonical pending-order entry rule: preserve any AI POI zone separately as
+    // informational context while keeping `pending_entry` as the sole executable entry
+    // so live Entry (mid) cards and Community TradeCards never conflict with SELL/BUY LIMIT.
+    if (typeof out.entry_zone_low === "number" || typeof out.entry_zone_high === "number") {
+      if (out.poi_zone_low == null && typeof out.entry_zone_low === "number") {
+        out.poi_zone_low = out.entry_zone_low;
+      }
+      if (out.poi_zone_high == null && typeof out.entry_zone_high === "number") {
+        out.poi_zone_high = out.entry_zone_high;
+      }
+      if (
+        out.poi_zone_midpoint == null &&
+        typeof out.poi_zone_low === "number" &&
+        typeof out.poi_zone_high === "number"
+      ) {
+        out.poi_zone_midpoint = Math.round(((out.poi_zone_low + out.poi_zone_high) / 2) * 100) / 100;
+      }
+    }
+    out.entry = null;
+    out.entry_zone_low = null;
+    out.entry_zone_high = null;
+    out.no_entry_reason = null;
+    if (typeof out.conditional_entry === "string" && out.conditional_entry.trim()) {
+      out.conditional_entry = null;
+    }
+  } else if (hasLive) {
     out.no_entry_reason = null;
     if (typeof out.conditional_entry === "string" && out.conditional_entry.trim()) {
       out.conditional_entry = null;
@@ -764,6 +1067,7 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
 
   // Never preserve raw AI-guessed pending_lot_size (e.g. 0.15) that diverges from
   // deterministic account sizing.
+  out.lot_sizing_mode = ctx.profile.lot_sizing_mode;
   if (ctx.profile.lot_sizing_mode === "automatic") {
     out.pending_lot_size = hasPending && ctx.suggestedLotSize != null ? ctx.suggestedLotSize : null;
   } else {
@@ -809,7 +1113,8 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
   }
 
   if (
-    effectiveRequestContext === "additional_entry" &&
+    (effectiveRequestContext === "additional_entry" ||
+      out.execution_status === "existing_position_with_new_setup") &&
     openPosContract.additionalEntryContext?.exposure_summary
   ) {
     const summary = openPosContract.additionalEntryContext.exposure_summary;
@@ -824,20 +1129,95 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
   const effPct = ctx.profile.effective_risk_pct;
   const mult = RISK_PROFILE_MULTIPLIER[ctx.profile.riskProfile.applied] ?? 1;
   const configuredBaseline = ctx.profile.risk_per_trade_pct;
+  const throttleWasApplied =
+    ctx.throttleActive &&
+    ctx.profile.riskProfile.applied !== "Safe" &&
+    !ctx.profile.riskProfile.autoDowngraded;
+  const requiresAck =
+    ctx.profile.account_type === "personal" &&
+    effPct != null &&
+    (effPct > 2.0 || effPct > configuredBaseline + 1e-8);
+  const withheldByServerAck = Boolean(ctx.elevatedRiskWithheld);
+  if (withheldByServerAck) {
+    out.suggested_lot_size = undefined;
+    out.pending_lot_size = null;
+  }
+  const resolvedOrderRr = (() => {
+    const e = hasPending ? Number(out.pending_entry) : Number(out.entry);
+    const s = hasPending ? Number(out.pending_stop_loss) : Number(out.stop_loss);
+    const t = hasPending
+      ? Number(out.pending_take_profit)
+      : Number(out.take_profit ?? out.tp2);
+    if (
+      Number.isFinite(e) &&
+      Number.isFinite(s) &&
+      Number.isFinite(t) &&
+      Math.abs(e - s) > 0
+    ) {
+      return Math.abs(t - e) / Math.abs(e - s);
+    }
+    const r = Number(out.risk_reward_ratio);
+    return Number.isFinite(r) && r > 0 ? r : null;
+  })();
+  const computedPlannedReward =
+    withheldByServerAck || !executableOrder
+      ? null
+      : typeof ctx.actualPlannedCashReward === "number" && Number.isFinite(ctx.actualPlannedCashReward)
+        ? ctx.actualPlannedCashReward
+        : typeof ctx.actualPlannedCashRisk === "number" &&
+            Number.isFinite(ctx.actualPlannedCashRisk) &&
+            resolvedOrderRr != null
+          ? Math.round(ctx.actualPlannedCashRisk * resolvedOrderRr * 100) / 100
+          : null;
+  const normalizedFxConv = ctx.fxConversion
+    ? {
+        from: ctx.fxConversion.from ?? ctx.fxConversion.profitCurrency,
+        to: ctx.fxConversion.to ?? ctx.fxConversion.accountCurrency,
+        profitCurrency: ctx.fxConversion.profitCurrency ?? ctx.fxConversion.from,
+        accountCurrency: ctx.fxConversion.accountCurrency ?? ctx.fxConversion.to,
+        rate: ctx.fxConversion.rate,
+        provider: ctx.fxConversion.provider ?? ctx.fxConversion.source,
+        source: ctx.fxConversion.source ?? ctx.fxConversion.provider,
+        rate_timestamp_iso:
+          ctx.fxConversion.rate_timestamp_iso ?? ctx.fxConversion.fetchedAt ?? null,
+        fetchedAt: ctx.fxConversion.fetchedAt ?? ctx.fxConversion.rate_timestamp_iso ?? null,
+        stale: Boolean(ctx.fxConversion.stale),
+      }
+    : null;
   const riskBreakdown: RiskBreakdown = {
+    account_type: ctx.profile.account_type,
+    account_currency: ctx.profile.account_currency,
+    current_balance: ctx.profile.current_balance,
     configured_baseline_risk_pct: configuredBaseline,
+    requested_cash_risk: ctx.profile.requested_cash_risk ?? null,
     selected_risk_profile: ctx.profile.riskProfile.applied,
     risk_multiplier: mult,
-    prop_firm_baseline_capped:
-      ctx.profile.account_type === "prop_firm" && configuredBaseline > 0.5,
-    throttle_halved: ctx.throttleActive,
+    prop_firm_baseline_capped: Boolean(ctx.profile.prop_drawdown_capped),
+    prop_drawdown_capped: Boolean(ctx.profile.prop_drawdown_capped),
+    prop_daily_dd_remaining_pct: ctx.profile.prop_daily_dd_remaining_pct ?? null,
+    prop_overall_dd_remaining_pct: ctx.profile.prop_overall_dd_remaining_pct ?? null,
+    throttle_halved: throttleWasApplied,
     effective_risk_pct: effPct,
+    effective_cash_risk: ctx.profile.effective_cash_risk,
     exceeds_configured_baseline:
       executableOrder &&
       effPct != null &&
       effPct > configuredBaseline + 1e-8,
-    actual_planned_cash_risk: executableOrder ? (ctx.actualPlannedCashRisk ?? null) : null,
-    account_currency: ctx.profile.account_currency,
+    requires_elevated_risk_ack: executableOrder && (requiresAck || effPct != null && effPct > configuredBaseline + 1e-8),
+    elevated_risk_withheld: executableOrder && withheldByServerAck,
+    actual_planned_cash_risk:
+      executableOrder && !withheldByServerAck ? (ctx.actualPlannedCashRisk ?? null) : null,
+    actual_planned_cash_reward: computedPlannedReward,
+    suggested_lot_size:
+      executableOrder && !withheldByServerAck ? (ctx.suggestedLotSize ?? null) : null,
+    suggested_lot_below_min: !withheldByServerAck && Boolean(ctx.suggestedLotBelowMin),
+    min_lot_cash_risk: executableOrder ? (ctx.minLotCashRisk ?? null) : null,
+    min_lot_risk_pct: executableOrder ? (ctx.minLotRiskPct ?? null) : null,
+    adjustment_reasons: ctx.profile.risk_adjustment_reasons ?? [],
+    fx_conversion: normalizedFxConv,
+    fx_status_message: ctx.fxStatusMessage ?? null,
+    broker_spec_status: ctx.brokerSpecStatus ?? null,
+    margin_assessment: executableOrder && !withheldByServerAck ? (ctx.marginAssessment ?? null) : null,
     executable: executableOrder,
     execution_status: executableOrder
       ? "executable"
@@ -848,10 +1228,20 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
   out.risk_breakdown = riskBreakdown;
 
   if (
-    effectiveRequestContext === "additional_entry" &&
+    (effectiveRequestContext === "additional_entry" ||
+      out.execution_status === "existing_position_with_new_setup") &&
     out.execution_status !== "reused_position_levels_blocked"
   ) {
-    const dirRaw = String(out.market_opportunity?.bias ?? out.pending_order_type ?? out.trade_bias ?? "").toLowerCase();
+    const dirRaw = [
+      out.pending_order_type,
+      out.entry_order_type,
+      out.market_opportunity?.order_type,
+      out.market_opportunity?.bias,
+      out.trade_bias,
+    ]
+      .filter((v) => typeof v === "string" && v.trim())
+      .join(" ")
+      .toLowerCase();
     const intendedDir: "Buy" | "Sell" | null = /\b(?:sell|short|bear)\b/.test(dirRaw)
       ? "Sell"
       : /\b(?:buy|long|bull)\b/.test(dirRaw)
@@ -879,19 +1269,24 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
       accountBalance: ctx.profile.current_balance,
       accountCurrency: ctx.profile.account_currency,
       configuredRiskPerTradePct: effPct ?? configuredBaseline,
+      accountHedgingMode: ctx.profile.account_hedging_mode,
+      maxDailyDrawdownPct: ctx.profile.prop_firm_rules?.max_daily_drawdown_pct ?? null,
+      maxOverallDrawdownPct: ctx.profile.prop_firm_rules?.max_overall_drawdown_pct ?? null,
+      dailyDdRemainingPct: ctx.profile.prop_daily_dd_remaining_pct,
+      overallDdRemainingPct: ctx.profile.prop_overall_dd_remaining_pct,
+      accountLeverage: ctx.profile.account_leverage,
+      profitToAccountRate: ctx.fxConversion?.rate ?? null,
     });
   }
 
-  // Reconcile AI-echoed account_automation summary if present so it reflects actual
-  // account currency, balance, drawdown, and real closed-loss count rather than "0/3".
+  // Reconcile AI-echoed account_automation summary so it reflects actual
+  // account currency, balance, drawdown, and real closed-loss count.
   if (out.account_automation && typeof out.account_automation === "object" && !Array.isArray(out.account_automation)) {
-    const balStr =
-      ctx.profile.account_currency === "USD"
-        ? `$${ctx.profile.current_balance.toLocaleString("en-US")}`
-        : `${ctx.profile.current_balance.toLocaleString("en-US")} ${ctx.profile.account_currency}`;
+    const balStr = formatAccountMoney(ctx.profile.current_balance, ctx.profile.account_currency);
     out.account_automation = {
       ...out.account_automation,
       balance: balStr,
+      account_currency: ctx.profile.account_currency,
       account_type: ctx.profile.account_type === "prop_firm" ? "Prop Firm" : "Personal",
       ...(ctx.profile.account_type === "prop_firm"
         ? { active_phase: ctx.profile.prop_firm_stage || "Phase 1" }
@@ -911,7 +1306,7 @@ export function reconcilePostNormalizationScanResult<T extends Record<string, an
   if (out.throttle && typeof out.throttle === "object" && !Array.isArray(out.throttle)) {
     out.throttle = {
       ...out.throttle,
-      active: ctx.throttleActive,
+      active: throttleWasApplied,
     };
   }
 
@@ -939,7 +1334,8 @@ export function canAutoPostScanResult(args: {
     return { live: false, pending: false };
   }
   if (
-    args.parsed.request_context === "additional_entry" &&
+    (args.parsed.request_context === "additional_entry" ||
+      args.parsed.execution_status === "existing_position_with_new_setup") &&
     args.parsed.additional_entry_context?.has_verified_position_context !== true
   ) {
     return { live: false, pending: false };
@@ -1072,6 +1468,7 @@ export function buildRiskAcknowledgementSpec(args: {
   riskProfile?: unknown;
 }): {
   required: boolean;
+  reason: "aggressive_multiplier" | "personal_above_2pct" | null;
   fingerprint: string | null;
   accountType: SupportedAccountType;
   riskPerTradePct: number;
@@ -1095,11 +1492,19 @@ export function buildRiskAcknowledgementSpec(args: {
         })
       : null;
 
+  const isAggressiveElevated = riskProfile === "Aggressive" && effectiveRiskPct != null && effectiveRiskPct > riskPerTradePct;
+  const isPersonalAbove2 = accountType === "personal" && effectiveRiskPct != null && effectiveRiskPct > 2.0;
   const required =
     accountType !== "binary" &&
     riskPerTradePct > 0 &&
     effectiveRiskPct != null &&
-    effectiveRiskPct > riskPerTradePct;
+    (isPersonalAbove2 || isAggressiveElevated);
+
+  const reason: "aggressive_multiplier" | "personal_above_2pct" | null = !required
+    ? null
+    : isAggressiveElevated
+      ? "aggressive_multiplier"
+      : "personal_above_2pct";
 
   const fingerprint = required
     ? `${accountType}|${riskPerTradePct}|${riskProfile}|${effectiveRiskPct}`
@@ -1107,6 +1512,7 @@ export function buildRiskAcknowledgementSpec(args: {
 
   return {
     required,
+    reason,
     fingerprint,
     accountType,
     riskPerTradePct,
