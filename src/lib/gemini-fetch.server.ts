@@ -96,7 +96,7 @@ export async function geminiChat(
   if (keys.length === 0) return { ok: false, status: 0, detail: "no api key configured", retryable: false };
   let last: GeminiCallResult = { ok: false, status: 0, detail: "no attempt made", retryable: true };
   const attemptLogs: ProviderAttemptLog[] = [];
-  let overloadedModelsInCall = 0;
+  const overloadedModels = new Set<string>();
 
   for (let k = 0; k < keys.length; k++) {
     if (deadline !== null && deadline - Date.now() <= 1_500) break;
@@ -138,7 +138,7 @@ export async function geminiChat(
               requestedModel,
               fallbackUsed: model !== requestedModel,
               attempts: attemptLogs,
-              overloadDetected: overloadedModelsInCall > 0,
+              overloadDetected: overloadedModels.size > 0,
             };
           }
           const detail = (await res.text().catch(() => "")).slice(0, 500);
@@ -167,7 +167,7 @@ export async function geminiChat(
             detail,
             retryable,
             attempts: attemptLogs,
-            overloadDetected: overloadedModelsInCall > 0 || res.status === 503,
+            overloadDetected: overloadedModels.size > 0 || res.status === 503,
           };
           console.error(`gemini ${model} attempt ${attempt} -> ${res.status}: ${detail}`);
           // A rejected/expired key (400/401/403) or exhausted quota should hand
@@ -179,10 +179,10 @@ export async function geminiChat(
           if (!isLastKey && res.status === 429) break;
           if (res.status === 503) {
             noteOverload(model);
-            overloadedModelsInCall += 1;
+            overloadedModels.add(model);
             // Overloaded model: hand over to the next model straight away, and on the
-            // final sibling after earlier 503s stop instead of burning redundant retries.
-            if (FAST_FAILOVER && (hasNextModel || overloadedModelsInCall > 1)) break;
+            // final sibling after an earlier distinct model overloaded, stop without redundant retries.
+            if (FAST_FAILOVER && (hasNextModel || overloadedModels.size > 1)) break;
           }
         } catch (e: any) {
           const durationMs = Date.now() - attemptStart;
@@ -202,12 +202,12 @@ export async function geminiChat(
             detail,
             retryable: true,
             attempts: attemptLogs,
-            overloadDetected: overloadedModelsInCall > 0,
+            overloadDetected: overloadedModels.size > 0,
           };
           console.error(`gemini ${model} attempt ${attempt} threw: ${detail}`);
           if (FAST_FAILOVER && hasNextModel) {
             noteOverload(model);
-            overloadedModelsInCall += 1;
+            overloadedModels.add(model);
             break;
           }
         }
@@ -232,7 +232,7 @@ export async function geminiChat(
   return {
     ...last,
     attempts: attemptLogs,
-    overloadDetected: overloadedModelsInCall > 0 || last.status === 503,
+    overloadDetected: overloadedModels.size > 0 || last.status === 503,
   };
 }
 
