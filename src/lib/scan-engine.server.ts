@@ -1352,30 +1352,31 @@ export async function runAnalysis(
         throw e;
       }
       const dataUrl = `data:${data.image_mime};base64,${data.image_base64}`;
+      const gradeMessages = [
+        { role: "system", content: promptRow.content },
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: isManagement
+                ? managementInstruction + JSON.stringify(structuredInput, null, 2)
+                : isBinary
+                ? binaryInstruction(data.timeframe, binaryTimerLabel, binaryReadTimeframe) +
+                  JSON.stringify(structuredInput, null, 2)
+                :
+                buildEntryUserPromptText({
+                  requestContext: requestContext === "additional_entry" ? "additional_entry" : "new_entry",
+                  isPropFirm: account_type === "prop_firm",
+                }) + JSON.stringify(structuredInput, null, 2),
+            },
+            { type: "image_url", image_url: { url: dataUrl } },
+          ],
+        },
+      ];
       const call = await geminiChat(
         {
-          messages: [
-            { role: "system", content: promptRow.content },
-            {
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: isManagement
-                    ? managementInstruction + JSON.stringify(structuredInput, null, 2)
-                    : isBinary
-                    ? binaryInstruction(data.timeframe, binaryTimerLabel, binaryReadTimeframe) +
-                      JSON.stringify(structuredInput, null, 2)
-                    :
-                    buildEntryUserPromptText({
-                      requestContext: requestContext === "additional_entry" ? "additional_entry" : "new_entry",
-                      isPropFirm: account_type === "prop_firm",
-                    }) + JSON.stringify(structuredInput, null, 2),
-                },
-                { type: "image_url", image_url: { url: dataUrl } },
-              ],
-            },
-          ],
+          messages: gradeMessages,
           response_format: { type: "json_object" },
         },
         // Retries + model fallback: bounded strictly inside the shared execution deadline
@@ -1431,6 +1432,46 @@ export async function runAnalysis(
       lastFallbackUsed = fallbackUsed;
       const content = body?.choices?.[0]?.message?.content ?? "";
       parsed = tryParseJson(typeof content === "string" ? content : JSON.stringify(content));
+      if (!parsed || typeof parsed !== "object") {
+        // One bounded technical fallback on malformed JSON (Stage 4A showed ~6% edge cases on HTTP 200)
+        // when fallback models and execution budget remain.
+        const jsonFallbackModels = GRADING_MODELS.filter((m) => m !== geminiModel);
+        const remainingJsonBudgetMs = executionBudget.allocateGradingBudgetMs();
+        if (jsonFallbackModels.length > 0 && remainingJsonBudgetMs >= 5_000) {
+          const jsonRetryCall = await geminiChat(
+            {
+              messages: gradeMessages,
+              response_format: { type: "json_object" },
+            },
+            {
+              apiKey: geminiKeys,
+              models: jsonFallbackModels,
+              timeoutMs: Math.min(35_000, remainingJsonBudgetMs),
+              attemptsPerModel: 1,
+              totalBudgetMs: remainingJsonBudgetMs,
+            },
+          );
+          if (Array.isArray(jsonRetryCall.attempts)) {
+            for (const a of jsonRetryCall.attempts) {
+              allAttemptTelemetry.push({ stage: "grade", ...a, fallback_used: true });
+              if (a.classification === "overload") overloadDetectedInRun = true;
+            }
+          }
+          if (jsonRetryCall.ok) {
+            const retryContent = jsonRetryCall.body?.choices?.[0]?.message?.content ?? "";
+            const retryParsed = tryParseJson(
+              typeof retryContent === "string" ? retryContent : JSON.stringify(retryContent),
+            );
+            if (retryParsed && typeof retryParsed === "object") {
+              parsed = retryParsed;
+              geminiModel = jsonRetryCall.model ?? jsonFallbackModels[0] ?? geminiModel;
+              fallbackUsed = Boolean(geminiModel && requestedModel && geminiModel !== requestedModel);
+              lastRespondingModel = geminiModel;
+              lastFallbackUsed = fallbackUsed;
+            }
+          }
+        }
+      }
       if (!parsed || typeof parsed !== "object") {
         const ref = await refund("Malformed AI response", "analysis_failed");
         const e = new Error("analysis_failed");

@@ -236,8 +236,11 @@ export async function geminiChat(
   };
 }
 
-/** Grading chain: primary, then progressively different capacity pools. */
-export const GRADING_MODELS = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash"];
-/** Detection is pure OCR — cheapest models only. */
-// Same two models; 3.5 leads so detection and grading don't start on the same pool.
+/**
+ * INT-07B grading chain: Gemini 3.5 Flash-Lite primary (faster consistency and
+ * compliant R2 pending construction), followed strictly on technical failures
+ * (503/429/timeout/network/malformed JSON) by Gemini 3.6 Flash and 3.1 Flash-Lite.
+ */
+export const GRADING_MODELS = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.1-flash-lite"];
+/** Detection is pure OCR — proven INT-04A-R1 ordering preserved. */
 export const DETECTION_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
