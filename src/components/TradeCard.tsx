@@ -389,10 +389,10 @@ export function TradeCard({
           )}
           {outcomeDisplay.isLegacyEligible && (
             <span
-              title="Eligible historical admin-review outcome (not screenshot-verified)"
-              className="rounded-full border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-primary"
+              title="Unverified historical admin-review outcome — excluded from verified leaderboard statistics"
+              className="rounded-full border border-border/70 bg-secondary/70 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-secondary-foreground"
             >
-              Legacy record
+              Legacy unverified (admin)
             </span>
           )}
           {outcomeDisplay.isAdminReviewed && (
@@ -743,7 +743,7 @@ export function TradeCard({
                 {outcomeDisplay.isScreenshotVerified
                   ? "Verified outcome screenshot"
                   : outcomeDisplay.isLegacyEligible
-                    ? "Historical admin-review record"
+                    ? "Historical admin-review record (unverified)"
                     : outcomeDisplay.isAdminReviewed
                       ? "Admin-reviewed evidence"
                       : "User-reported evidence"}

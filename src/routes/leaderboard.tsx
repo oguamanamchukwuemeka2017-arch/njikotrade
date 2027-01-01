@@ -41,7 +41,7 @@ function Leaderboard() {
   return (
     <AppShell
       title="Trader Leaderboard"
-      subtitle="Ranked by risk-adjusted return across eligible closed trades (screenshot-verified and pre-0018 legacy entries; 10+ trades). User-reported, admin-reviewed overrides, and non-entry scans are excluded."
+      subtitle="Ranked by risk-adjusted return across independently screenshot-verified closed entries only (10+ verified trades). Legacy unverified admin records, user-reported, admin-reviewed overrides, and non-entry scans are excluded."
     >
       <div className="mt-4 flex rounded-full border border-border/60 bg-card p-1 text-xs font-semibold">
         {tabs.map((t) => (

@@ -197,7 +197,7 @@ function Profile() {
         <div className="mt-2 rounded-2xl border border-border/60 bg-card/70 px-3 py-2 text-[10px] text-muted-foreground">
           <span className="font-semibold text-foreground">Outcome provenance:</span>{" "}
           {breakdown.verified_wins + breakdown.verified_losses + breakdown.verified_bes} screenshot-verified ·{" "}
-          {breakdown.legacy_wins + breakdown.legacy_losses + breakdown.legacy_bes} eligible legacy ·{" "}
+          {breakdown.legacy_wins + breakdown.legacy_losses + breakdown.legacy_bes} legacy unverified (admin) ·{" "}
           {breakdown.user_reported_wins + breakdown.user_reported_losses + breakdown.user_reported_bes} user-reported ·{" "}
           {breakdown.admin_reviewed_count} admin-reviewed ·{" "}
           {breakdown.invalid_non_entry_count + breakdown.unverified_other_count} excluded/unverified

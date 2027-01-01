@@ -411,10 +411,11 @@ export function classifyTradeOutcomeBucket(trade: {
 }
 
 /**
- * Mirrors SQL `public.is_trade_verified_for_stats` (Option B2-B) so client/server TypeScript
+ * Mirrors SQL `public.is_trade_verified_for_stats` (Option B2-C) so client/server TypeScript
  * and Postgres apply identical leaderboard performance eligibility rules:
- * includes screenshot-verified and eligible pre-0018 legacy admin_review records, while
- * excluding user_reported, post-0018 admin_reviewed overrides, unverified, and non-entry rows.
+ * strictly independently screenshot-verified outcomes only; legacy admin_review,
+ * user_reported, post-0018 admin_reviewed overrides, unverified, and non-entry rows
+ * are excluded from verified performance totals.
  */
 export function isVerifiedPerformanceTrade(trade: {
   settled_at?: string | null;
@@ -446,7 +447,7 @@ export function isVerifiedPerformanceTrade(trade: {
   if (!trade.status || !["WIN", "LOSS", "BE"].includes(trade.status)) return false;
   if (!trade.settlement_verified) return false;
   const bucket = classifyTradeOutcomeBucket(trade);
-  return bucket === "verified" || bucket === "eligible_legacy";
+  return bucket === "verified";
 }
 
 export type TradeOutcomeBadgeKey =
