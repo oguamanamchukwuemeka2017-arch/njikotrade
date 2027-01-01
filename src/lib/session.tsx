@@ -9,6 +9,7 @@ import {
   clearNativeSession,
   installNativeSessionKeepAlive,
 } from "@/lib/native-session";
+import { getMyTradingProfile } from "@/lib/profile.functions";
 
 type AuthState = {
   session: Session | null;
@@ -136,10 +137,9 @@ export function useMyProfile() {
     staleTime: 0,
     refetchOnMount: "always",
     queryFn: async () => {
-      // Use SECURITY DEFINER RPC — base table no longer grants credits/cash_ngn columns to authenticated
-      const { data, error } = await supabase.rpc("get_my_profile");
-      if (error) throw error;
-      return (data as any[])?.[0] ?? null;
+      // Routed through njikotrade.com Cloudflare server function (under caller JWT + RLS)
+      // so WebView / CapacitorHttp never depends on direct mobile DNS for *.supabase.co.
+      return getMyTradingProfile({ data: {} });
     },
   });
 }

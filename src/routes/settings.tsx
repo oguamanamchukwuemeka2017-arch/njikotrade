@@ -1,6 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { ChevronRight, LogOut, Loader2, Lock } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AppShell } from "@/components/AppShell";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -32,6 +32,8 @@ import {
   getMyMarketingPreferences,
   updateMyMarketingPreferences,
 } from "@/lib/marketing-preferences.functions";
+import { updateMyTradingProfile } from "@/lib/profile.functions";
+import { formatTradingProfileSaveError } from "@/lib/profile-schemas";
 import { changeAdminPin, getAdminStepUpStatus, revokeAdminStepUp } from "@/lib/admin-security.functions";
 import {
   deactivateCurrentNativePushDevice,
@@ -840,7 +842,7 @@ function PinField({
   );
 }
 
-function TradingProfileSection() {
+export function TradingProfileSection() {
   const session = useSession();
   const { data: profile } = useMyProfile();
   const qc = useQueryClient();
@@ -870,6 +872,7 @@ function TradingProfileSection() {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const savingRef = useRef(false);
 
   useEffect(() => {
     if (!profile) return;
@@ -922,64 +925,78 @@ function TradingProfileSection() {
   if (!session) return null;
 
   const save = async () => {
+    if (savingRef.current || saving) return;
     if (riskAckSpec.required && !riskAckChecked) {
       setErr("Please acknowledge that effective risk exceeds your Risk / trade baseline before saving.");
       return;
     }
-    setSaving(true);
-    setErr(null);
-    setSaved(false);
     const isProp = accountType === "prop_firm";
+    const parsedSize = size.trim() ? Number(size) : null;
+    if (parsedSize !== null && (!Number.isFinite(parsedSize) || parsedSize <= 0)) {
+      setErr("Starting account balance must be greater than 0.");
+      return;
+    }
+    const parsedCurrentBalance = currentBalance.trim() ? Number(currentBalance) : null;
+    if (parsedCurrentBalance !== null && (!Number.isFinite(parsedCurrentBalance) || parsedCurrentBalance <= 0)) {
+      setErr("Current account balance must be greater than 0.");
+      return;
+    }
     const parsedRisk = risk.trim() ? Number(risk) : null;
     if (parsedRisk !== null && (!Number.isFinite(parsedRisk) || parsedRisk < 0.1 || parsedRisk > 10)) {
       setErr("Risk / trade % must be between 0.1% and 10%.");
-      setSaving(false);
       return;
     }
     const parsedLeverage = leverage.trim() ? Number(leverage) : null;
     if (parsedLeverage !== null && (!Number.isFinite(parsedLeverage) || parsedLeverage < 1 || parsedLeverage > 2000)) {
       setErr("Account leverage must be between 1 and 2000.");
+      return;
+    }
+
+    savingRef.current = true;
+    setSaving(true);
+    setErr(null);
+    setSaved(false);
+    try {
+      const savedProfile = await updateMyTradingProfile({
+        data: {
+          account_type: accountType,
+          instrument_type: instrumentType,
+          auto_post_enabled: autoPost,
+          prop_firm_stage: isProp ? stage : null,
+          prop_firm_name: isProp && firmName.trim() ? firmName.trim() : null,
+          profit_target_value: isProp && targetValue ? Number(targetValue) : null,
+          profit_target_unit: targetUnit,
+          max_daily_drawdown_pct: isProp && maxDaily ? Number(maxDaily) : null,
+          max_overall_drawdown_pct: isProp && maxOverall ? Number(maxOverall) : null,
+          phase_time_limit_days: isProp && !noTimeLimit && timeLimitDays ? Number(timeLimitDays) : null,
+          no_time_limit: isProp ? noTimeLimit : false,
+          min_trading_days: isProp && minDays ? Number(minDays) : null,
+          consistency_rule_cap_pct: isProp && consistencyCap ? Number(consistencyCap) : null,
+          account_size: parsedSize,
+          current_balance: parsedCurrentBalance,
+          lot_sizing_mode: lotMode,
+          account_currency: accountCurrency as any,
+          account_hedging_mode: hedgingMode,
+          account_leverage: parsedLeverage != null ? Math.round(parsedLeverage) : null,
+          risk_per_trade_pct: parsedRisk,
+          risk_profile: riskProfile,
+          timezone: tz || null,
+        },
+      });
+      if (riskAckSpec.required && riskAckChecked) {
+        saveRiskAcknowledgement(session.user.id, riskAckSpec);
+      }
+      qc.setQueryData(["profile", "me", session.user.id], savedProfile);
+      await qc.invalidateQueries({ queryKey: ["profile", "me"] });
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch (e) {
+      setSaved(false);
+      setErr(formatTradingProfileSaveError(e));
+    } finally {
+      savingRef.current = false;
       setSaving(false);
-      return;
     }
-    const { error } = await supabase
-      .from("profiles")
-      .update({
-        account_type: accountType,
-        instrument_type: instrumentType,
-        auto_post_enabled: autoPost,
-        prop_firm_stage: isProp ? stage : null,
-        prop_firm_name: isProp && firmName.trim() ? firmName.trim() : null,
-        profit_target_value: isProp && targetValue ? Number(targetValue) : null,
-        profit_target_unit: targetUnit,
-        max_daily_drawdown_pct: isProp && maxDaily ? Number(maxDaily) : null,
-        max_overall_drawdown_pct: isProp && maxOverall ? Number(maxOverall) : null,
-        phase_time_limit_days: isProp && !noTimeLimit && timeLimitDays ? Number(timeLimitDays) : null,
-        no_time_limit: isProp ? noTimeLimit : false,
-        min_trading_days: isProp && minDays ? Number(minDays) : null,
-        consistency_rule_cap_pct: isProp && consistencyCap ? Number(consistencyCap) : null,
-        account_size: size ? Number(size) : null,
-        current_balance: currentBalance ? Number(currentBalance) : null,
-        lot_sizing_mode: lotMode,
-        account_currency: accountCurrency,
-        account_hedging_mode: hedgingMode,
-        account_leverage: parsedLeverage != null ? Math.round(parsedLeverage) : null,
-        risk_per_trade_pct: risk ? Number(risk) : null,
-        risk_profile: riskProfile,
-        timezone: tz || null,
-      })
-      .eq("id", session.user.id);
-    setSaving(false);
-    if (error) {
-      setErr(error.message);
-      return;
-    }
-    if (riskAckSpec.required && riskAckChecked) {
-      saveRiskAcknowledgement(session.user.id, riskAckSpec);
-    }
-    setSaved(true);
-    qc.invalidateQueries({ queryKey: ["profile", "me"] });
-    setTimeout(() => setSaved(false), 2000);
   };
 
   return (

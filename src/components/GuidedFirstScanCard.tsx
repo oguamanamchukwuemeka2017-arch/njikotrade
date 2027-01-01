@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -16,7 +16,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/integrations/supabase/client";
+import { updateMyTradingProfile } from "@/lib/profile.functions";
+import { formatTradingProfileSaveError } from "@/lib/profile-schemas";
 import {
   SCREENSHOT_CHECKLIST,
   VERDICT_GUIDE,
@@ -89,6 +90,7 @@ export function GuidedFirstScanCard({
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSaved, setProfileSaved] = useState(false);
   const [profileErr, setProfileErr] = useState<string | null>(null);
+  const savingProfileRef = useRef(false);
 
   useEffect(() => {
     if (!profile) return;
@@ -155,7 +157,7 @@ export function GuidedFirstScanCard({
     state.entitlementKind === "trial_exhausted_no_scan";
 
   const saveQuickProfile = async () => {
-    if (!userId) return;
+    if (!userId || savingProfileRef.current || savingProfile) return;
     setProfileErr(null);
     const parsedRisk = riskPct.trim() ? Number(riskPct) : 1;
     if (!Number.isFinite(parsedRisk) || parsedRisk < 0.1 || parsedRisk > 10) {
@@ -168,34 +170,39 @@ export function GuidedFirstScanCard({
       return;
     }
     const normalizedCcy = normalizeAccountCurrency(accountCurrency);
+    savingProfileRef.current = true;
     setSavingProfile(true);
-    const { error } = await supabase
-      .from("profiles")
-      .update({
+    setProfileSaved(false);
+    try {
+      const savedProfile = await updateMyTradingProfile({
+        data: {
+          account_type: accountType,
+          account_currency: normalizedCcy,
+          ...(parsedBalance !== null
+            ? {
+                current_balance: parsedBalance,
+                ...(profile?.account_size == null ? { account_size: parsedBalance } : {}),
+              }
+            : {}),
+          risk_per_trade_pct: parsedRisk,
+          timezone: tz || "WAT",
+        },
+      });
+      qc.setQueryData(["profile", "me", userId], savedProfile);
+      await qc.invalidateQueries({ queryKey: ["profile", "me"] });
+      setProfileSaved(true);
+      trackOnce(userId, "trading_profile_configured", `${accountType}:${parsedRisk}`, {
         account_type: accountType,
-        account_currency: normalizedCcy,
-        ...(parsedBalance !== null
-          ? {
-              current_balance: parsedBalance,
-              ...(profile?.account_size == null ? { account_size: parsedBalance } : {}),
-            }
-          : {}),
-        risk_per_trade_pct: parsedRisk,
-        timezone: tz || "WAT",
-      } as any)
-      .eq("id", userId);
-    setSavingProfile(false);
-    if (error) {
-      setProfileErr(error.message || "Could not save trading profile.");
-      return;
+        source: surface,
+      });
+      toast.success("Trading profile updated for sizing");
+    } catch (e) {
+      setProfileSaved(false);
+      setProfileErr(formatTradingProfileSaveError(e));
+    } finally {
+      savingProfileRef.current = false;
+      setSavingProfile(false);
     }
-    setProfileSaved(true);
-    trackOnce(userId, "trading_profile_configured", `${accountType}:${parsedRisk}`, {
-      account_type: accountType,
-      source: surface,
-    });
-    toast.success("Trading profile updated for sizing");
-    void qc.invalidateQueries({ queryKey: ["profile", "me"] });
   };
 
   return (
