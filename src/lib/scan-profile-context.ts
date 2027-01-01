@@ -871,6 +871,32 @@ export function enforceMandatoryConfirmationAndVerdictRules<T extends Record<str
     return { result: out as T, blockedForConfirmation: true, enforcedVerdict: target };
   }
 
+  // 2b. Unpriced Lean bias paired with explicit conditional intent (e.g. Gate 3 awaiting trigger):
+  // promote cleanly to CONDITIONAL so safety checks do not misclassify it as a broken live order.
+  const hasConditionalFlag = /\bconditional[_\s-]*pending\b/i.test(flagBlob);
+  const hasConditionalIntentOnUnpricedLean =
+    !hasAnyOrder &&
+    /^lean\s+(buy|sell)$/i.test(String(out.trade_bias ?? "").trim()) &&
+    (confNum == null || confNum >= 50) &&
+    (gatesPassedNum == null || gatesPassedNum >= 3) &&
+    (conditionalStr.length > 0 ||
+      explicitConditionalAuth ||
+      hasExplicitWaitConfirmationFlag ||
+      hasConditionalFlag);
+
+  if (hasConditionalIntentOnUnpricedLean) {
+    const target: "CONDITIONAL" | "WAIT" =
+      conditionalStr.length > 0 || explicitConditionalAuth || hasConditionalFlag
+        ? "CONDITIONAL"
+        : "WAIT";
+    clearExecutableOrderFields(out);
+    out.trade_bias = target;
+    out.execution_authorization = target === "CONDITIONAL" ? "conditional" : "wait";
+    if (out.rationale && typeof out.rationale === "object") out.rationale.verdict = target;
+    if (out.confidence && typeof out.confidence === "object") out.confidence.verdict = target;
+    return { result: out as T, blockedForConfirmation: true, enforcedVerdict: target };
+  }
+
   return { result: out as T, blockedForConfirmation: false, enforcedVerdict: null };
 }
 

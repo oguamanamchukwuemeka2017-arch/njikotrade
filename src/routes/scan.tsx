@@ -2893,7 +2893,36 @@ export function ScanResultView({
         </div>
       )}
 
-      {isWait && !openPosAdvisory && (
+      {isConditional && !openPosAdvisory && (
+        <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
+              <ShieldCheck className="h-3 w-3" /> Conditional Setup — Awaiting Trigger
+            </span>
+            {oppBias && !/WAIT/i.test(oppBias) && (
+              <span className="text-xs font-bold text-primary">
+                Directional bias: {oppBias}
+              </span>
+            )}
+          </div>
+          {sanitizedConditionalEntry ? (
+            <p className="mt-2 text-sm leading-relaxed">{sanitizedConditionalEntry}</p>
+          ) : (
+            <p className="mt-2 text-sm leading-relaxed">
+              Structure is aligned, but confirmation at the planned level has not printed yet.
+              Wait for the trigger condition before placing an order.
+            </p>
+          )}
+          {sanitizedWhatWouldFlip && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              <span className="font-semibold text-foreground">What invalidates or flips:</span>{" "}
+              {sanitizedWhatWouldFlip}
+            </p>
+          )}
+        </div>
+      )}
+
+      {isWait && !isConditional && !openPosAdvisory && (
         <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
           <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
             <ShieldCheck className="h-3 w-3" /> Disciplined Verdict
@@ -3135,6 +3164,7 @@ export function ScanResultView({
 
       {!(hasPendingLevels && pendingType) &&
         !marketLive &&
+        !(isConditional && !openPosAdvisory) &&
         sanitizedConditionalEntry && (
           <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
             <div className="text-[11px] font-bold uppercase tracking-widest text-primary">
