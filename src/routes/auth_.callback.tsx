@@ -9,6 +9,8 @@ import {
 } from "@/lib/meta-pixel";
 import { buildNativeAuthLinks, NATIVE_AUTH_CALLBACK } from "@/lib/native-oauth";
 import { peekPendingDeletionOAuthReturnTarget } from "@/lib/account-deletion-reauth";
+import { resolvePostAuthDestination } from "@/lib/onboarding";
+import { trackOnce } from "@/lib/track";
 
 export const Route = createFileRoute("/auth_/callback")({
   head: () => ({
@@ -57,19 +59,23 @@ export function AuthCallbackPage({ forceNative = false }: { forceNative?: boolea
         // ordinary web navigation or silently ignoring an unclaimed scheme.
         window.location.replace(links.intentLink);
       } else {
-        if (user && isGenuineNewOAuthSignupUser(user)) {
-          markPendingOAuthRegistration(user.id!);
+        const isNewGoogleUser = Boolean(user && isGenuineNewOAuthSignupUser(user));
+        if (isNewGoogleUser && user?.id) {
+          markPendingOAuthRegistration(user.id);
+          trackOnce(user.id, "registration_completed", "oauth", {
+            registration_method: "google",
+          });
         }
         const deletionReturn = peekPendingDeletionOAuthReturnTarget(user?.id);
-        if (deletionReturn) {
-          void navigate({
-            to: deletionReturn.to,
-            search: deletionReturn.search as never,
-            replace: true,
-          });
-        } else {
-          void navigate({ to: "/", replace: true });
-        }
+        const dest = resolvePostAuthDestination({
+          isGenuineNewSignup: isNewGoogleUser,
+          deletionReturn,
+        });
+        void navigate({
+          to: dest.to as never,
+          ...(dest.search ? { search: dest.search as never } : {}),
+          replace: true,
+        });
       }
     };
 

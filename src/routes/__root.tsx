@@ -25,6 +25,8 @@ import { useAcquisitionAttribution } from "@/lib/attribution";
 import { MetaConsentBanner } from "@/components/MetaConsentBanner";
 import { initAdMob } from "@/lib/admob-init";
 import { installNativeOAuthListener } from "@/lib/native-oauth";
+import { supabase } from "@/integrations/supabase/client";
+import { trackOnce } from "@/lib/track";
 import { peekPendingDeletionOAuthReturnTarget } from "@/lib/account-deletion-reauth";
 import {
   deactivateCurrentNativePushDevice,
@@ -253,9 +255,15 @@ function MetaPixelRouterTracker() {
   }, [consent, pathname, session?.user?.id]);
 
   useEffect(() => {
-    if (consent !== "granted") return;
     const user = session?.user;
     if (!user?.id) return;
+    if (hasPendingOAuthRegistration(user.id) && isGenuineNewOAuthSignupUser(user)) {
+      trackOnce(user.id, "registration_completed", "oauth", { registration_method: "google" });
+    } else if (hasPendingEmailConfirmation() && isGenuineConfirmedEmailSignupUser(user)) {
+      trackOnce(user.id, "registration_completed", "email", { registration_method: "email" });
+    }
+
+    if (consent !== "granted") return;
     // Require genuine signup-flow evidence (OAuth callback or email confirmation callback + timestamps),
     // never ordinary sign-in, password reset, token refresh, or account age alone.
     if (hasPendingOAuthRegistration(user.id) && isGenuineNewOAuthSignupUser(user)) {
@@ -299,6 +307,15 @@ function RootComponent() {
   useEffect(() => {
     return installNativeOAuthListener({
       onSuccess: (info) => {
+        if (info?.userId) {
+          void supabase.auth.getSession().then(({ data }) => {
+            if (data.session?.user && isGenuineNewOAuthSignupUser(data.session.user)) {
+              trackOnce(info.userId, "registration_completed", "native_oauth", {
+                registration_method: "google_native",
+              });
+            }
+          });
+        }
         const deletionReturn = peekPendingDeletionOAuthReturnTarget(info?.userId);
         if (deletionReturn) {
           toast.info("Returning to account deletion check");

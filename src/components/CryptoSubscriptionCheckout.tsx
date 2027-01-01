@@ -9,10 +9,12 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { createBlockBeeSubscription, getBlockBeeStatus } from "@/lib/blockbee.functions";
 import { SUBSCRIPTION_PLANS, type PlanId } from "@/lib/payments/packs";
 import { trackMetaInitiateCheckout, trackMetaPurchase } from "@/lib/meta-pixel";
-import { track } from "@/lib/track";
+import { trackOnce } from "@/lib/track";
+import { useSession } from "@/lib/session";
 
 /** Direct BEP-20 USDT payment (BlockBee) — same flow for every plan. */
 export function CryptoSubscriptionCheckout({ planId, onClose }: { planId: PlanId | null; onClose: () => void }) {
+  const session = useSession();
   const createFn = useServerFn(createBlockBeeSubscription);
   const statusFn = useServerFn(getBlockBeeStatus);
   const qc = useQueryClient();
@@ -37,16 +39,25 @@ export function CryptoSubscriptionCheckout({ planId, onClose }: { planId: PlanId
   const activated = Boolean(status.data?.activated);
   useEffect(() => {
     if (!deposit?.reference || !plan) return;
+    trackOnce(session?.user?.id, "checkout_initiated", deposit.reference, {
+      plan: plan.id,
+      source: "subscription",
+      currency: "USDT",
+    });
     trackMetaInitiateCheckout({
       reference: deposit.reference,
       planId: plan.id,
       currency: "USDT",
       amount: plan.usd,
     });
-  }, [deposit?.reference, plan]);
+  }, [session?.user?.id, deposit?.reference, plan]);
   useEffect(() => {
     if (!activated || !deposit) return;
-    track("purchase_completed", { reference: deposit.reference, source: "subscription", currency: "USDT" });
+    trackOnce(session?.user?.id, "purchase_completed", deposit.reference, {
+      reference: deposit.reference,
+      source: "subscription",
+      currency: "USDT",
+    });
     if (plan) {
       trackMetaPurchase({
         reference: deposit.reference,

@@ -11,7 +11,8 @@ import { supabase } from "@/integrations/supabase/client";
 import { isNativeApp } from "@/integrations/supabase/nativeStorage";
 import { signInWithGoogleNative } from "@/lib/native-oauth";
 import { isGenuineConfirmedEmailSignupUser, trackMetaCompleteRegistration } from "@/lib/meta-pixel";
-import { track } from "@/lib/track";
+import { resolvePostAuthDestination } from "@/lib/onboarding";
+import { trackOnce } from "@/lib/track";
 
 export const Route = createFileRoute("/auth")({
   head: () => ({
@@ -117,11 +118,16 @@ function AuthPage() {
             method: "email",
           });
         }
-        track("registration_completed", { registration_method: "email" });
+        if (data.session?.user?.id) {
+          trackOnce(data.session.user.id, "registration_completed", "email", {
+            registration_method: "email",
+          });
+        }
         toast.success("Account created · 3 free AI scans unlocked", {
-          description: "They're valid for 24 hours.",
+          description: "Upload your first chart to get started.",
         });
-        navigate({ to: "/" });
+        const dest = resolvePostAuthDestination({ isGenuineNewSignup: true });
+        navigate({ to: dest.to as never, ...(dest.search ? { search: dest.search as never } : {}) });
       }
     } catch (err) {
       console.error('FULL AUTH ERROR:', err);

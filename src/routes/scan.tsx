@@ -35,8 +35,11 @@ import { AI_NAME, disclaimer } from "@/lib/mock";
 import { cn } from "@/lib/utils";
 import { useFreeTrial } from "@/lib/free-trial";
 import { FreeScanProgressBanner, FreeTrialPill } from "@/components/FreeTrialBanner";
+import { GuidedFirstScanCard } from "@/components/GuidedFirstScanCard";
 import { SubscriptionPaywallCard, SubscriptionPaywallSheet } from "@/components/SubscriptionPaywall";
 import { evaluateScanEntitlement } from "@/lib/scan-entitlement";
+import { classifyScanFailureCategory, useGuidedOnboarding } from "@/lib/onboarding";
+import { track, trackOnce } from "@/lib/track";
 import { ensureOnboardingAllowance } from "@/lib/bonus";
 import { useMyProfile, useSession } from "@/lib/session";
 import { supabase } from "@/integrations/supabase/client";
@@ -126,9 +129,16 @@ import {
 } from "@/lib/open-position-detection";
 
 export const Route = createFileRoute("/scan")({
-  validateSearch: (search: Record<string, unknown>): { trade?: string; job?: string } => ({
+  validateSearch: (search: Record<string, unknown>): {
+    trade?: string;
+    job?: string;
+    onboarding?: string;
+    sample?: string;
+  } => ({
     trade: typeof search.trade === "string" && search.trade.trim() ? search.trade.trim() : undefined,
     job: typeof search.job === "string" && search.job.trim() ? search.job.trim() : undefined,
+    onboarding: search.onboarding === "1" || search.onboarding === 1 ? "1" : undefined,
+    sample: search.sample === "1" || search.sample === 1 ? "1" : undefined,
   }),
   head: () => ({
     meta: [
@@ -179,9 +189,10 @@ const emptyPos = (): PosForm => ({
 
 function Scan() {
   const session = useSession();
-  const { trade: urlTradeId, job: urlJobId } = Route.useSearch();
+  const { trade: urlTradeId, job: urlJobId, onboarding: urlOnboarding, sample: urlSample } = Route.useSearch();
   const navigate = Route.useNavigate();
   const { data: profile } = useMyProfile();
+  const guidedOnboarding = useGuidedOnboarding();
   const [market, setMarket] = useState("Auto-Detect");
   const [type, setType] = useState<"Single" | "Scalp" | "Swing" | "Position" | "Binary">("Single");
   const [scanMode, setScanMode] = useState<"entry" | "management">("entry");
@@ -248,6 +259,7 @@ function Scan() {
   const [demoOpen, setDemoOpen] = useState(false);
   const [tipDismissed, setTipDismissed] = useState(true);
   const fileRef = useRef<HTMLInputElement>(null);
+  const uploadSectionRef = useRef<HTMLDivElement>(null);
   const analyzeFn = useServerFn(analyzeChart);
   const detectFn = useServerFn(detectChartMeta);
   const enqueueFn = useServerFn(enqueueScan);
@@ -433,10 +445,21 @@ function Scan() {
     };
   }, [session, urlTradeId, urlJobId, result, savedScanFn]);
 
-  // One-time sample scan for first-time users.
+  // Open Sample Scan only when explicitly requested via ?sample=1 or user CTA — never hijack chart upload.
   useEffect(() => {
-    if (profile && profile.has_seen_demo_scan === false) setDemoOpen(true);
-  }, [profile?.has_seen_demo_scan]);
+    if (urlSample === "1" && !urlTradeId && !urlJobId) {
+      setDemoOpen(true);
+      track("demo_scan", { source: "url_sample" });
+    }
+  }, [urlSample, urlTradeId, urlJobId]);
+
+  useEffect(() => {
+    if (!session?.user?.id || !guidedOnboarding.visible) return;
+    trackOnce(session.user.id, "scan_page_reached", "v1", {
+      from_onboarding: urlOnboarding === "1",
+      entitlement_kind: guidedOnboarding.state.entitlementKind,
+    });
+  }, [session?.user?.id, guidedOnboarding.visible, guidedOnboarding.state.entitlementKind, urlOnboarding]);
 
   // Binary account / instrument users land straight on the Binary trade type,
   // and switching back to Personal/Prop firm clears a leftover Binary default.
@@ -701,11 +724,40 @@ function Scan() {
   }, [session, urlTradeId, urlJobId, result, analyze.isPending, runJobFn, jobStatusFn, navigate, qc, cost]);
 
   const runScan = async () => {
+    const uid = session?.user?.id;
+    const attemptingFirstScan = Boolean(uid && guidedOnboarding.state.needsOnboarding && !guidedOnboarding.state.completedFirstScan);
+    if (attemptingFirstScan && uid) {
+      trackOnce(uid, "first_scan_requested", "v1", {
+        trade_type: type,
+        free: isFreeScan,
+      });
+    }
     try {
       const res = await analyze.mutateAsync();
       const scanJobId = (res as { scan_job_id?: string | null }).scan_job_id ?? null;
       setRecoveredNotice(Boolean((res as { recovered?: boolean }).recovered));
       setResult({ id: res.trade_id, scanJobId, data: res.result, scannedAt: res.scanned_at });
+      if (uid) {
+        const usedNow = Number((res.result as any)?.free_scans_used ?? 0);
+        if (attemptingFirstScan || usedNow === 1) {
+          trackOnce(uid, "first_scan_completed", "v1", {
+            trade_type: type,
+            free: Boolean((res.result as any)?.free_scan),
+          });
+        }
+        if (usedNow === 2) {
+          trackOnce(uid, "onboarding_second_scan_completed", "v1", {
+            trade_type: type,
+            free: true,
+          });
+        } else if (usedNow >= 3 && Boolean((res.result as any)?.free_scan)) {
+          trackOnce(uid, "onboarding_3_scans_completed", "v1", {
+            trade_type: type,
+            free: true,
+          });
+        }
+        void qc.invalidateQueries({ queryKey: ["onboarding", "has-ai-scan", uid] });
+      }
       void navigate({
         replace: true,
         search: {
@@ -717,6 +769,13 @@ function Scan() {
       qc.invalidateQueries({ queryKey: activeWatchesQueryKey });
     } catch (e: any) {
       const msg = String(e?.message || "");
+      if (attemptingFirstScan) {
+        track("first_scan_failed", {
+          category: classifyScanFailureCategory(msg),
+          trade_type: type,
+          free: isFreeScan,
+        });
+      }
       if (msg.includes("continuation_price_changed")) {
         setContinuationOffer(null);
         clearActiveScanJob();
@@ -1052,6 +1111,19 @@ function Scan() {
 
   return (
     <AppShell title="AI Trade Review Studio" subtitle={`Get any setup graded by ${AI_NAME}.`}>
+      <GuidedFirstScanCard
+        surface="scan"
+        autoExpand={urlOnboarding === "1"}
+        onFocusUpload={() => {
+          uploadSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+          fileRef.current?.click();
+        }}
+        onOpenSample={() => {
+          setDemoOpen(true);
+          track("demo_scan", { source: "onboarding_card" });
+        }}
+        className="mt-4"
+      />
       {trial.active && (
         <div className="mt-4 space-y-2.5">
           <div className="flex justify-center">
@@ -1096,12 +1168,16 @@ function Scan() {
           headline={
             trial.ineligible
               ? "Starter trial already used on this device"
-              : "All 3 free scans used"
+              : trial.used === 0
+                ? "No free scans remaining"
+                : "All 3 free scans used"
           }
           description={
             trial.ineligible
               ? "Free onboarding scans are limited to one eligible account per device. Subscribe or top up credits to scan."
-              : "You have completed your 3 free onboarding scans. Choose a subscription plan or fund your wallet to unlock scan #4."
+              : trial.used === 0
+                ? "This account has no remaining free onboarding scans. Choose a subscription plan or fund your wallet to scan."
+                : "You have completed your 3 free onboarding scans. Choose a subscription plan or fund your wallet to unlock scan #4."
           }
         />
       )}
@@ -1518,7 +1594,7 @@ function Scan() {
       </div>
 
       <div
-
+        ref={uploadSectionRef}
         onClick={() => fileRef.current?.click()}
         className="mt-5 cursor-pointer rounded-2xl border border-dashed border-primary/40 bg-primary/5 p-6 text-center"
       >
@@ -1543,6 +1619,11 @@ function Scan() {
               // biggest contributor to slow detection + grading round-trips.
               const { base64, mime } = await prepareChartImage(f);
               setFileData({ base64, mime, name: f.name, size: f.size });
+              if (session?.user?.id && !guidedOnboarding.state.completedFirstScan) {
+                trackOnce(session.user.id, "chart_uploaded", String(f.name || "chart"), {
+                  mime,
+                });
+              }
               // Persist the screenshot to storage in the background so the
               // graded trade keeps a durable, CDN-cacheable chart reference.
               uploadRef.current = session?.user.id
@@ -1906,7 +1987,10 @@ function Scan() {
 
 
       <button
-        onClick={() => setDemoOpen(true)}
+        onClick={() => {
+          setDemoOpen(true);
+          track("demo_scan", { source: "scan_page" });
+        }}
         className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-border/60 bg-card py-2.5 text-xs font-semibold text-muted-foreground hover:text-foreground"
       >
         <PlayCircle className="h-4 w-4" /> See how this works first — sample scan, 0 CR

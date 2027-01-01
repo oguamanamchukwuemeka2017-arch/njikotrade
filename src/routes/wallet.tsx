@@ -8,7 +8,7 @@ import {
   type PaymentIntentSummary,
 } from "@/lib/pending-payment";
 import { trackMetaPurchase } from "@/lib/meta-pixel";
-import { track } from "@/lib/track";
+import { track, trackOnce } from "@/lib/track";
 import { createFileRoute, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { Zap, ArrowUpRight, ArrowDownLeft, Loader2, ShieldCheck, Info } from "lucide-react";
@@ -148,6 +148,11 @@ function WalletPage() {
         for (const c of res.confirmedNow) {
           if (c.reference) {
             clearPendingPayment(c.reference);
+            trackOnce(session.user.id, "purchase_completed", c.reference, {
+              reference: c.reference,
+              source: c.plan ? "subscription" : "topup",
+              currency: c.currency,
+            });
             if (c.plan) {
               if (typeof window !== "undefined" && (window.location.search || window.location.hash)) {
                 try {
@@ -239,7 +244,10 @@ function WalletPage() {
           const v = await verifyFn({ data: { reference: targetRef } });
           if (stopped) return;
           if (v.credited) {
-            track("purchase_completed", { reference: targetRef, credits: v.credits });
+            trackOnce(session.user.id, "purchase_completed", targetRef, {
+              reference: targetRef,
+              credits: v.credits,
+            });
             if (v.plan && targetRef) {
               if (typeof window !== "undefined" && (window.location.search || window.location.hash)) {
                 try {
