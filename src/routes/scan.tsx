@@ -2897,7 +2897,7 @@ export function ScanResultView({
         <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-primary">
-              <ShieldCheck className="h-3 w-3" /> Conditional Setup — Awaiting Trigger
+              <ShieldCheck className="h-3 w-3" /> Armed plan — Awaiting Trigger
             </span>
             {oppBias && !/WAIT/i.test(oppBias) && (
               <span className="text-xs font-bold text-primary">

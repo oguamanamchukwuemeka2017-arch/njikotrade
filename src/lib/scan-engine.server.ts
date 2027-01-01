@@ -1389,33 +1389,35 @@ export async function runAnalysis(
           totalBudgetMs: gradingBudgetMs,
         },
       );
-      if (Array.isArray(call.attempts)) {
+      if (Array.isArray(call?.attempts)) {
         for (const a of call.attempts) {
           allAttemptTelemetry.push({ stage: "grade", ...a });
           if (a.classification === "overload") overloadDetectedInRun = true;
         }
       }
-      if (call.overloadDetected) overloadDetectedInRun = true;
+      if (call?.overloadDetected) overloadDetectedInRun = true;
 
-      if (!call.ok && call.status === 402) {
+      if (!call?.ok && call?.status === 402) {
         const ref = await refund("AI quota exhausted", "ai_credits_exhausted");
         const e = new Error("ai_credits_exhausted");
         Object.assign(e, ref);
         throw e;
       }
-      if (!call.ok && call.status === 429) {
+      if (!call?.ok && call?.status === 429) {
         const ref = await refund("AI rate-limited", "ai_rate_limited");
         const e = new Error("ai_rate_limited");
         Object.assign(e, ref);
         throw e;
       }
-      if (!call.ok) {
-        console.error("Gemini API error after retries", call.status, call.detail);
+      if (!call?.ok) {
+        const status = call?.status ?? 0;
+        const detail = call?.detail ?? "empty provider response";
+        console.error("Gemini API error after retries", status, detail);
         const code =
-          call.status === 0 || call.status === 408 || call.status >= 500 || call.overloadDetected
+          status === 0 || status === 408 || status >= 500 || call?.overloadDetected
             ? "ai_overloaded"
             : "analysis_failed";
-        const ref = await refund(`Gemini API ${call.status}`, code);
+        const ref = await refund(`Gemini API ${status}`, code);
         // 5xx/timeouts are upstream capacity, not a bad chart — tell the user
         // that so they retry instead of re-cropping their screenshot.
         const e = new Error(code);
@@ -1451,13 +1453,13 @@ export async function runAnalysis(
               totalBudgetMs: remainingJsonBudgetMs,
             },
           );
-          if (Array.isArray(jsonRetryCall.attempts)) {
+          if (Array.isArray(jsonRetryCall?.attempts)) {
             for (const a of jsonRetryCall.attempts) {
               allAttemptTelemetry.push({ stage: "grade", ...a, fallback_used: true });
               if (a.classification === "overload") overloadDetectedInRun = true;
             }
           }
-          if (jsonRetryCall.ok) {
+          if (jsonRetryCall?.ok) {
             const retryContent = jsonRetryCall.body?.choices?.[0]?.message?.content ?? "";
             const retryParsed = tryParseJson(
               typeof retryContent === "string" ? retryContent : JSON.stringify(retryContent),
