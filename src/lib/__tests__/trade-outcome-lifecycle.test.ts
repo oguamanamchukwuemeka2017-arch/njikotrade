@@ -79,6 +79,8 @@ describe("trade-outcomes helpers", () => {
       }),
     ).toBe(true);
 
+    // Option B2-C: historical pre-0018 admin_review records remain labelled legacy unverified
+    // in cards/breakdowns, but are excluded from verified leaderboard statistics.
     expect(
       isVerifiedPerformanceTrade({
         settled_at: "2026-12-10T00:00:00Z",
@@ -87,7 +89,7 @@ describe("trade-outcomes helpers", () => {
         verification_method: "admin_review",
         status: "LOSS",
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 });
 
